@@ -34,3 +34,7 @@
   install -m 600 steer-mq-channel/channel.ts "$dest/steer-mq-channel/channel.ts"
 )
 ```
+
+## 引擎管理插件的 Worker 观测
+
+在引擎主机以具备只读权限的服务身份运行 `node steer-engine-management/workers.mjs /path/to/hub.db`，输出 OSD 的 workers 数组。采样依据 Autoloop v1.9.2 的真实报到记录，未配置 Agent 的 Worker 也可出现。lastSeenAt 是引擎记录的最近报到时间。capacity 暂无来源时返回 null。数据库不可读或结构不兼容会报错退出，调用方应记录采样失败并保留前次成功观测。
