@@ -54,6 +54,12 @@
 
 连接成功立即读取引擎的 Worker 报到记录，之后每 30 秒重读一次并以 QoS 1 发布 OSD。读库失败保留上一次有效观测；服务端据此计算延迟和离线。开启规则发布后，管理通道也会上报本机 Agent 名称与所属 Worker。
 
+### MQTT 客户端命名
+
+Steer 使用 `{环境}-{客户端}-{服务}-{编号}`。例如，测试环境的第一个平台实例是 `test-steer-platform-001`，第一个 Autoloop 引擎节点是 `test-steer-autoloop-001`。按实例所属环境命名，同一实例重新连接时使用原 ID。两个同时在线的同类实例须使用不同编号。
+
+使用 WSS 时，节点从 `STEER_NODE_MQTT_BROKER_URI`、`STEER_NODE_MQTT_USERNAME`、`STEER_NODE_MQTT_PASSWORD` 读取连接配置。已领证节点迁移至新 ID 时，用 `STEER_NODE_MQTT_CLIENT_ID` 指定平台为该节点分配的名称。Broker 的账号授权须同时匹配这个客户端 ID 和该引擎的消息主题。已登记的证书身份继续用于校验历史与新回执。
+
 ### 首次接入
 
 1. 管理员在 Steer 的引擎列表新建引擎，并点击该行的「生成接入码」。有效期为十分钟，重新生成会立即废止旧码。刷新页面后需要重新生成才能再次看到明文。
