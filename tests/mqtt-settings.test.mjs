@@ -33,3 +33,16 @@ test('节点改用 WSS 时保留已登记身份，仅使用专属账号并校验
   assert.throws(() => mqttSettings(base, {...env, STEER_NODE_MQTT_BROKER_URI:'ws://broker.example/mqtt'}));
   assert.throws(() => mqttSettings(base, {...env, STEER_NODE_MQTT_BROKER_URI:'wss://broker.example/other'}));
 });
+
+test('WSS 连接标识独立于已签发节点身份', () => {
+  const wss = {...base,brokerAddress:'wss://broker.example:8443/mqtt'};
+  const env = {STEER_NODE_MQTT_CLIENT_ID:'test-steer-autoloop-001',
+    STEER_NODE_MQTT_USERNAME:'node-only',STEER_NODE_MQTT_PASSWORD:'fixture'};
+  const settings = mqttSettings(wss, env);
+  assert.equal(settings.connectOptions.clientId, 'test-steer-autoloop-001');
+  assert.equal(settings.clientId, base.clientId);
+  assert.equal(mqttSettings(base,env).connectOptions.clientId,base.clientId);
+  assert.equal(mqttSettings(wss,{...env,STEER_NODE_MQTT_CLIENT_ID:undefined}).connectOptions.clientId,base.clientId);
+  for (const invalid of ['', 'dev node', 'node/+', 'a'.repeat(129)])
+    assert.throws(() => mqttSettings(wss,{...env,STEER_NODE_MQTT_CLIENT_ID:invalid}));
+});

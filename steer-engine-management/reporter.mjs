@@ -35,6 +35,12 @@ export function mqttSettings(options, env = process.env) {
   if (websocket) {
     required(env.STEER_NODE_MQTT_USERNAME, 'STEER_NODE_MQTT_USERNAME');
     required(env.STEER_NODE_MQTT_PASSWORD, 'STEER_NODE_MQTT_PASSWORD');
+    // WSS 可使用 Broker 分配的连接名称，节点签发身份仍用于所有回执。
+    if (env.STEER_NODE_MQTT_CLIENT_ID !== undefined) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(env.STEER_NODE_MQTT_CLIENT_ID))
+        throw new Error('STEER_NODE_MQTT_CLIENT_ID 格式错误');
+      connectOptions.clientId = env.STEER_NODE_MQTT_CLIENT_ID;
+    }
     connectOptions.rejectUnauthorized = true;
   }
   if (env.STEER_NODE_MQTT_USERNAME) connectOptions.username = env.STEER_NODE_MQTT_USERNAME;
@@ -75,7 +81,7 @@ export async function runReporter({options, signal, log}) {
         const envelope = {schemaVersion:1, messageId, type:'OSD', tenant:'steer',
           engineId:settings.engineId, engineEpoch:settings.engineEpoch, operationId:null,
           traceId:messageId, createdAt:now.toISOString(), expiresAt:new Date(+now + 180000).toISOString(),
-          payload:{clientId:settings.clientId, brokerAddress:settings.address, bootId, seq:String(++seq), reportedAt:now.toISOString(),
+          payload:{clientId:settings.clientId, mqttClientId:settings.connectOptions.clientId, brokerAddress:settings.address, bootId, seq:String(++seq), reportedAt:now.toISOString(),
             nodeVersion:version.version, engineVersion, ...(options.releaseEnabled===true?{nativeAgents:inventory(database)}:{}), workers:workers.slice(offset,offset+128)}};
         await client.publishAsync(settings.topic, JSON.stringify(envelope),
           {qos:1, retain:false, properties:{messageExpiryInterval:180}});
