@@ -1,9 +1,10 @@
 import {randomUUID} from 'node:crypto';
 import {existsSync, readFileSync} from 'node:fs';
 import {homedir} from 'node:os';
-import {resolve} from 'node:path';
+import {dirname,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import mqtt from 'mqtt';
+import {releaseHandler,inventory} from './release.mjs';
 import {observeWorkers} from './workers.mjs';
 import version from './package.json' with {type:'json'};
 
@@ -69,15 +70,49 @@ export async function runReporter({options, signal, log}) {
           engineId:settings.engineId, engineEpoch:settings.engineEpoch, operationId:null,
           traceId:messageId, createdAt:now.toISOString(), expiresAt:new Date(+now + 180000).toISOString(),
           payload:{clientId:settings.clientId, bootId, seq:String(++seq), reportedAt:now.toISOString(),
-            nodeVersion:version.version, engineVersion, workers:workers.slice(offset,offset+128)}};
+            nodeVersion:version.version, engineVersion, ...(options.releaseEnabled===true?{nativeAgents:inventory(database)}:{}), workers:workers.slice(offset,offset+128)}};
         await client.publishAsync(settings.topic, JSON.stringify(envelope),
           {qos:1, retain:false, properties:{messageExpiryInterval:180}});
+      }
+      if(releases && client.connected) {
+        await releases.baseline();
       }
     } catch (e) {
       if (!signal.aborted) log('Worker 采样或 MQTT 上报失败：' + (e.code || e.name));
     } finally {
       pending = false;
     }
+  }
+  let releases;
+  let work=Promise.resolve(), pollTimer, pollScheduled=false;
+  if(options.releaseEnabled===true) {
+    const base=settings.topic.slice(0,-'up/status'.length);
+    const {parseRules}=await import(pathToFileURL(resolve(dirname(upstream),'../protocol/rules.ts')).href);
+    releases=releaseHandler({home,settings,options,engineVersion,signal,
+      parse:text=>parseRules(text,Date.now(),Intl.DateTimeFormat().resolvedOptions().timeZone),
+      send:async(type,operationId,payload,traceId)=>{
+        const now=Date.now();
+        await client.publishAsync(base+'up/receipt',JSON.stringify({schemaVersion:1,messageId:randomUUID(),
+          type,tenant:'steer',engineId:settings.engineId,engineEpoch:settings.engineEpoch,operationId,traceId,
+          createdAt:new Date(now).toISOString(),expiresAt:new Date(now+180000).toISOString(),payload}),
+          {qos:1,retain:false,properties:{messageExpiryInterval:180}});
+      }});
+    function enqueue(action) {
+      work=work.then(action).catch(e=>log('规则发布或验证失败：'+e.message));
+    }
+    client.on('message',(topic,bytes,packet)=>{
+      if(packet.retain || bytes.length>400000 || ![base+'down/command',base+'down/event'].includes(topic))return;
+      enqueue(()=>releases.handle(JSON.parse(bytes),topic.slice(base.length)));
+    });
+    client.on('connect',()=>enqueue(async()=>{
+      await client.subscribeAsync([base+'down/command',base+'down/event'],{qos:1});
+      await releases.baseline();
+    }));
+    pollTimer=setInterval(()=>{
+      if(!client.connected || pollScheduled)return;
+      pollScheduled=true;
+      enqueue(async()=>{try{await releases.poll();}finally{pollScheduled=false;}});
+    },1000);
   }
   client.on('connect', report);
   try {
@@ -86,7 +121,7 @@ export async function runReporter({options, signal, log}) {
     timer = setInterval(report, 30000);
     await new Promise(resolve => signal.addEventListener('abort', resolve, {once:true}));
   } finally {
-    clearInterval(timer);
+    clearInterval(timer);clearInterval(pollTimer);
     await client.endAsync(true);
   }
 }

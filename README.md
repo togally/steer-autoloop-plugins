@@ -52,7 +52,7 @@
 
 引擎进程从环境变量 `STEER_NODE_CA_FILE`、`STEER_NODE_CERT_FILE`、`STEER_NODE_KEY_FILE` 读取 CA、客户端证书和私钥文件。Broker 将证书身份限制到本引擎的 Client ID 和上报主题。只有本机回环测试允许明文 MQTT。若 Broker 还要求账号认证，通过 `STEER_NODE_MQTT_USERNAME` 和 `STEER_NODE_MQTT_PASSWORD` 注入。
 
-连接成功立即读取引擎的 Worker 报到记录，之后每 30 秒重读一次并以 QoS 1 发布 OSD。读库失败保留上一次有效观测；服务端据此计算延迟和离线。当前入口负责状态上报，配置发布回执在后续联调。
+连接成功立即读取引擎的 Worker 报到记录，之后每 30 秒重读一次并以 QoS 1 发布 OSD。读库失败保留上一次有效观测；服务端据此计算延迟和离线。开启规则发布后，管理通道也会上报本机 Agent 名称与所属 Worker。
 
 ### 首次接入
 
@@ -66,3 +66,11 @@ node steer-engine-management/enroll.mjs --server https://steer.example.test --br
 ```
 
 接入码仅在交互输入或标准输入中提供。若服务已经签发、节点在保存身份前失去响应，请保留节点的请求目录并核对平台签发记录，再由管理员撤销遗留身份后重新接入。
+
+### 规则发布与虚构申请验证
+
+在管理通道的本机配置中设置 `releaseEnabled: true`。目标引擎需要允许管理通道原子更新实际使用的 rules.json，并允许读取 hub.db。在 EMQX 中为该节点开通本引擎的 `down/command`、`down/event` 订阅以及 `up/receipt` 发布，使用 QoS 1。已有上报节点可通过相同插件升级接入发布功能。
+
+绑定已有原生 Agent 后，Steer 发出带基线摘要的候选规则。管理插件保留本机其他规则和 Agent 的执行配置，使用原生规则解析器验证候选，再原子替换配置文件。读取引擎实际加载的配置并核对成功后才发送 LOADED。配置冲突或解析失败会给出原因。操作记录保存在引擎主目录下的 steer-node/release-state.json，正常重启会继续使用同一份记录。
+
+验证申请需要在隔离环境登记来源 `steer-application`，给管理通道配置只属于这个来源的本机 `testSourceKey`。Steer 的验证入口投递 `application.progress`。管理插件用原生事件接口提交，以该事件关联的运行、完成结果及接单时的配置核对 Agent 与 Worker。建议选择一个使用本机测试脚本的 Agent，测试申请不涉及真实业务。
