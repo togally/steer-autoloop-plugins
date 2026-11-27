@@ -38,3 +38,18 @@
 ## 引擎管理插件的 Worker 观测
 
 在引擎主机以具备只读权限的服务身份运行 `node steer-engine-management/workers.mjs /path/to/hub.db`，输出 OSD 的 workers 数组。采样依据 Autoloop v1.9.2 的真实报到记录，未配置 Agent 的 Worker 也可出现。lastSeenAt 是引擎记录的最近报到时间。capacity 暂无来源时返回 null。数据库不可读或结构不兼容会报错退出，调用方应记录采样失败并保留前次成功观测。
+
+### 通过 MQTT 上报到 Steer
+
+将整个 `steer-engine-management` 目录放入目标引擎的 `plugins/`，在该目录执行 `npm ci --omit=dev`。Autoloop 通过原生 `channel.ts` 入口加载常驻上报程序。按本机通道配置流程为该通道配置已有通道密钥，再在该通道配置中指定以下选项。
+
+| 选项 | 填写内容 |
+| --- | --- |
+| `use` | `steer-engine-management` |
+| `engineId`、`engineEpoch`、`clientId` | 平台分配的引擎雪花 ID 字符串、节点身份代次、MQTT 客户端标识 |
+| `brokerAddress` | 用户端可访问的 `mqtts://主机:端口` |
+| `appHome` | 可选，Autoloop 实际运行的源码目录。默认在引擎主目录下的 app。 |
+
+引擎进程从环境变量 `STEER_NODE_CA_FILE`、`STEER_NODE_CERT_FILE`、`STEER_NODE_KEY_FILE` 读取 CA、客户端证书和私钥文件。Broker 将证书身份限制到本引擎的 Client ID 和上报主题。只有本机回环测试允许明文 MQTT。若 Broker 还要求账号认证，通过 `STEER_NODE_MQTT_USERNAME` 和 `STEER_NODE_MQTT_PASSWORD` 注入。
+
+连接成功立即读取引擎的 Worker 报到记录，之后每 30 秒重读一次并以 QoS 1 发布 OSD。读库失败保留上一次有效观测；服务端据此计算延迟和离线。当前入口负责状态上报，配置发布回执在后续联调。

@@ -1,0 +1,87 @@
+import {randomUUID} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+import {homedir} from 'node:os';
+import {resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import mqtt from 'mqtt';
+import {observeWorkers} from './workers.mjs';
+import version from './package.json' with {type:'json'};
+
+function required(value, field) {
+  if (typeof value !== 'string' || !value.trim()) throw new Error('缺少 ' + field);
+  return value;
+}
+
+export function mqttSettings(options, env = process.env) {
+  const engineId = required(options.engineId, 'engineId');
+  if (!/^[1-9][0-9]{0,18}$/.test(engineId)) throw new Error('引擎 ID 应为十进制字符串');
+  const engineEpoch = required(options.engineEpoch, 'engineEpoch');
+  const clientId = required(options.clientId, 'clientId');
+  const broker = new URL(required(options.brokerAddress, 'brokerAddress'));
+  const tls = broker.protocol === 'mqtts:';
+  if (broker.username || broker.password || broker.search || broker.hash || !['','/'].includes(broker.pathname))
+    throw new Error('Broker 地址只应包含协议、主机和端口');
+  if (!tls && !(broker.protocol === 'mqtt:' && ['127.0.0.1','[::1]'].includes(broker.hostname)))
+    throw new Error('远端 MQTT 连接必须使用 TLS');
+  const connectOptions = {clientId, protocolVersion:5, clean:false, reconnectPeriod:2000,
+    connectTimeout:10000, properties:{sessionExpiryInterval:86400}};
+  if (tls) {
+    connectOptions.ca = readFileSync(required(env.STEER_NODE_CA_FILE, 'STEER_NODE_CA_FILE'));
+    connectOptions.cert = readFileSync(required(env.STEER_NODE_CERT_FILE, 'STEER_NODE_CERT_FILE'));
+    connectOptions.key = readFileSync(required(env.STEER_NODE_KEY_FILE, 'STEER_NODE_KEY_FILE'));
+  }
+  if (env.STEER_NODE_MQTT_USERNAME) connectOptions.username = env.STEER_NODE_MQTT_USERNAME;
+  if (env.STEER_NODE_MQTT_PASSWORD) connectOptions.password = env.STEER_NODE_MQTT_PASSWORD;
+  return {engineId, engineEpoch, clientId, address:broker.href, connectOptions,
+    topic:'steer/v1/steer/engines/' + engineId + '/up/status'};
+}
+
+export async function runReporter({options, signal, log}) {
+  const settings = mqttSettings(options);
+  const home = process.env.AGENT_AUTOLOOP_HOME || resolve(homedir(), '.agent-autoloop');
+  const database = resolve(home, 'hub.db');
+  const upstream = resolve(options.appHome || resolve(home,'app'), 'host/version.ts');
+  const {versionName} = await import(pathToFileURL(upstream).href);
+  const engineVersion = versionName();
+  const bootId = randomUUID();
+  let seq = 0n;
+  const client = mqtt.connect(settings.address, {...settings.connectOptions, manualConnect:true});
+  client.on('error', e => log('MQTT 连接异常：' + (e.code || e.name)));
+  // 每次连接立即采样。离线期间不积压观测，重连时重新读取数据库。
+  let timer;
+  let pending = false;
+  async function report() {
+    if (!client.connected || signal.aborted || pending) return;
+    try {
+      const workers = observeWorkers(database);
+      pending = true;
+      // 服务端按 Worker 合并观测；分包避免单个大引擎超过接收端的报文上限。
+      for (let offset = 0; offset < Math.max(1, workers.length); offset += 128) {
+        if (!client.connected || signal.aborted) return;
+        const now = new Date();
+        const messageId = randomUUID();
+        const envelope = {schemaVersion:1, messageId, type:'OSD', tenant:'steer',
+          engineId:settings.engineId, engineEpoch:settings.engineEpoch, operationId:null,
+          traceId:messageId, createdAt:now.toISOString(), expiresAt:new Date(+now + 180000).toISOString(),
+          payload:{clientId:settings.clientId, bootId, seq:String(++seq), reportedAt:now.toISOString(),
+            nodeVersion:version.version, engineVersion, workers:workers.slice(offset,offset+128)}};
+        await client.publishAsync(settings.topic, JSON.stringify(envelope),
+          {qos:1, retain:false, properties:{messageExpiryInterval:180}});
+      }
+    } catch (e) {
+      if (!signal.aborted) log('Worker 采样或 MQTT 上报失败：' + (e.code || e.name));
+    } finally {
+      pending = false;
+    }
+  }
+  client.on('connect', report);
+  try {
+    if (signal.aborted) return;
+    client.connect();
+    timer = setInterval(report, 30000);
+    await new Promise(resolve => signal.addEventListener('abort', resolve, {once:true}));
+  } finally {
+    clearInterval(timer);
+    await client.endAsync(true);
+  }
+}
