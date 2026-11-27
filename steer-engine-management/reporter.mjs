@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {readFileSync} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -37,8 +37,13 @@ export function mqttSettings(options, env = process.env) {
 }
 
 export async function runReporter({options, signal, log}) {
-  const settings = mqttSettings(options);
   const home = process.env.AGENT_AUTOLOOP_HOME || resolve(homedir(), '.agent-autoloop');
+  // 已领证节点从原子写入的本地身份文件取得专属连接信息。
+  const manifest = resolve(home,'steer-node/identity.json');
+  const identity = existsSync(manifest) ? JSON.parse(readFileSync(manifest,'utf8')) : null;
+  if (!identity && !options.engineId) throw new Error('尚未接入 Steer，请使用 enroll.mjs 认领节点身份');
+  const settings = identity ? mqttSettings(identity,{STEER_NODE_CA_FILE:identity.caFile,
+    STEER_NODE_CERT_FILE:identity.certFile,STEER_NODE_KEY_FILE:identity.keyFile}) : mqttSettings(options);
   const database = resolve(home, 'hub.db');
   const upstream = resolve(options.appHome || resolve(home,'app'), 'host/version.ts');
   const {versionName} = await import(pathToFileURL(upstream).href);

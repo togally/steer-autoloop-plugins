@@ -53,3 +53,16 @@
 引擎进程从环境变量 `STEER_NODE_CA_FILE`、`STEER_NODE_CERT_FILE`、`STEER_NODE_KEY_FILE` 读取 CA、客户端证书和私钥文件。Broker 将证书身份限制到本引擎的 Client ID 和上报主题。只有本机回环测试允许明文 MQTT。若 Broker 还要求账号认证，通过 `STEER_NODE_MQTT_USERNAME` 和 `STEER_NODE_MQTT_PASSWORD` 注入。
 
 连接成功立即读取引擎的 Worker 报到记录，之后每 30 秒重读一次并以 QoS 1 发布 OSD。读库失败保留上一次有效观测；服务端据此计算延迟和离线。当前入口负责状态上报，配置发布回执在后续联调。
+
+### 首次接入
+
+1. 管理员在 Steer 的引擎列表新建引擎，并点击该行的「生成接入码」。有效期为十分钟，重新生成会立即废止旧码。刷新页面后需要重新生成才能再次看到明文。
+2. 已安装管理插件的节点，用运行 Autoloop 的同一个系统账号执行下面的命令，在提示出现后粘贴接入码。命令依赖 Node 24 和 OpenSSL。平台使用私有 HTTPS CA 时，启动前通过 `NODE_EXTRA_CA_CERTS` 配置可信 CA 文件。
+3. 命令把私钥保存在引擎主目录的 `steer-node/`，向平台发送公钥签名请求，领取该引擎专属证书。原生管理通道只需配置 `use: steer-engine-management` 和 Autoloop 通道自身的 key，默认读取该目录中的身份。对于尚未启用通道的引擎，按原生流程启用管理通道。已领证的节点优先使用本机保存的身份。
+4. 首份有效上报到达后，管理台自动显示“在线”；对应的 Worker 在它首次向该引擎认证报到后出现。领证后长时间仍显示“尚未报到”时，查看节点插件日志、EMQX 对该证书的授权和 Java 订阅状态。
+
+```sh
+node steer-engine-management/enroll.mjs --server https://steer.example.test --broker-ca /etc/steer/broker-ca.pem
+```
+
+接入码仅在交互输入或标准输入中提供。若服务已经签发、节点在保存身份前失去响应，请保留节点的请求目录并核对平台签发记录，再由管理员撤销遗留身份后重新接入。
