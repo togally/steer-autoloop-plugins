@@ -99,13 +99,23 @@ export function releaseHandler({home,settings,options,parse,engineVersion,send,s
       await receipt('CONFIG_REJECTED',{reason:reasonOf(e),...baseline(),effectiveAt:new Date().toISOString()});
     }
   }
+  function pruneEvents() {
+    // 只清理超过下行报文有效期的已确认事项，离线重启仍可续传其余回执。
+    for(const [key,item] of Object.entries(state.events)) {
+      if(item.sent && item.completedAt < Date.now()-86400000) delete state.events[key];
+    }
+  }
   async function event(p,id,trace) {
     check(p.eventId===id && p.sourceId==='steer-application' && p.eventType==='application.progress','测试事件来源或类型无效');
     let e=state.events[id];
     if(!e) {
-      check(state.last?.id===p.releaseId && String(read().version)===state.last.proof.proofSeq,'ACTIVE_RELEASE_MISMATCH');
+      pruneEvents();
+      const active=read();
+      check(state.last?.id===p.releaseId && String(active.version)===state.last.proof.proofSeq,'ACTIVE_RELEASE_MISMATCH');
       const eligible=state.last.bindings.filter(b=>b.rule.when.source===p.sourceId && b.rule.when.types.includes(p.eventType));
-      check(eligible.length===1,'NO_RULE_MATCH');
+      const routes=active.value.rules.filter(r=>r.when?.source===p.sourceId && r.when.types.some(t=>
+        t==='*' || t===p.eventType || (t.endsWith('.*') && p.eventType.startsWith(t.slice(0,-1)))));
+      check(eligible.length===1 && routes.length===1 && routes[0].name===eligible[0].rule.name,'NO_RULE_MATCH');
       e=state.events[id]={id,trace,p,b:eligible[0],version:state.last.proof.proofSeq};save();
     }
     if(e.rejection) return await report('EVENT_REJECTED',id,e.rejection,trace);
@@ -136,7 +146,7 @@ export function releaseHandler({home,settings,options,parse,engineVersion,send,s
       e.fact=result;save();
     }
     await report('RUN_FACT',e.id,{eventId:e.id,applicationId:e.p.applicationId,releaseId:e.p.releaseId,nativeEventId:e.nativeId,...e.fact},e.trace);
-    e.sent=true;save();
+    e.sent=true;e.completedAt=Date.now();save();
   }
   async function handleEvent(p,id,trace) {
     try {
@@ -147,7 +157,7 @@ export function releaseHandler({home,settings,options,parse,engineVersion,send,s
       if(error instanceof TypeError || error.name==='TimeoutError') throw error;
       const rejection={eventId:id,releaseId:p.releaseId,applicationId:p.applicationId,reason:reasonOf(error)};
       const item=state.events[id]??={id,trace,p};
-      item.rejection=rejection;item.sent=true;save();
+      item.rejection=rejection;item.sent=true;item.completedAt=Date.now();save();
       await report('EVENT_REJECTED',id,rejection,trace);
     }
   }
