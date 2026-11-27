@@ -43,6 +43,10 @@ test('WSS 连接标识独立于已签发节点身份', () => {
   assert.equal(settings.clientId, base.clientId);
   assert.equal(mqttSettings(base,env).connectOptions.clientId,base.clientId);
   assert.equal(mqttSettings(wss,{...env,STEER_NODE_MQTT_CLIENT_ID:undefined}).connectOptions.clientId,base.clientId);
-  for (const invalid of ['', 'dev node', 'node/+', 'a'.repeat(129)])
+  for (const id of ['lab-2-steer-autoloop-999', 'prod-steer-autoloop-1000'])
+    assert.equal(mqttSettings(wss,{...env,STEER_NODE_MQTT_CLIENT_ID:id}).connectOptions.clientId,id);
+  for (const invalid of ['', 'dev node', 'node/+', 'dev-steer-platform-001', 'test-steer-autoloop-000',
+    'test-steer-autoloop-0001', 'Test-steer-autoloop-001','test-steer-autoloop-9223372036854775808',
+    'x'.repeat(21)+'-steer-autoloop-001'])
     assert.throws(() => mqttSettings(wss,{...env,STEER_NODE_MQTT_CLIENT_ID:invalid}));
 });

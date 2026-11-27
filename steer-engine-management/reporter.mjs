@@ -37,7 +37,9 @@ export function mqttSettings(options, env = process.env) {
     required(env.STEER_NODE_MQTT_PASSWORD, 'STEER_NODE_MQTT_PASSWORD');
     // WSS 可使用 Broker 分配的连接名称，节点签发身份仍用于所有回执。
     if (env.STEER_NODE_MQTT_CLIENT_ID !== undefined) {
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(env.STEER_NODE_MQTT_CLIENT_ID))
+      const match = /^([a-z][a-z0-9]*(?:-[a-z0-9]+)*)-steer-autoloop-([0-9]{3,19})$/.exec(env.STEER_NODE_MQTT_CLIENT_ID);
+      if (!match || match[1].length > 20 || match[2] === '000' ||
+          (match[2].length > 3 && match[2][0] === '0') || BigInt(match[2]) > 9223372036854775807n)
         throw new Error('STEER_NODE_MQTT_CLIENT_ID 格式错误');
       connectOptions.clientId = env.STEER_NODE_MQTT_CLIENT_ID;
     }
