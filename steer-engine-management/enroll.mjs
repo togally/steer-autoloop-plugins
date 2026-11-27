@@ -72,10 +72,11 @@ export async function enroll({server, brokerCa, home, appHome, code}) {
     const identity = {engineId:result.engineId,clientId:result.clientId,engineEpoch:result.engineEpoch,
       brokerAddress:result.brokerUri,caRef:result.caRef,identityRevision:result.identityRevision,
       caFile:join(attempt,'broker-ca.pem'),certFile:join(attempt,'node.crt'),keyFile:key};
-    if (new URL(identity.brokerAddress).protocol !== 'mqtts:') throw new Error('节点接入需要 TLS Broker');
+    if (!['mqtts:','wss:'].includes(new URL(identity.brokerAddress).protocol)) throw new Error('节点接入需要 TLS Broker');
     writeFileSync(identity.certFile,result.certificate,{mode:0o600});
     writeFileSync(identity.caFile,ca,{mode:0o600});
-    mqttSettings(identity,{STEER_NODE_CA_FILE:identity.caFile,STEER_NODE_CERT_FILE:identity.certFile,STEER_NODE_KEY_FILE:key});
+    mqttSettings(identity,{STEER_NODE_MQTT_USERNAME:process.env.STEER_NODE_MQTT_USERNAME,
+      STEER_NODE_MQTT_PASSWORD:process.env.STEER_NODE_MQTT_PASSWORD,STEER_NODE_CA_FILE:identity.caFile,STEER_NODE_CERT_FILE:identity.certFile,STEER_NODE_KEY_FILE:key});
     const prepared = join(attempt,'identity.json');
     writeFileSync(prepared,JSON.stringify(identity)+'\n',{mode:0o600});
     linkSync(prepared,manifest);

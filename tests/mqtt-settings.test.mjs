@@ -16,3 +16,20 @@ test('拒绝远程明文、地址内嵌凭据、无证书的 TLS 和错误目标
     assert.throws(() => mqttSettings({...base,...changes},{}));
   }
 });
+
+test('节点改用 WSS 时保留已登记身份，仅使用专属账号并校验服务器证书', () => {
+  const env = {STEER_NODE_MQTT_BROKER_URI:'wss://broker.example:8443/mqtt',
+    STEER_NODE_MQTT_USERNAME:'node-only',STEER_NODE_MQTT_PASSWORD:'fixture',
+    STEER_NODE_CERT_FILE:'/does-not-exist', STEER_NODE_KEY_FILE:'/does-not-exist'};
+  const settings = mqttSettings(base, env);
+  assert.equal(settings.address, env.STEER_NODE_MQTT_BROKER_URI);
+  assert.equal(settings.clientId, base.clientId);
+  assert.equal(settings.engineEpoch, base.engineEpoch);
+  assert.equal(settings.connectOptions.username, env.STEER_NODE_MQTT_USERNAME);
+  assert.equal(settings.connectOptions.password, env.STEER_NODE_MQTT_PASSWORD);
+  assert.equal(settings.connectOptions.rejectUnauthorized, true);
+  for (const key of ['ca', 'cert', 'key']) assert.equal(settings.connectOptions[key], undefined);
+  assert.throws(() => mqttSettings(base, {...env, STEER_NODE_MQTT_PASSWORD:''}));
+  assert.throws(() => mqttSettings(base, {...env, STEER_NODE_MQTT_BROKER_URI:'ws://broker.example/mqtt'}));
+  assert.throws(() => mqttSettings(base, {...env, STEER_NODE_MQTT_BROKER_URI:'wss://broker.example/other'}));
+});

@@ -18,11 +18,12 @@ export function mqttSettings(options, env = process.env) {
   if (!/^[1-9][0-9]{0,18}$/.test(engineId)) throw new Error('引擎 ID 应为十进制字符串');
   const engineEpoch = required(options.engineEpoch, 'engineEpoch');
   const clientId = required(options.clientId, 'clientId');
-  const broker = new URL(required(options.brokerAddress, 'brokerAddress'));
+  const broker = new URL(required(env.STEER_NODE_MQTT_BROKER_URI ?? options.brokerAddress, 'brokerAddress'));
   const tls = broker.protocol === 'mqtts:';
-  if (broker.username || broker.password || broker.search || broker.hash || !['','/'].includes(broker.pathname))
-    throw new Error('Broker 地址只应包含协议、主机和端口');
-  if (!tls && !(broker.protocol === 'mqtt:' && ['127.0.0.1','[::1]'].includes(broker.hostname)))
+  const websocket = broker.protocol === 'wss:';
+  if (broker.username || broker.password || broker.search || broker.hash || (websocket ? broker.pathname !== '/mqtt' : !['','/'].includes(broker.pathname)))
+    throw new Error('Broker 地址格式错误（WSS 路径应为 /mqtt）');
+  if (!tls && !websocket && !(broker.protocol === 'mqtt:' && ['127.0.0.1','[::1]'].includes(broker.hostname)))
     throw new Error('远端 MQTT 连接必须使用 TLS');
   const connectOptions = {clientId, protocolVersion:5, clean:false, reconnectPeriod:2000,
     connectTimeout:10000, properties:{sessionExpiryInterval:86400}};
@@ -30,6 +31,11 @@ export function mqttSettings(options, env = process.env) {
     connectOptions.ca = readFileSync(required(env.STEER_NODE_CA_FILE, 'STEER_NODE_CA_FILE'));
     connectOptions.cert = readFileSync(required(env.STEER_NODE_CERT_FILE, 'STEER_NODE_CERT_FILE'));
     connectOptions.key = readFileSync(required(env.STEER_NODE_KEY_FILE, 'STEER_NODE_KEY_FILE'));
+  }
+  if (websocket) {
+    required(env.STEER_NODE_MQTT_USERNAME, 'STEER_NODE_MQTT_USERNAME');
+    required(env.STEER_NODE_MQTT_PASSWORD, 'STEER_NODE_MQTT_PASSWORD');
+    connectOptions.rejectUnauthorized = true;
   }
   if (env.STEER_NODE_MQTT_USERNAME) connectOptions.username = env.STEER_NODE_MQTT_USERNAME;
   if (env.STEER_NODE_MQTT_PASSWORD) connectOptions.password = env.STEER_NODE_MQTT_PASSWORD;
@@ -43,7 +49,7 @@ export async function runReporter({options, signal, log}) {
   const manifest = resolve(home,'steer-node/identity.json');
   const identity = existsSync(manifest) ? JSON.parse(readFileSync(manifest,'utf8')) : null;
   if (!identity && !options.engineId) throw new Error('尚未接入 Steer，请使用 enroll.mjs 认领节点身份');
-  const settings = identity ? mqttSettings(identity,{STEER_NODE_CA_FILE:identity.caFile,
+  const settings = identity ? mqttSettings(identity,{...process.env, STEER_NODE_CA_FILE:identity.caFile,
     STEER_NODE_CERT_FILE:identity.certFile,STEER_NODE_KEY_FILE:identity.keyFile}) : mqttSettings(options);
   const database = resolve(home, 'hub.db');
   const upstream = resolve(options.appHome || resolve(home,'app'), 'host/version.ts');
@@ -69,7 +75,7 @@ export async function runReporter({options, signal, log}) {
         const envelope = {schemaVersion:1, messageId, type:'OSD', tenant:'steer',
           engineId:settings.engineId, engineEpoch:settings.engineEpoch, operationId:null,
           traceId:messageId, createdAt:now.toISOString(), expiresAt:new Date(+now + 180000).toISOString(),
-          payload:{clientId:settings.clientId, bootId, seq:String(++seq), reportedAt:now.toISOString(),
+          payload:{clientId:settings.clientId, brokerAddress:settings.address, bootId, seq:String(++seq), reportedAt:now.toISOString(),
             nodeVersion:version.version, engineVersion, ...(options.releaseEnabled===true?{nativeAgents:inventory(database)}:{}), workers:workers.slice(offset,offset+128)}};
         await client.publishAsync(settings.topic, JSON.stringify(envelope),
           {qos:1, retain:false, properties:{messageExpiryInterval:180}});
