@@ -5,7 +5,11 @@ import {dirname,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import mqtt from 'mqtt';
 import {releaseHandler,inventory} from './release.mjs';
+import {applyBusinessBinding,submitBusinessEvent} from './business-bindings.mjs';
+import {mailHandler} from './mail.mjs';
 import {observeWorkers} from './workers.mjs';
+import {workerDirectoryHandler} from './directory-operations.mjs';
+import {remoteDirectoryRelay} from './worker-directory-mqtt.mjs';
 import version from './package.json' with {type:'json'};
 
 function required(value, field) {
@@ -73,8 +77,16 @@ export async function runReporter({options, signal, log}) {
   async function report() {
     if (!client.connected || signal.aborted || pending) return;
     try {
-      const workers = observeWorkers(database);
       pending = true;
+      let selfCheck='FAILED';
+      try {
+        const origin=new URL(JSON.parse(readFileSync(resolve(home,'config.json'),'utf8')).url);
+        if(['localhost','127.0.0.1','[::1]'].includes(origin.hostname)) {
+          const response=await fetch(new URL('/healthz',origin),{redirect:'error',signal:AbortSignal.timeout(3000)});
+          if(response.ok && (await response.json()).ok===true) selfCheck='HEALTHY';
+        }
+      } catch { /* 采样超时由 OSD 如实上报。 */ }
+      const workers = observeWorkers(database);
       // 服务端按 Worker 合并观测；分包避免单个大引擎超过接收端的报文上限。
       for (let offset = 0; offset < Math.max(1, workers.length); offset += 128) {
         if (!client.connected || signal.aborted) return;
@@ -83,13 +95,13 @@ export async function runReporter({options, signal, log}) {
         const envelope = {schemaVersion:1, messageId, type:'OSD', tenant:'steer',
           engineId:settings.engineId, engineEpoch:settings.engineEpoch, operationId:null,
           traceId:messageId, createdAt:now.toISOString(), expiresAt:new Date(+now + 180000).toISOString(),
-          payload:{clientId:settings.clientId, mqttClientId:settings.connectOptions.clientId, brokerAddress:settings.address, bootId, seq:String(++seq), reportedAt:now.toISOString(),
+          payload:{selfCheck,clientId:settings.clientId, mqttClientId:settings.connectOptions.clientId, brokerAddress:settings.address, bootId, seq:String(++seq), reportedAt:now.toISOString(),
             nodeVersion:version.version, engineVersion, ...(options.releaseEnabled===true?{nativeAgents:inventory(database)}:{}), workers:workers.slice(offset,offset+128)}};
         await client.publishAsync(settings.topic, JSON.stringify(envelope),
           {qos:1, retain:false, properties:{messageExpiryInterval:180}});
       }
       if(releases && client.connected) {
-        await releases.baseline();
+        await releases?.baseline();
       }
     } catch (e) {
       if (!signal.aborted) log('Worker 采样或 MQTT 上报失败：' + (e.code || e.name));
@@ -99,33 +111,53 @@ export async function runReporter({options, signal, log}) {
   }
   let releases;
   let work=Promise.resolve(), pollTimer, pollScheduled=false;
-  if(options.releaseEnabled===true) {
+  if(options.releaseEnabled===true || options.mailEnabled===true) {
     const base=settings.topic.slice(0,-'up/status'.length);
     const {parseRules}=await import(pathToFileURL(resolve(dirname(upstream),'../protocol/rules.ts')).href);
-    releases=releaseHandler({home,settings,options,engineVersion,signal,
-      parse:text=>parseRules(text,Date.now(),Intl.DateTimeFormat().resolvedOptions().timeZone),
-      send:async(type,operationId,payload,traceId)=>{
+    const send=async(type,operationId,payload,traceId)=>{
         const now=Date.now();
         await client.publishAsync(base+'up/receipt',JSON.stringify({schemaVersion:1,messageId:randomUUID(),
           type,tenant:'steer',engineId:settings.engineId,engineEpoch:settings.engineEpoch,operationId,traceId,
           createdAt:new Date(now).toISOString(),expiresAt:new Date(now+180000).toISOString(),payload}),
           {qos:1,retain:false,properties:{messageExpiryInterval:180}});
-      }});
+      };
+    if(options.releaseEnabled===true) releases=releaseHandler({home,settings,options,engineVersion,signal,send,
+      parse:text=>parseRules(text,Date.now(),Intl.DateTimeFormat().resolvedOptions().timeZone)});
+    const mail=options.mailEnabled===true && mailHandler({home,settings,send,signal,
+      sourceKey:process.env.STEER_MAIL_SOURCE_KEY,channelKey:process.env.STEER_MAIL_CHANNEL_KEY});
+    const roots=process.env.STEER_LOCAL_WORKER_DIRECTORY_ROOTS;
+    const directory=workerDirectoryHandler({home,settings,send,
+      localWorker:process.env.STEER_LOCAL_WORKER_KEY,roots:roots ? JSON.parse(roots) : []});
+    const remoteFile=process.env.STEER_REMOTE_WORKER_DIRECTORY_KEYS_FILE;
+    const remote=remoteDirectoryRelay({home,settings,client,send,
+      secretFiles:remoteFile ? JSON.parse(readFileSync(remoteFile,'utf8')) : {}});
     function enqueue(action) {
       work=work.then(action).catch(e=>log('规则发布或验证失败：'+e.message));
     }
     client.on('message',(topic,bytes,packet)=>{
-      if(packet.retain || bytes.length>400000 || ![base+'down/command',base+'down/event'].includes(topic))return;
-      enqueue(()=>releases.handle(JSON.parse(bytes),topic.slice(base.length)));
+      if(packet.retain || bytes.length>400000)return;
+      if(remote.topics.includes(topic))return enqueue(()=>remote.receipt(topic,bytes));
+      if(![base+'down/command',base+'down/event'].includes(topic))return;
+      enqueue(async()=>{
+        const message=JSON.parse(bytes);
+        if(message.type==='WORKER_DIRECTORY' && topic===base+'down/command') {
+          if(!await remote.command(message)) return directory(message);
+          return;
+        }
+        if(message.type==='PLUGIN_EVENT' && topic===base+'down/event') return submitBusinessEvent(home,settings,message,send,signal);
+        if(message.type==='PLUGIN_BINDING' && topic===base+'down/command') return applyBusinessBinding(home,settings,message,send);
+        if(message.type==='MAIL_RECEIVED' || message.type==='MAIL_ANSWER') return mail && mail(message,topic.slice(base.length));
+        return releases?.handle(message,topic.slice(base.length));
+      });
     });
     client.on('connect',()=>enqueue(async()=>{
-      await client.subscribeAsync([base+'down/command',base+'down/event'],{qos:1});
-      await releases.baseline();
+      await client.subscribeAsync([base+'down/command',base+'down/event',...remote.topics],{qos:1});
+      await releases?.baseline();
     }));
     pollTimer=setInterval(()=>{
       if(!client.connected || pollScheduled)return;
       pollScheduled=true;
-      enqueue(async()=>{try{await releases.poll();}finally{pollScheduled=false;}});
+      enqueue(async()=>{try{await releases?.poll();}finally{pollScheduled=false;}});
     },1000);
   }
   client.on('connect', report);
