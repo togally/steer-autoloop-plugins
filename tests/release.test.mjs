@@ -37,6 +37,29 @@ test('规则发布保留本机规则、命令和凭据边界', () => {
   assert.deepEqual(materialize(m.content, [], [b.rule.name], JSON.parse).parsed.rules, native.rules);
 });
 
+test('新增来源只复用目标身份凭据；保留原通道和来源并拒绝冲突', () => {
+  const channel = { name: '站内待办', answerers: ['existing-owner'] };
+  const next = { ...b, rule: { ...b.rule, channels: ['steer-mail'],
+    when: { source: 'steer-ext-42', types: ['test.done', 'test.ready'] } } };
+  const original = { ...native, channels: { 'steer-mail': channel } };
+  const options = {
+    sources: [{ key: 'steer-ext-42', name: '外部业务插件' }],
+    channelChecks: ['steer-mail'],
+    authorized: (kind, key) => ['source:steer-ext-42', 'channel:steer-mail'].includes(kind + ':' + key),
+  };
+  const result = materialize(JSON.stringify(original), [next], [], JSON.parse, undefined, undefined, options);
+  assert.deepEqual(result.parsed.sources, { ...native.sources, 'steer-ext-42': { name: '外部业务插件' } });
+  assert.deepEqual(result.parsed.channels['steer-mail'], channel);
+  assert.throws(() => materialize(JSON.stringify(original), [next], [], JSON.parse, undefined, undefined,
+    { ...options, authorized: () => false }), /SOURCE_UNAVAILABLE/);
+  assert.throws(() => materialize(JSON.stringify(original), [next], [], JSON.parse, undefined, undefined,
+    { ...options, authorized: (kind) => kind === 'source' }), /CHANNEL_UNAVAILABLE/);
+  assert.throws(() => materialize(JSON.stringify({ ...original,
+    sources: { ...native.sources, 'steer-ext-42': { name: '其他方式', adapter: '/existing' } },
+  }), [next], [], JSON.parse, undefined, undefined, options), /SOURCE_CONFLICT/);
+  assert.deepEqual(materialize(result.content, [], result.names, JSON.parse).parsed.sources, result.parsed.sources);
+});
+
 test('仅原生配置读回匹配后确认生效，重复发布可读回原回执，外部改动可发现', async () => {
   const home = mkdtempSync(join(tmpdir(), 'steer-release-test-')),
     file = join(home, 'rules.json');

@@ -15,6 +15,8 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { amendAgent } from './agent-config.mjs';
+import { observeWorkers } from './workers.mjs';
 
 export const digest = (data) => createHash('sha256').update(data).digest('hex');
 function check(ok, reason) {
@@ -60,29 +62,77 @@ export function inventory(database) {
     })),
   );
 }
-export function materialize(bytes, bindings, previousNames, parse) {
-  const original = JSON.parse(bytes);
+// 只检查目标身份的原生凭据是否存在，不读取或复制其内容。
+function authorizedCredential(database, kind, key) {
+  return withDB(database, (db) => Boolean(db.prepare(
+    "SELECT 1 FROM projections WHERE collection='keys' AND key=?"
+  ).get(kind + ':' + key)));
+}
+
+function mergeSources(original, bindings, declarations, authorized) {
+  check(Array.isArray(declarations) && declarations.length <= 256, '来源声明列表无效');
+  const sources = { ...original.sources };
+  const selected = new Set(bindings.map((binding) => binding.rule?.when?.source));
+  const seen = new Set();
+  for (const { key, name } of declarations) {
+    check(typeof key === 'string' && /^(steer-mail|steer-heartbeat|steer-ext-[1-9]\d{0,18})$/.test(key) &&
+      selected.has(key) && !seen.has(key) &&
+      typeof name === 'string' && name.trim().length > 0 && name.length <= 160, 'SOURCE_CONFLICT');
+    check(authorized?.('source', key), 'SOURCE_UNAVAILABLE');
+    check(!Object.hasOwn(sources, key) || !sources[key].adapter, 'SOURCE_CONFLICT');
+    if (!Object.hasOwn(sources, key)) sources[key] = { name };
+    seen.add(key);
+  }
+  return sources;
+}
+
+export function materialize(bytes, bindings, previousNames, parse, agent, policies, resources = {}) {
+  const original = amendAgent(JSON.parse(bytes), agent, policies);
   check(Array.isArray(bindings) && bindings.length <= 256, '绑定列表无效');
+  const sources = mergeSources(original, bindings, resources.sources ?? [], resources.authorized);
+  const checkedChannels = resources.channelChecks ?? [];
+  check(Array.isArray(checkedChannels) && checkedChannels.length <= 100, 'CHANNEL_UNAVAILABLE');
+  for (const channel of checkedChannels) {
+    check(typeof channel === 'string' && Object.hasOwn(original.channels ?? {}, channel) &&
+      resources.authorized?.('channel', channel), 'CHANNEL_UNAVAILABLE');
+  }
   const managed = new Set(previousNames),
     names = new Set();
   const rules = original.rules.filter((rule) => !managed.has(rule.name));
+  if (agent?.retire) {
+    check(!rules.some(rule => rule.to === agent.agentKey) &&
+      !(original.elsewhere ?? []).some(task => task.to === agent.agentKey), 'AGENT_REFERENCED');
+  }
+  const nativeGroups = new Set(rules.map((rule) => rule.group).filter(Boolean));
+  const nativeRuleNames = new Set(rules.concat(original.elsewhere ?? []).map((rule) => rule.name?.toLowerCase()));
+  const displayNames = new Set();
+  const managedGroups = new Map();
   for (const b of bindings) {
     const r = b.rule;
     check(
       /^[1-9]\d{0,18}$/.test(b.bindingId) && r?.name === 'steer-' + b.bindingId && !names.has(r.name),
       '绑定编号或规则名无效',
     );
-    check(!rules.some((x) => x.name === r.name), '同名规则已由本机维护');
+    check(!nativeRuleNames.has(r.name), 'RULE_NAME_CONFLICT');
+    if (b.displayName) {
+      const displayName = b.displayName.toLowerCase();
+      check(!nativeRuleNames.has(displayName) && !displayNames.has(displayName), 'RULE_NAME_CONFLICT');
+      displayNames.add(displayName);
+    }
     check(
       Object.hasOwn(original.agents, b.agentKey) &&
         original.agents[b.agentKey].worker === b.workerKey &&
         r.to === b.agentKey,
       'AGENT_MISMATCH',
     );
+    // 由上游解析器复验触发器；事件规则仍必须引用节点上已有凭据的来源。
+    const cron = typeof r.when?.cron === 'string';
     check(
-      r.when &&
-        Object.hasOwn(original.sources, r.when.source) &&
-        Object.keys(r).every((k) =>
+      cron || (r.when?.source && Object.hasOwn(sources, r.when.source)),
+      'SOURCE_UNAVAILABLE',
+    );
+    check(
+      Object.keys(r).every((k) =>
           [
             'name',
             'when',
@@ -96,14 +146,26 @@ export function materialize(bytes, bindings, previousNames, parse) {
             'tell',
             'resume',
             'title',
+            'channels',
+            'emits',
           ].includes(k),
         ),
-      '规则字段或事件来源无效',
+      '规则字段无效',
     );
+    if (r.group) {
+      const identity = b.groupId ?? r.group;
+      const previous = managedGroups.get(r.group);
+      check(
+        !nativeGroups.has(r.group) &&
+          (!previous || (previous.identity === identity && previous.parallel === r.parallel)),
+        'GROUP_CONFLICT',
+      );
+      managedGroups.set(r.group, { identity, parallel: r.parallel });
+    }
     names.add(r.name);
     rules.push(r);
   }
-  const content = JSON.stringify({ ...original, rules }, null, 2) + '\n';
+  const content = JSON.stringify({ ...original, sources, rules }, null, 2) + '\n';
   return { content, parsed: parse(content), names: [...names] };
 }
 export function releaseHandler({ home, settings, options, parse, engineVersion, send, signal }) {
@@ -120,19 +182,67 @@ export function releaseHandler({ home, settings, options, parse, engineVersion, 
   }
   const read = () => withDB(database, (db) => config(db));
   const baseline = () => ({ baseHash: digest(readFileSync(file)), proofSeq: String(read().version) });
+  const observedChannels = () => withDB(database, (db) => {
+    const credential = db.prepare("SELECT 1 FROM projections WHERE collection='keys' AND key=?");
+    const channels = config(db)?.value?.channels ?? {};
+    return Object.entries(channels)
+      .filter(([key, channel]) => /^[a-z][a-z0-9-]{0,159}$/.test(key) &&
+        typeof channel.name === 'string' && channel.name.trim().length &&
+        channel.name.length <= 160 && credential.get('channel:' + key))
+      .slice(0, 100).map(([key, channel]) => ({ key, name: channel.name }));
+  });
   const allowedErrors = new Set([
     'AGENT_MISMATCH',
+    'AGENT_POLICY_UNAVAILABLE',
+    'AGENT_REFERENCED',
+    'NO_CONFIGURATION_CHANGE',
     'BASELINE_MISMATCH',
     'LOAD_TIMEOUT',
     'ACTIVE_RELEASE_MISMATCH',
     'NO_RULE_MATCH',
     'SOURCE_UNAVAILABLE',
+    'SOURCE_CONFLICT',
+    'CHANNEL_UNAVAILABLE',
+    'GROUP_CONFLICT',
+    'RULE_NAME_CONFLICT',
   ]);
   const reasonOf = (error) =>
     allowedErrors.has(error.message) ? error.message : 'INVALID_CONFIGURATION';
   async function report(type, operationId, payload, traceId = operationId) {
     await send(type, operationId, { clientId: settings.clientId, ...payload }, traceId);
   }
+  /** 只有已由原生进程加载、受管对象未变化的外部更改，才能成为下一次发布基线。 */
+  async function adoptBaseline(payload, id, trace) {
+    const {generation, oldHash} = payload;
+    const shared = {generation, oldHash};
+    const denied = reason => report('BASELINE_REJECTED', id, {...shared, reason}, trace);
+    if (typeof generation !== 'string' || !/^(0|[1-9]\d{0,18})$/.test(generation) ||
+        typeof oldHash !== 'string' || !/^[a-f0-9]{64}$/.test(oldHash)) return;
+    if (state.pending) return denied('PENDING_RELEASE');
+    const accepted = state.adoptedBase;
+    if (state.generation !== generation || (state.last && oldHash !== state.last.proof.fileHash &&
+        oldHash !== accepted?.hash && oldHash !== accepted?.oldHash)) return denied('IDENTITY_MISMATCH');
+    const raw = readFileSync(file);
+    const current = JSON.parse(raw);
+    const loaded = read();
+    const newHash = digest(raw);
+    if (!isDeepStrictEqual(loaded.value, parse(raw.toString('utf8'))) || digest(readFileSync(file)) !== newHash) {
+      return denied('NATIVE_MISMATCH');
+    }
+    const rules = new Map(current.rules.map(rule => [rule.name, rule]));
+    const managedUnchanged = (state.last?.bindings ?? []).every(binding => {
+      const expected = parse(JSON.stringify({...current, rules:[binding.rule]})).rules[0];
+      return isDeepStrictEqual(loaded.value.rules.find(rule => rule.name === binding.rule.name), expected) &&
+        rules.has(binding.rule.name);
+    }) && Object.entries(state.managedAgents ?? {}).every(([key, spec]) =>
+      isDeepStrictEqual(current.agents[key], spec));
+    if (!managedUnchanged) return denied('MANAGED_CONFIG_CHANGED');
+    const proof = {...shared, newHash, proofSeq:String(loaded.version), loadedMatchesFile:true, managedUnchanged};
+    state.adoptedBase = {hash:newHash, oldHash};
+    save();
+    return report('BASELINE_ADOPTED', id, proof, trace);
+  }
+
   async function apply(p, id, trace) {
     const receipt = (type, more) =>
       report(
@@ -140,7 +250,7 @@ export function releaseHandler({ home, settings, options, parse, engineVersion, 
         id,
         {
           releaseId: id,
-          kind: 'RULE',
+          kind: p.kind,
           generation: p.generation,
           baseGeneration: p.baseGeneration,
           candidateHash: p.candidateHash,
@@ -150,7 +260,7 @@ export function releaseHandler({ home, settings, options, parse, engineVersion, 
         trace,
       );
     try {
-      check(p.releaseId === id && p.kind === 'RULE', '发布标识不符');
+      check(p.releaseId === id && ['RULE','AGENT'].includes(p.kind), '发布标识不符');
       if (state.last?.id === id) {
         check(
           state.last.hash === p.candidateHash &&
@@ -169,9 +279,28 @@ export function releaseHandler({ home, settings, options, parse, engineVersion, 
       if (!state.pending) {
         const before = readFileSync(file);
         check(digest(before) === p.baseHash, 'BASELINE_MISMATCH');
-        const { bindings } = JSON.parse(bytes),
-          { content, names } = materialize(before, bindings, state.names, parse);
-        state.pending = { id, hash: p.candidateHash, before: p.baseHash, content, names, bindings };
+        const { bindings, agent, sources, channelChecks } = JSON.parse(bytes);
+        check((p.kind === 'AGENT') === Boolean(agent), 'AGENT_MISMATCH');
+        if (agent?.retire) {
+          const active = withDB(database, (db) => db.prepare(
+            "SELECT 1 FROM projections WHERE collection='runs' AND json_extract(data,'$.agent')=? " +
+              "AND json_extract(data,'$.state') IN ('queued','claimed') LIMIT 1",
+          ).get(agent.agentKey));
+          check(!active, 'AGENT_REFERENCED');
+        } else if (agent) {
+          check(observeWorkers(database).some((worker) => worker.key === agent.workerKey), 'AGENT_MISMATCH');
+        }
+        const policies = agent?.commandRef ? JSON.parse(process.env.STEER_AGENT_COMMAND_POLICIES || '{}') : {};
+        const { content, names } = materialize(before, bindings, state.names, parse, agent, policies, {
+          sources,
+          channelChecks,
+          authorized: (kind, key) => authorizedCredential(database, kind, key),
+        });
+        if (agent) {
+          check(!isDeepStrictEqual(JSON.parse(before), JSON.parse(content)), 'NO_CONFIGURATION_CHANGE');
+        }
+        state.pending = { id, hash: p.candidateHash, before: p.baseHash, content, names, bindings,
+          managedAgentKey:agent?.agentKey, retireAgent:agent?.retire === true };
         save();
       }
       const job = state.pending;
@@ -186,14 +315,27 @@ export function releaseHandler({ home, settings, options, parse, engineVersion, 
       for (let i = 0; i < 100 && !signal.aborted; i++) {
         const loaded = read();
         if (isDeepStrictEqual(loaded.value, expected) && digest(readFileSync(file)) === fileHash) {
+          const actualAgent = loaded.value.agents[job.managedAgentKey];
           const proof = {
             ...shared,
             effectiveAt: new Date().toISOString(),
             proofSeq: String(loaded.version),
+            ...(actualAgent && {agent:{
+              agentKey:job.managedAgentKey, workerKey:actualAgent.worker, maxActive:actualAgent.maxActive,
+              ...(actualAgent.model ? {model:actualAgent.model} : {}),
+              ...(actualAgent.effort ? {effort:actualAgent.effort} : {}),
+            }}),
+            ...(job.retireAgent && !actualAgent && {agent:{agentKey:job.managedAgentKey, retired:true}}),
           };
           state.last = { id, hash: p.candidateHash, proof, bindings: job.bindings };
           state.generation = String(p.generation);
           state.names = job.names;
+          if (job.managedAgentKey) {
+            state.managedAgents ??= {};
+            if (job.retireAgent) delete state.managedAgents[job.managedAgentKey];
+            else state.managedAgents[job.managedAgentKey] = JSON.parse(job.content).agents[job.managedAgentKey];
+          }
+          delete state.adoptedBase;
           delete state.pending;
           save();
           return await receipt('CONFIG_LOADED', proof);
@@ -232,12 +374,12 @@ export function releaseHandler({ home, settings, options, parse, engineVersion, 
         'ACTIVE_RELEASE_MISMATCH',
       );
       const eligible = state.last.bindings.filter(
-        (b) => b.rule.when.source === p.sourceId && b.rule.when.types.includes(p.eventType),
+        (b) => b.rule.when.source === p.sourceId && b.rule.when.types?.includes(p.eventType),
       );
       const routes = active.value.rules.filter(
         (r) =>
           r.when?.source === p.sourceId &&
-          r.when.types.some(
+          r.when.types?.some(
             (t) =>
               t === '*' ||
               t === p.eventType ||
@@ -359,7 +501,7 @@ export function releaseHandler({ home, settings, options, parse, engineVersion, 
     }
   }
   return {
-    baseline: () => report('CONFIG_BASELINE', null, baseline(), randomUUID()),
+    baseline: () => report('CONFIG_BASELINE', null, { ...baseline(), channels: observedChannels() }, randomUUID()),
     handle: async (message, leaf) => {
       const { type, engineId, engineEpoch, operationId: id, payload: p, traceId } = message;
       check(
@@ -372,6 +514,7 @@ export function releaseHandler({ home, settings, options, parse, engineVersion, 
         '下行信封无效或过期',
       );
       if (type === 'APPLY_CONFIG' && leaf === 'down/command') await apply(p, id, traceId);
+      else if (type === 'ADOPT_BASELINE' && leaf === 'down/command') await adoptBaseline(p, id, traceId);
       else if (type === 'BUSINESS_EVENT' && leaf === 'down/event') await handleEvent(p, id, traceId);
     },
     poll: async () => {
