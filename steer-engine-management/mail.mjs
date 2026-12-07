@@ -7,14 +7,16 @@ const mailId = /^(?:[1-9][0-9]{0,18}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const source = 'steer-mail';
 const draftSource = 'steer-mail-result';
-const ruleName = 'steer-mail-triage';
+const draftChoices = ['帮我起草回复', '确认按期交付', '提出改期'];
+const reschedule = '提出改期';
+const success = ['done', 'nothing'];
 
 function requireMatch(ok, message) {
   if (!ok) throw new Error(message);
 }
 
 // 以原生 run_events 追溯到同一封信。混有其他输入的运行不作为此邮件的证明。
-function onlyRun(db, nativeEvent) {
+function onlyRun(db, nativeEvent, ruleName) {
   const rows = db
     .prepare(
       `
@@ -24,7 +26,7 @@ function onlyRun(db, nativeEvent) {
     .all(nativeEvent);
   const runs = rows
     .map((row) => JSON.parse(row.data))
-    .filter((r) => r.rule === ruleName && r.finished_at && r.last_result);
+    .filter((r) => r.rule === ruleName);
   if (runs.length !== 1) return;
   const run = runs[0];
   const config = db
@@ -39,10 +41,14 @@ function onlyRun(db, nativeEvent) {
 
 function lookup(db, eventId) {
   const native = db
-    .prepare('SELECT id FROM events WHERE source=? AND key=? AND subject=? AND type=?')
+    .prepare('SELECT id,routed FROM events WHERE source=? AND key=? AND subject=? AND type=?')
     .get(source, 'steer-mail-' + eventId, eventId, 'mail.received');
   if (!native) return {};
-  const triage = onlyRun(db, native.id);
+  // 使用原生收信当时保存的路由，续办仍沿原规则，不依赖规则名称或当前配置。
+  const rules = JSON.parse(native.routed);
+  if (rules.length !== 1) return {};
+  const [ruleName] = rules;
+  const triage = onlyRun(db, native.id, ruleName);
   if (!triage) return {};
   const cards = db
     .prepare(
@@ -52,8 +58,11 @@ function lookup(db, eventId) {
     .map((row) => JSON.parse(row.data));
   requireMatch(cards.length <= 1, '同一封信关联了多项决定');
   const card = cards[0];
-  const reply = card?.answer_event && onlyRun(db, card.answer_event);
-  if (!reply) return { triage, card };
+  const notices = db.prepare(
+    "SELECT data FROM projections WHERE collection='cards' AND json_extract(data,'$.run_id')=? AND json_extract(data,'$.kind')='notice'",
+  ).all(triage.run.id).map((row) => JSON.parse(row.data)).filter((row) => row.fyi);
+  const reply = card?.answer_event && onlyRun(db, card.answer_event, ruleName);
+  if (!reply) return { triage, card, notices };
   requireMatch(
     reply.run.agent === triage.run.agent && reply.workerKey === triage.workerKey,
     '续办 Worker 身份不符',
@@ -64,8 +73,13 @@ function lookup(db, eventId) {
   const drafts = emitted.filter(
     (e) => e?.source === draftSource && e.type === 'mail.reply.drafted' && e.subject === eventId,
   );
-  requireMatch(drafts.length <= 1, '续办产生了多份草稿');
-  return { triage, card, reply, draft: drafts[0]?.detail };
+  return { triage, card, notices, reply, draft: drafts.length === 1 ? drafts[0]?.detail : null };
+}
+
+function isCalendarDate(date) {
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date.startsWith('0000')) return false;
+  const instant = new Date(date);
+  return Number.isFinite(instant.getTime()) && instant.toISOString().slice(0, 10) === date;
 }
 
 export function mailHandler({ home, settings, send, sourceKey, channelKey, signal }) {
@@ -112,7 +126,7 @@ export function mailHandler({ home, settings, send, sourceKey, channelKey, signa
       send(
         kind,
         eventId,
-        { eventId, clientId: settings.clientId, runId: run.runId, workerKey: run.workerKey, ...fields },
+        { eventId, clientId: settings.clientId, ...run && { runId: run.runId, workerKey: run.workerKey }, ...fields },
         traceId,
       );
     if (incoming) {
@@ -130,34 +144,46 @@ export function mailHandler({ home, settings, send, sourceKey, channelKey, signa
         detail:
           detail.length <= 4000 ? detail.join('') : detail.slice(0, 3980).join('') + '\n（下文已截断）',
       });
+      if (Array.isArray(result.routed) && result.routed.length === 0) {
+        await report('MAIL_IGNORED');
+        return;
+      }
       requireMatch(
-        result.routed?.length === 1 && result.routed[0] === ruleName,
+        result.routed?.length === 1,
         '邮件未匹配唯一的分诊规则',
       );
     }
-    let { triage, card, reply, draft } = read(eventId);
+    let { triage, card, notices, reply, draft } = read(eventId);
     if (!triage) return;
-    if (!card) {
-      if (incoming && ['done', 'nothing'].includes(triage.run.state))
-        await report('MAIL_SETTLED', triage, { summary: triage.run.summary });
-      return;
-    }
-    const cardId = String(card.id);
-    const options = JSON.parse(card.options);
     if (incoming) {
-      if (card.state === 'open')
+      if (!triage.run.finished_at) return;
+      if (!success.includes(triage.run.state)) {
+        await report('MAIL_FAILED', triage, { reason: 'EXECUTION_STOPPED' });
+      } else if (card?.state === 'open') {
         await report('MAIL_CARD', triage, {
-          cardId,
+          cardId: String(card.id),
           version: card.version,
           kind: 'ask',
           title: card.title,
           text: card.text,
-          options,
+          options: JSON.parse(card.options),
         });
+      } else if (notices.length === 1) {
+        const [notice] = notices;
+        await report('MAIL_NOTICE', triage, { title: notice.title, summary: notice.text });
+      } else if (notices.length > 1) {
+        await report('MAIL_FAILED', triage, { reason: 'INVALID_RESULT' });
+      } else {
+        await report('MAIL_IGNORED', triage);
+      }
       return;
     }
+    if (!card) return;
+    const cardId = String(card.id);
+    const options = JSON.parse(card.options);
     requireMatch(
       cardId === p.cardId &&
+        uuid.test(p.requestId) &&
         typeof p.by === 'string' &&
         p.by.length > 0 &&
         Number.isInteger(p.choice) &&
@@ -165,24 +191,37 @@ export function mailHandler({ home, settings, send, sourceKey, channelKey, signa
         p.choice < options.length,
       '回答与待办不符',
     );
+    const needsDate = options[p.choice] === reschedule;
+    requireMatch(needsDate ? isCalendarDate(p.decisionDate) : p.decisionDate == null, '新的交付日期无效');
+    const answerFields = { cardId, requestId: p.requestId };
     const ref = 'steer-mail-' + eventId + '-' + cardId;
     if (card.state === 'open') {
       requireMatch(p.version === card.version, '回答的待办版本已更新');
       // 此命令证明平台已保存并展示提问；先登记稳定 ref，再按原生通道约束提交回答。
       await post('/v1/cards/' + cardId + '/delivered', channelKey, { version: card.version, ref });
-      await post('/v1/cards/' + cardId + '/answer', channelKey, { choice: p.choice, by: p.by, ref });
+      const decision = { choice: p.choice, by: p.by, ref };
+      if (needsDate) decision.text = p.decisionDate;
+      await post('/v1/cards/' + cardId + '/answer', channelKey, decision);
       ({ card, reply, draft } = read(eventId));
     }
-    requireMatch(card?.choice === p.choice && card.by === p.by, '重复回答与已确认的选择不符');
-    if (!reply || !['done', 'nothing'].includes(reply.run.state)) return;
-    if (options[p.choice] === '帮我起草回复') {
-      requireMatch(
-        reply.run.state === 'done' && typeof draft === 'string' && draft.trim(),
-        '未收到本次续办的回复草稿',
-      );
-      await report('MAIL_DRAFT', reply, { cardId, body: draft });
+    requireMatch(
+      card?.choice === p.choice && card.by === p.by && (card.answer ?? null) === (p.decisionDate ?? null),
+      '重复回答与已确认的选择或日期不符',
+    );
+    if (!reply?.run.finished_at) {
+      await report('MAIL_ANSWERED', triage, answerFields);
+      return;
+    }
+    if (!success.includes(reply.run.state)) {
+      await report('MAIL_FAILED', reply, { ...answerFields, reason: 'EXECUTION_STOPPED' });
+    } else if (draftChoices.includes(options[p.choice])) {
+      if (reply.run.state === 'done' && typeof draft === 'string' && draft.trim()) {
+        await report('MAIL_DRAFT', reply, { ...answerFields, body: draft });
+      } else {
+        await report('MAIL_FAILED', reply, { ...answerFields, reason: 'MISSING_DRAFT' });
+      }
     } else {
-      await report('MAIL_SETTLED', reply, { cardId, summary: reply.run.summary });
+      await report('MAIL_SETTLED', reply, { ...answerFields, summary: reply.run.summary });
     }
   };
 }

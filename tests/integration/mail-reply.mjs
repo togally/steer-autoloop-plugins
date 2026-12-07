@@ -15,6 +15,7 @@ try {
   process.env.AGENT_AUTOLOOP_HOME = home;
   process.env.AGENT_AUTOLOOP_RULES = join(home, 'rules.json');
   const rule = JSON.parse(readFileSync(new URL('../../examples/mail-triage-rule.json', import.meta.url)));
+  rule.name = process.argv[3] ?? rule.name;
   rule.cwd = home;
   writeFileSync(
     process.env.AGENT_AUTOLOOP_RULES,
@@ -135,7 +136,86 @@ try {
   await handle(answer, 'down/command');
   assert.deepEqual(messages.at(-1), draft);
   assert.equal(await take(), null);
-  console.log('邮件重投只产生一次分诊；测试用户作答后原生 Worker 续办一次，完整草稿按原卡回传。');
+
+  async function receive(subject, body) {
+    const id = crypto.randomUUID();
+    const event = {...mail, operationId: id, traceId: crypto.randomUUID(),
+      payload: {eventId: id, subject, sender: 'fixture@example.test', body}};
+    await handle(event, 'down/event');
+    const job = await take();
+    assert.equal(job.context.events[0].subject, id);
+    return {id, event, job};
+  }
+
+  for (const [choice, decisionDate, missing] of [[0, null, false], [1, '2027-01-15', false], [0, null, true]]) {
+    const {id, event, job} = await receive('确认交付', '请确认能否按原计划于周五交付');
+    await call('/v1/runs/' + job.run + '/result', job.token, {
+      outcome: 'done', summary: '需要确认日期',
+      ask: [{title: '确认交付安排', text: '原计划周五交付。',
+        options: ['确认按期交付', '提出改期'], about: '待办：' + id}],
+    });
+    await handle(event, 'down/event');
+    const ask = messages.at(-1);
+    assert.equal(ask.type, 'MAIL_CARD');
+    const decision = {
+      ...event, type: 'MAIL_ANSWER',
+      payload: {eventId: id, cardId: ask.payload.cardId, version: ask.payload.version,
+        choice, by: 'test-owner', decisionDate, requestId: crypto.randomUUID()},
+    };
+    if (decisionDate) {
+      await assert.rejects(handle({...decision, payload: {...decision.payload, decisionDate: null}}, 'down/command'));
+      await assert.rejects(handle({...decision, payload: {...decision.payload, decisionDate: '2027-02-29'}}, 'down/command'));
+    }
+    await handle(decision, 'down/command');
+    const acknowledged = messages.at(-1);
+    assert.equal(acknowledged.type, 'MAIL_ANSWERED');
+    assert.equal(acknowledged.payload.requestId, decision.payload.requestId);
+    await handle(decision, 'down/command');
+    assert.deepEqual(messages.at(-1), acknowledged);
+    if (decisionDate) {
+      await assert.rejects(handle({...decision, payload: {...decision.payload, decisionDate: '2027-01-16'}}, 'down/command'));
+    }
+    const continuation = await take();
+    assert.equal(continuation.context.answers.length, 1);
+    assert.equal(continuation.context.answers[0].choice, choice);
+    assert.equal(continuation.context.answers[0].text, decisionDate);
+    const body = decisionDate ? '您好，建议将交付改至 ' + decisionDate + '。' : '您好，确认周五按原计划交付。';
+    await call('/v1/runs/' + continuation.run + '/result', continuation.token, {
+      outcome: 'done', summary: '处理结束',
+      events: missing ? [] : [{id: id + '-draft', type: 'mail.reply.drafted', subject: id, detail: body}],
+    });
+    await handle(decision, 'down/command');
+    const final = messages.at(-1);
+    assert.equal(final.type, missing ? 'MAIL_FAILED' : 'MAIL_DRAFT');
+    assert.equal(final.payload.runId, String(continuation.run));
+    if (missing) assert.equal(final.payload.reason, 'MISSING_DRAFT');
+    else assert.equal(final.payload.body, body);
+    await handle(decision, 'down/command');
+    assert.deepEqual(messages.at(-1), final);
+    assert.equal(await take(), null);
+  }
+
+  const notice = await receive('验收归档', '12 份验收材料备份校验完成。');
+  await call('/v1/runs/' + notice.job.run + '/result', notice.job.token, {
+    outcome: 'done', summary: '仅通知',
+    notice: [{title: '验收材料归档', text: '12 份验收材料备份校验完成。', fyi: true}],
+  });
+  await handle(notice.event, 'down/event');
+  const notification = messages.at(-1);
+  assert.equal(notification.type, 'MAIL_NOTICE');
+  assert.equal(notification.payload.summary, '12 份验收材料备份校验完成。');
+  assert.equal(notification.payload.options, undefined);
+  const ignored = await receive('无关来信', '无关示例');
+  await call('/v1/runs/' + ignored.job.run + '/result', ignored.job.token, {outcome: 'nothing'});
+  await handle(ignored.event, 'down/event');
+  assert.equal(messages.at(-1).type, 'MAIL_IGNORED');
+  const stopped = await receive('中断处理', '模拟任务停止');
+  await call('/v1/runs/' + stopped.job.run + '/result', stopped.job.token, {outcome: 'cancelled'});
+  await handle(stopped.event, 'down/event');
+  assert.equal(messages.at(-1).type, 'MAIL_FAILED');
+  assert.equal(messages.at(-1).payload.reason, 'EXECUTION_STOPPED');
+  assert.equal(await take(), null);
+  console.log('旧卡、按期、改期、通知、无匹配、缺草稿和中断均走过原生协议；重投没有重复分诊或续办。');
 } finally {
   if (server) {
     server.closeAllConnections();
