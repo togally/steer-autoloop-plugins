@@ -1,0 +1,141 @@
+import {randomUUID} from 'node:crypto';
+import {existsSync, readFileSync} from 'node:fs';
+import {homedir} from 'node:os';
+import {dirname,resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import mqtt from 'mqtt';
+import {releaseHandler,inventory} from './release.mjs';
+import {observeWorkers} from './workers.mjs';
+import version from './package.json' with {type:'json'};
+
+function required(value, field) {
+  if (typeof value !== 'string' || !value.trim()) throw new Error('缺少 ' + field);
+  return value;
+}
+
+export function mqttSettings(options, env = process.env) {
+  const engineId = required(options.engineId, 'engineId');
+  if (!/^[1-9][0-9]{0,18}$/.test(engineId)) throw new Error('引擎 ID 应为十进制字符串');
+  const engineEpoch = required(options.engineEpoch, 'engineEpoch');
+  const clientId = required(options.clientId, 'clientId');
+  const broker = new URL(required(env.STEER_NODE_MQTT_BROKER_URI ?? options.brokerAddress, 'brokerAddress'));
+  const tls = broker.protocol === 'mqtts:';
+  const websocket = broker.protocol === 'wss:';
+  if (broker.username || broker.password || broker.search || broker.hash || (websocket ? broker.pathname !== '/mqtt' : !['','/'].includes(broker.pathname)))
+    throw new Error('Broker 地址格式错误（WSS 路径应为 /mqtt）');
+  if (!tls && !websocket && !(broker.protocol === 'mqtt:' && ['127.0.0.1','[::1]'].includes(broker.hostname)))
+    throw new Error('远端 MQTT 连接必须使用 TLS');
+  const connectOptions = {clientId, protocolVersion:5, clean:false, reconnectPeriod:2000,
+    connectTimeout:10000, properties:{sessionExpiryInterval:86400}};
+  if (tls) {
+    connectOptions.ca = readFileSync(required(env.STEER_NODE_CA_FILE, 'STEER_NODE_CA_FILE'));
+    connectOptions.cert = readFileSync(required(env.STEER_NODE_CERT_FILE, 'STEER_NODE_CERT_FILE'));
+    connectOptions.key = readFileSync(required(env.STEER_NODE_KEY_FILE, 'STEER_NODE_KEY_FILE'));
+  }
+  if (websocket) {
+    required(env.STEER_NODE_MQTT_USERNAME, 'STEER_NODE_MQTT_USERNAME');
+    required(env.STEER_NODE_MQTT_PASSWORD, 'STEER_NODE_MQTT_PASSWORD');
+    // WSS 可使用 Broker 分配的连接名称，节点签发身份仍用于所有回执。
+    if (env.STEER_NODE_MQTT_CLIENT_ID !== undefined) {
+      const match = /^([a-z][a-z0-9]*(?:-[a-z0-9]+)*)-steer-autoloop-([0-9]{3,19})$/.exec(env.STEER_NODE_MQTT_CLIENT_ID);
+      if (!match || match[1].length > 20 || match[2] === '000' ||
+          (match[2].length > 3 && match[2][0] === '0') || BigInt(match[2]) > 9223372036854775807n)
+        throw new Error('STEER_NODE_MQTT_CLIENT_ID 格式错误');
+      connectOptions.clientId = env.STEER_NODE_MQTT_CLIENT_ID;
+    }
+    connectOptions.rejectUnauthorized = true;
+  }
+  if (env.STEER_NODE_MQTT_USERNAME) connectOptions.username = env.STEER_NODE_MQTT_USERNAME;
+  if (env.STEER_NODE_MQTT_PASSWORD) connectOptions.password = env.STEER_NODE_MQTT_PASSWORD;
+  return {engineId, engineEpoch, clientId, address:broker.href, connectOptions,
+    topic:'steer/v1/steer/engines/' + engineId + '/up/status'};
+}
+
+export async function runReporter({options, signal, log}) {
+  const home = process.env.AGENT_AUTOLOOP_HOME || resolve(homedir(), '.agent-autoloop');
+  // 已领证节点从原子写入的本地身份文件取得专属连接信息。
+  const manifest = resolve(home,'steer-node/identity.json');
+  const identity = existsSync(manifest) ? JSON.parse(readFileSync(manifest,'utf8')) : null;
+  if (!identity && !options.engineId) throw new Error('尚未接入 Steer，请使用 enroll.mjs 认领节点身份');
+  const settings = identity ? mqttSettings(identity,{...process.env, STEER_NODE_CA_FILE:identity.caFile,
+    STEER_NODE_CERT_FILE:identity.certFile,STEER_NODE_KEY_FILE:identity.keyFile}) : mqttSettings(options);
+  const database = resolve(home, 'hub.db');
+  const upstream = resolve(options.appHome || resolve(home,'app'), 'host/version.ts');
+  const {versionName} = await import(pathToFileURL(upstream).href);
+  const engineVersion = versionName();
+  const bootId = randomUUID();
+  let seq = 0n;
+  const client = mqtt.connect(settings.address, {...settings.connectOptions, manualConnect:true});
+  client.on('error', e => log('MQTT 连接异常：' + (e.code || e.name)));
+  // 每次连接立即采样。离线期间不积压观测，重连时重新读取数据库。
+  let timer;
+  let pending = false;
+  async function report() {
+    if (!client.connected || signal.aborted || pending) return;
+    try {
+      const workers = observeWorkers(database);
+      pending = true;
+      // 服务端按 Worker 合并观测；分包避免单个大引擎超过接收端的报文上限。
+      for (let offset = 0; offset < Math.max(1, workers.length); offset += 128) {
+        if (!client.connected || signal.aborted) return;
+        const now = new Date();
+        const messageId = randomUUID();
+        const envelope = {schemaVersion:1, messageId, type:'OSD', tenant:'steer',
+          engineId:settings.engineId, engineEpoch:settings.engineEpoch, operationId:null,
+          traceId:messageId, createdAt:now.toISOString(), expiresAt:new Date(+now + 180000).toISOString(),
+          payload:{clientId:settings.clientId, mqttClientId:settings.connectOptions.clientId, brokerAddress:settings.address, bootId, seq:String(++seq), reportedAt:now.toISOString(),
+            nodeVersion:version.version, engineVersion, ...(options.releaseEnabled===true?{nativeAgents:inventory(database)}:{}), workers:workers.slice(offset,offset+128)}};
+        await client.publishAsync(settings.topic, JSON.stringify(envelope),
+          {qos:1, retain:false, properties:{messageExpiryInterval:180}});
+      }
+      if(releases && client.connected) {
+        await releases.baseline();
+      }
+    } catch (e) {
+      if (!signal.aborted) log('Worker 采样或 MQTT 上报失败：' + (e.code || e.name));
+    } finally {
+      pending = false;
+    }
+  }
+  let releases;
+  let work=Promise.resolve(), pollTimer, pollScheduled=false;
+  if(options.releaseEnabled===true) {
+    const base=settings.topic.slice(0,-'up/status'.length);
+    const {parseRules}=await import(pathToFileURL(resolve(dirname(upstream),'../protocol/rules.ts')).href);
+    releases=releaseHandler({home,settings,options,engineVersion,signal,
+      parse:text=>parseRules(text,Date.now(),Intl.DateTimeFormat().resolvedOptions().timeZone),
+      send:async(type,operationId,payload,traceId)=>{
+        const now=Date.now();
+        await client.publishAsync(base+'up/receipt',JSON.stringify({schemaVersion:1,messageId:randomUUID(),
+          type,tenant:'steer',engineId:settings.engineId,engineEpoch:settings.engineEpoch,operationId,traceId,
+          createdAt:new Date(now).toISOString(),expiresAt:new Date(now+180000).toISOString(),payload}),
+          {qos:1,retain:false,properties:{messageExpiryInterval:180}});
+      }});
+    function enqueue(action) {
+      work=work.then(action).catch(e=>log('规则发布或验证失败：'+e.message));
+    }
+    client.on('message',(topic,bytes,packet)=>{
+      if(packet.retain || bytes.length>400000 || ![base+'down/command',base+'down/event'].includes(topic))return;
+      enqueue(()=>releases.handle(JSON.parse(bytes),topic.slice(base.length)));
+    });
+    client.on('connect',()=>enqueue(async()=>{
+      await client.subscribeAsync([base+'down/command',base+'down/event'],{qos:1});
+      await releases.baseline();
+    }));
+    pollTimer=setInterval(()=>{
+      if(!client.connected || pollScheduled)return;
+      pollScheduled=true;
+      enqueue(async()=>{try{await releases.poll();}finally{pollScheduled=false;}});
+    },1000);
+  }
+  client.on('connect', report);
+  try {
+    if (signal.aborted) return;
+    client.connect();
+    timer = setInterval(report, 30000);
+    await new Promise(resolve => signal.addEventListener('abort', resolve, {once:true}));
+  } finally {
+    clearInterval(timer);clearInterval(pollTimer);
+    await client.endAsync(true);
+  }
+}
