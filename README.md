@@ -80,3 +80,18 @@ node steer-engine-management/enroll.mjs --server https://steer.example.test --br
 绑定已有原生 Agent 后，Steer 发出带基线摘要的候选规则。管理插件保留本机其他规则和 Agent 的执行配置，使用原生规则解析器验证候选，再原子替换配置文件。读取引擎实际加载的配置并核对成功后才发送 LOADED。配置冲突或解析失败会给出原因。操作记录保存在引擎主目录下的 steer-node/release-state.json，正常重启会继续使用同一份记录。
 
 验证申请需要在隔离环境登记来源 `steer-application`，给管理通道配置只属于这个来源的本机 `testSourceKey`。Steer 的验证入口投递 `application.progress`。管理插件用原生事件接口提交，以该事件关联的运行、完成结果及接单时的配置核对 Agent 与 Worker。建议选择一个使用本机测试脚本的 Agent，测试申请不涉及真实业务。
+
+### 邮箱分诊与待办续办
+
+邮箱账号由 Steer 的 Java 邮箱插件读取。Autoloop 节点复用引擎管理插件的 MQTT 连接，把这封信交给指定的原生 Agent。当用户在 Steer 待办选择「帮我起草回复」，同一 Agent 领取引擎根据卡片回答生成的下一轮任务。结果以草稿形式返回 Steer 供审阅。
+
+1. 在目标引擎的规则配置中声明来源 `steer-mail`（收信）、`steer-mail-result`（草稿），以及通道 `steer-mail`（平台待办）。为收信来源和平台待办通道分别生成原生密钥，并以环境变量 `STEER_MAIL_SOURCE_KEY`、`STEER_MAIL_CHANNEL_KEY` 提供给管理插件进程。
+2. 将[邮箱分诊规则](examples/mail-triage-rule.json)加入引擎规则。把 `to` 改为目标 Worker 已绑定的 Agent，把 `cwd` 改为该 Worker 有权访问的专用目录。保留规则名称、来源、通道和草稿事件类型，以便按同一封邮件核对两轮执行。
+3. 在引擎管理插件配置中启用 `mailEnabled: true`。沿用本引擎的 MQTT 主题与身份；本机 `config.json` 的 `url` 应指向该引擎的回环 HTTP 地址。插件用来源密钥调用原生事件接口，用通道密钥登记卡片送达、提交本人回答，并从本机数据库读取实际执行结果。
+4. 平台在收到分诊卡片或无需回复回执前重投相同邮件；收到回答后重投相同回答，直到取得草稿或结束回执。邮件 UUID、卡片编号、答题人、所选选项和原生执行记录共同限定结果归属。实际投递使用每个引擎独立的 MQTT 主题，禁止日志记录邮件正文和密钥。
+
+隔离集成测试用两轮原生 Worker 协议验证卡片追溯、重复提交和草稿回传。
+
+```sh
+node tests/integration/mail-reply.mjs /path/to/agent-autoloop/app
+```
