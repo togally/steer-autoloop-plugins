@@ -301,18 +301,20 @@ export function releaseHandler({ home, settings, options, parse, engineVersion, 
           .find((r) => r.rule === e.b.rule.name && r.finished_at);
         if (!run) return;
         const worker = config(db, run.rules_version)?.value?.agents?.[run.agent]?.worker;
-        const ok =
-          run.state === 'done' &&
+        const matches =
           run.last_result &&
           String(run.rules_version) === e.version &&
           run.agent === e.b.agentKey &&
           worker === e.b.workerKey;
+        let state = 'FAILED';
+        if (matches && run.state === 'done') state = 'DONE';
+        if (matches && run.state === 'nothing') state = 'NOTHING';
         return {
           runId: String(run.id),
           workerKey: worker,
           agentKey: run.agent,
-          state: ok ? 'DONE' : 'FAILED',
-          reason: ok ? null : '实际执行结果、规则或 Worker 与发布记录不一致',
+          state,
+          reason: state === 'FAILED' ? '实际执行结果、规则或 Worker 与发布记录不一致' : null,
         };
       });
       if (!result) return;
