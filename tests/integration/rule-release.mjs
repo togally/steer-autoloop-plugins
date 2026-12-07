@@ -78,22 +78,6 @@ try {
     messages.map((m) => m.type),
     ['CONFIG_BASELINE', 'CONFIG_WRITTEN', 'CONFIG_LOADED'],
   );
-  await client.handle(
-    {
-      ...base,
-      type: 'BUSINESS_EVENT',
-      operationId: '77',
-      payload: {
-        eventId: '77',
-        releaseId: '66',
-        sourceId: source,
-        eventType: 'application.progress',
-        applicationId: 'QA-123',
-      },
-    },
-    'down/event',
-  );
-  assert.equal(messages.at(-1).type, 'EVENT_ACCEPTED', JSON.stringify(messages.at(-1)));
   async function call(path, key, payload) {
     const res = await fetch(url + path, {
       method: payload ? 'POST' : 'GET',
@@ -103,20 +87,39 @@ try {
     assert.equal(res.status, 200);
     return await res.json();
   }
-  assert.equal((await call('/v1/work?claim=check-a&capacity=1&wait=0', workers[0])).job, null);
-  const { job } = await call('/v1/work?claim=check-b&capacity=1&wait=0', workers[1]);
-  assert.equal(job.context.events[0].subject, 'QA-123');
-  await call('/v1/runs/' + job.run + '/started', job.token, {});
-  await call('/v1/runs/' + job.run + '/result', job.token, {
-    outcome: 'done',
-    summary: '虚构申请已核验',
-  });
-  await client.poll();
-  const { type, payload } = messages.at(-1);
-  assert.equal(type, 'RUN_FACT');
-  assert.equal(payload.state, 'DONE');
-  assert.equal(payload.workerKey, 'worker-b');
-  assert.equal(payload.runId, String(job.run));
+  for (const [eventId, outcome] of [['77', 'done'], ['78', 'nothing']]) {
+    const applicationId = 'QA-' + eventId;
+    await client.handle(
+      {
+        ...base,
+        type: 'BUSINESS_EVENT',
+        operationId: eventId,
+        payload: {
+          eventId: eventId,
+          releaseId: '66',
+          sourceId: source,
+          eventType: 'application.progress',
+          applicationId: applicationId,
+        },
+      },
+      'down/event',
+    );
+    assert.equal(messages.at(-1).type, 'EVENT_ACCEPTED', JSON.stringify(messages.at(-1)));
+    assert.equal((await call('/v1/work?claim=check-a&capacity=1&wait=0', workers[0])).job, null);
+    const { job } = await call('/v1/work?claim=check-b-' + eventId + '&capacity=1&wait=0', workers[1]);
+    assert.equal(job.context.events[0].subject, applicationId);
+    await call('/v1/runs/' + job.run + '/started', job.token, {});
+    await call('/v1/runs/' + job.run + '/result', job.token, {
+      outcome: outcome,
+      summary: '虚构申请已核验',
+    });
+    await client.poll();
+    const { type, payload } = messages.at(-1);
+    assert.equal(type, 'RUN_FACT');
+    assert.equal(payload.state, outcome.toUpperCase());
+    assert.equal(payload.workerKey, 'worker-b');
+    assert.equal(payload.runId, String(job.run));
+  }
   console.log('原生引擎已确认加载；worker-a 未领到，worker-b 接单并回传虚构申请结果。');
 } finally {
   if (server) {
