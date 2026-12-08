@@ -48,6 +48,7 @@ export function mqttSettings(options, env = process.env) {
         throw new Error('STEER_NODE_MQTT_CLIENT_ID 格式错误');
       connectOptions.clientId = env.STEER_NODE_MQTT_CLIENT_ID;
     }
+    if (env.STEER_NODE_CA_FILE) connectOptions.ca = readFileSync(env.STEER_NODE_CA_FILE);
     connectOptions.rejectUnauthorized = true;
   }
   if (env.STEER_NODE_MQTT_USERNAME) connectOptions.username = env.STEER_NODE_MQTT_USERNAME;
@@ -90,15 +91,13 @@ export async function runReporter({options, signal, log}) {
   // 每次连接立即采样。离线期间不积压观测，重连时重新读取数据库。
   let timer;
   let pending = false;
-  let activationReported = false;
   function recordActivation(result) {
-    if (activationReported || typeof options.activationId !== 'string') return;
+    if (typeof options.activationId !== 'string') return;
     const receipt = resolve(home,'steer-node/activation.json');
     const tmp = receipt + '.' + bootId;
     writeFileSync(tmp,JSON.stringify({activationId:options.activationId,engineId:settings.engineId,
       clientId:settings.clientId,...result}),{mode:0o600});
     renameSync(tmp,receipt);
-    activationReported = !result.error;
   }
   async function report() {
     if (!client.connected || signal.aborted || pending) return;
@@ -126,7 +125,8 @@ export async function runReporter({options, signal, log}) {
         await client.publishAsync(settings.topic, JSON.stringify(envelope),
           {qos:1, retain:false, properties:{messageExpiryInterval:180}});
       }
-      recordActivation({workers:workers.length,reportedAt:new Date().toISOString()});
+      recordActivation({workers:workers.length,reportedAt:new Date().toISOString(),
+        localWorkerLastSeenAt:workers.find(worker => worker.key === options.activationWorker)?.lastSeenAt ?? null});
       if(releases && client.connected) {
         await releases?.baseline();
       }

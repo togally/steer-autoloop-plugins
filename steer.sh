@@ -27,7 +27,8 @@ node -e 'if (+process.versions.node.split(".")[0] < 24) { console.error("需要 
 if [[ "$action" == install ]]; then
   src="$base/steer-engine-management"
   mkdir -p "$active/plugins"
-  if [[ -d "$plugin/node_modules" ]] && diff -qr -x node_modules "$src" "$plugin" >/dev/null; then
+  if [[ -d "$plugin/node_modules" ]] && diff -qr -x node_modules "$src" "$plugin" >/dev/null &&
+     (cd "$plugin" && node --input-type=module -e "await import('./reporter.mjs')" >/dev/null 2>&1); then
     echo '引擎管理插件已是当前版本'; exit
   fi
   staging="$(mktemp -d "$active/.steer-install-XXXXXX")"
@@ -52,7 +53,14 @@ const id = read('identity.json');
 console.log('引擎 '+id.engineId+'，客户端 '+id.clientId);
 if (existsSync(join(home,'steer-node/activation.json'))) {
   const ack = read('activation.json');
-  if (ack.clientId === id.clientId) console.log(ack.error || ('最近启动回执 '+ack.reportedAt+'，Worker 数 '+ack.workers));
+  if (ack.clientId === id.clientId) {
+    if (ack.error) console.log(ack.error);
+    else {
+      const stale = Date.now() - Date.parse(ack.reportedAt) > 90000;
+      console.log((stale ? '上报已超过 90 秒，检查节点服务。' : '')+'最近 MQTT 回执 '+ack.reportedAt);
+      if (ack.localWorkerLastSeenAt) console.log('本机 Worker 最近报到 '+ack.localWorkerLastSeenAt);
+    }
+  }
 }
 JS
 else

@@ -1,0 +1,30 @@
+name: 节点接入与业务回归
+on:
+  pull_request:
+  push:
+    branches: [develop]
+permissions:
+  contents: read
+jobs:
+  acceptance:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/checkout@v4
+        with:
+          repository: KKKKhazix/agent-autoloop
+          ref: bfa6d79d09ab60c410337ffe579de8475edb721d
+          path: upstream
+          persist-credentials: false
+      - run: npm ci --prefix steer-engine-management --omit=dev
+      - run: node --test tests/*.test.mjs
+      - run: node tests/integration/unassigned-worker.mjs "$PWD/upstream"
+      - run: node tests/integration/rule-release.mjs "$PWD/upstream"
+      - run: node tests/integration/mail-reply.mjs "$PWD/upstream"

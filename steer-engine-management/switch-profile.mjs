@@ -3,6 +3,7 @@ import {execFileSync} from 'node:child_process';
 import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {readCode} from './code-input.mjs';
 import {DatabaseSync} from 'node:sqlite';
 
 const home = resolve(process.env.AGENT_AUTOLOOP_HOME);
@@ -40,12 +41,15 @@ function restore() {
   console.log('原引擎已恢复上报。');
 }
 
-function switchEngine() {
+async function switchEngine() {
   if (existsSync(tx)) {
     restore();
     return;
   }
   const current = JSON.parse(readFileSync(join(state,'identity.json')));
+  // 用户取消或空输入时，原服务应继续上报。
+  const code = await readCode();
+  if (!code) throw new Error('未输入接入码，仍使用当前引擎');
   const staging = mkdtempSync(join(home,'.steer-preparing-'));
   copyFileSync(config,join(staging,'config.json'));
   copyFileSync(rules,join(staging,'rules.json'));
@@ -54,7 +58,8 @@ function switchEngine() {
     stop();
     renameSync(state,join(tx,'previous'));
     mkdirSync(state,{mode:0o700});
-    run('enroll.mjs',[...process.argv.slice(2),'--switch-from',current.engineId]);
+    execFileSync(process.execPath,[join(import.meta.dirname,'enroll.mjs'),...process.argv.slice(2),'--switch-from',current.engineId],
+      {input:code,stdio:['pipe','inherit','inherit']});
     // 仅停用原引擎下发的规则；实例的端口、Worker、原生规则及任务库仍沿用。
     const journal = join(tx,'previous','release-state.json');
     if (existsSync(journal)) {
@@ -76,7 +81,7 @@ function switchEngine() {
 try {
   // OS 关闭进程连接时释放排他锁，异常退出后可以安全重试。
   lock.exec('BEGIN EXCLUSIVE');
-  switchEngine();
+  await switchEngine();
 } catch (error) {
   console.error(error.code === 'ERR_SQLITE_ERROR' ? '另一个切换操作正在运行或锁文件不可用' : error.message);
   process.exitCode=1;

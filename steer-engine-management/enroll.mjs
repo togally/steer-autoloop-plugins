@@ -3,27 +3,10 @@ import {execFileSync} from 'node:child_process';
 import {existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
-import {createInterface} from 'node:readline/promises';
-import {Writable} from 'node:stream';
+import {readCode} from './code-input.mjs';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 import plugin from './package.json' with {type:'json'};
-
-async function readCode() {
-  if (!process.stdin.isTTY) {
-    let text = '';
-    for await (const chunk of process.stdin) {
-      text += chunk;
-      if (text.length > 256) throw new Error('接入码过长');
-    }
-    return text.trim();
-  }
-  process.stderr.write('请输入列表中的一次性接入码（输入隐藏）: ');
-  const muted = new Writable({write(_chunk, _encoding, callback) {callback();}});
-  const input = createInterface({input:process.stdin,output:muted,terminal:true});
-  try {return (await input.question('')).trim();}
-  finally {input.close(); process.stderr.write('\n');}
-}
 
 export async function enroll({server, brokerCa, home, appHome, code, switchFromEngineId, mode = 'new'}) {
   const origin = new URL(server);
