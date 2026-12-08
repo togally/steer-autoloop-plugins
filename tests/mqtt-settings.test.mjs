@@ -8,6 +8,7 @@ test('握手保持 MQTT 5 会话，状态只送往本引擎的上行主题', () 
   assert.equal(config.topic, 'steer/v1/steer/engines/2100000001820490493/up/status');
   assert.equal(config.connectOptions.protocolVersion,5);
   assert.equal(config.connectOptions.clean,false);
+  assert.equal(config.connectOptions.reconnectOnConnackError,true);
   assert.equal(config.connectOptions.properties.sessionExpiryInterval,86400);
 });
 test('拒绝远程明文、地址内嵌凭据、无证书的 TLS 和错误目标', () => {

@@ -24,13 +24,16 @@ renameSync(tmp,file);
 console.log('正在启动 Autoloop 管理通道，等待首次 MQTT 上报…');
 execFileSync(process.execPath,[cli,'service','install'],{stdio:'inherit'});
 const receipt = join(home,'steer-node/activation.json');
-for (let i=0;i<45;i++) {
+let lastError;
+for (let i=0;i<90;i++) {
   if (existsSync(receipt)) {
     const ack = JSON.parse(readFileSync(receipt,'utf8'));
     if (ack.activationId === channel.activationId) {
       if (ack.error) {
-        console.error(ack.error+'。身份已保留，使用获授权的节点账号后重新运行即可。');
-        process.exit(1);
+        if (ack.error !== lastError) console.log(ack.error+'，正在等待平台同步授权…');
+        lastError = ack.error;
+        await delay(1000);
+        continue;
       }
       console.log('MQTT 已确认收到引擎 '+ack.engineId+' 的上报，客户端 '+ack.clientId+'，采集到 '+ack.workers+' 个 Worker。');
       process.exit(0);
@@ -38,5 +41,5 @@ for (let i=0;i<45;i++) {
   }
   await delay(1000);
 }
-console.error('45 秒内未收到首次上报回执。节点身份已保留，请检查 MQTT 账号对本引擎主题的权限和 Autoloop 日志，修正后重新运行脚本。');
+console.error('90 秒内未收到首次上报回执。节点身份已保留，请检查平台权限同步服务和 Autoloop 日志，修正后重新运行脚本。');
 process.exitCode=1;

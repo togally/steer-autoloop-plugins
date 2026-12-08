@@ -1,6 +1,6 @@
 # Steer Autoloop 插件
 
-Steer 节点使用 [引擎管理插件](steer-engine-management/channel.ts) 主动连接 MQTT，负责节点上报、自检、配置发布回执和业务事件转发。邮箱采集运行在 Steer Java 服务。插件安装、首次接入和邮箱配置见下方[通过 MQTT 上报到 Steer](#通过-mqtt-上报到-steer)。
+Steer 节点使用 [引擎管理插件](steer-engine-management/channel.ts) 主动连接 MQTT，负责节点上报、自检、配置发布回执和业务事件转发。邮箱采集运行在 Steer Java 服务。操作入口为仓库根目录的 `./steer.sh`。首次安装、注册、切换与上线核对见[节点操作指南](节点操作指南.md)。
 
 运行 Node.js 24 下的 `node --test tests/*.test.mjs` 可验证节点设置、领证、发布与观测。真实 MQTT 和 Autoloop 的集成场景位于 [tests/integration](tests/integration)。
 
@@ -104,8 +104,10 @@ node steer-engine-management/enroll.mjs --server https://steer.example.test --br
 node tests/integration/mail-reply.mjs /path/to/agent-autoloop/app
 ```
 
-### 交互配置节点 MQTT 账号
+### 凭码接入和更换引擎
 
-在已经安装的最新版 `steer-engine-management` 插件目录运行 `bash configure.sh`。输入分配给该节点的 MQTT 账号、密码。首次接入还会提示输入 Steer HTTPS 地址、Broker CA 路径和一次性接入码。密码及接入码隐藏输入。平台使用私有 CA 时，请在启动脚本前设置 `NODE_EXTRA_CA_CERTS` 指向该 CA 文件。
+在安装好的插件目录运行 `bash configure.sh`。首次接入输入 Steer HTTPS 地址、Broker CA 和管理台的一次性接入码。平台自动分配独立 MQTT 身份，脚本配置原生管理通道并等待首次心跳得到 Broker 确认。在 Steer 引擎详情中核对客户端 ID 和实际上报的 Worker。使用私有 HTTPS CA 时先设置 `NODE_EXTRA_CA_CERTS`。
 
-已领证的节点复用原身份，可单独更新 MQTT 凭据。凭据保存在当前 Autoloop 实例的 `steer-node/mqtt-credentials.json`（0600），管理插件启动时读取，并使用身份文件中分配的客户端 ID。请为同机第二个引擎使用独立的 `AGENT_AUTOLOOP_HOME` 及对应的节点账号。脚本自动启用管理通道，重新启动当前实例的 Autoloop 用户服务，等待本次 MQTT 上报得到 Broker 确认，再显示引擎和 Worker 数量。已配置账号可按回车沿用。请在 Steer 核对平台收到的最近上报。
+* **原引擎换电脑**：在该引擎行生成换机接入码，在新机器上输入。生成码时旧机仍可工作。新机认领后，平台按顺序回收旧节点权限、开通新节点。规则绑定保留，依赖特定 Worker 的任务需要在页面核对 Worker。
+* **本机改接另一引擎**：运行同一脚本，选 2 并输入目标引擎的码。原服务停止后，在相同目录、端口和 Worker 上切换身份。新引擎上报成功后完成切换；认领或上报失败，脚本恢复原配置并等待原引擎的上报。脚本中断后重新运行可恢复。
+* **已领证节点升级**：选 1 并输入该引擎的新码。节点以原私钥签署与本次接入码绑定的申请，保留原客户端 ID。后续重启直接复用受保护的身份文件。旧版手工配置的 Broker 账号由原管理员负责退役。

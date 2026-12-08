@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Steer 节点操作入口，使用当前用户已经初始化的 Autoloop。
+set -euo pipefail
+umask 077
+base="$(cd "$(dirname "$0")" && pwd)"
+export AGENT_AUTOLOOP_HOME="${AGENT_AUTOLOOP_HOME:-$HOME/.agent-autoloop}"
+active="$AGENT_AUTOLOOP_HOME"
+if [[ -f "$active/steer-node/active-profile" ]]; then active="$(cat "$active/steer-node/active-profile")"; fi
+plugin="$active/plugins/steer-engine-management"
+usage() { echo '用法：./steer.sh [install | create | register | switch | status | help]'; }
+action="${1:-menu}"
+if [[ "$action" == menu ]]; then
+  echo '1 安装或更新插件   2 注册接入   3 切换引擎   4 查看状态   5 新建引擎并生成接入码'
+  read -r -p '请选择 [1-5]: ' action
+fi
+case "$action" in
+  help|--help|-h) usage; exit ;;
+  install|1) action=install ;;
+  create|5) exec python3 "$base/scripts/create-engine.py" ;;
+  register|2) action=register ;;
+  switch|3) action=switch ;;
+  status|4) action=status ;;
+  *) usage >&2; exit 2 ;;
+esac
+node -e 'if (+process.versions.node.split(".")[0] < 24) { console.error("需要 Node.js 24 或更高版本"); process.exit(1) }'
+[[ -f "$active/app/bin/agent-autoloop.ts" && -f "$active/config.json" ]] || { echo '请先安装并初始化 Autoloop' >&2; exit 1; }
+if [[ "$action" == install ]]; then
+  src="$base/steer-engine-management"
+  mkdir -p "$active/plugins"
+  if [[ -d "$plugin/node_modules" ]] && diff -qr -x node_modules "$src" "$plugin" >/dev/null; then
+    echo '引擎管理插件已是当前版本'; exit
+  fi
+  staging="$(mktemp -d "$active/.steer-install-XXXXXX")"
+  mkdir "$staging/new"
+  (cd "$src" && tar --exclude='./node_modules' -cf - .) | (cd "$staging/new" && tar -xf -)
+  (cd "$staging/new" && npm ci --omit=dev && node --input-type=module -e "await import('./reporter.mjs')")
+  if [[ -e "$plugin" ]]; then mv "$plugin" "$staging/previous"; fi
+  if ! mv "$staging/new" "$plugin"; then
+    if [[ -d "$staging/previous" ]]; then mv "$staging/previous" "$plugin"; fi
+    exit 1
+  fi
+  echo '插件已安装。运行 register 完成接入，已有身份将沿用。'
+elif [[ "$action" == status ]]; then
+  STEER_STATUS_HOME="$active" node --input-type=module <<'JS'
+import {existsSync,readFileSync} from 'node:fs';
+import {join} from 'node:path';
+const home = process.env.STEER_STATUS_HOME;
+const read = name => JSON.parse(readFileSync(join(home,'steer-node',name)));
+console.log('实例目录 '+home);
+if (!existsSync(join(home,'steer-node/identity.json'))) { console.log('尚未注册'); process.exit(0); }
+const id = read('identity.json');
+console.log('引擎 '+id.engineId+'，客户端 '+id.clientId);
+if (existsSync(join(home,'steer-node/activation.json'))) {
+  const ack = read('activation.json');
+  if (ack.clientId === id.clientId) console.log(ack.error || ('最近启动回执 '+ack.reportedAt+'，Worker 数 '+ack.workers));
+}
+JS
+else
+  [[ -f "$plugin/configure.sh" ]] || { echo '请先运行 ./steer.sh install' >&2; exit 1; }
+  exec bash "$plugin/configure.sh" "$action"
+fi
