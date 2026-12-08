@@ -1,6 +1,7 @@
 // Worker 从现有引擎地址实时取配置。配置失联时没有本地回退值。
 import { execFileSync } from 'node:child_process';
-import { accessSync, constants, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -85,7 +86,10 @@ export function permissionArg(cwd) {
 export function codexEnvironment(runtime) {
   return {
     HOME:homedir(), CODEX_HOME:runtime.codexHome,
-    PATH:[dirname(process.execPath), dirname(runtime.codex), '/usr/bin','/bin','/usr/sbin','/sbin'].join(':'),
+    PATH:[
+      ...(process.platform === 'linux' ? [join(runtime.home,'steer-node/runtime-bin')] : []),
+      dirname(process.execPath), dirname(runtime.codex), '/usr/bin','/bin','/usr/sbin','/sbin',
+    ].join(':'),
     LANG:process.env.LANG || 'en_US.UTF-8', SHELL:'/bin/sh',
     ...(process.env.OPENAI_API_KEY ? {OPENAI_API_KEY:process.env.OPENAI_API_KEY} : {}),
   };
@@ -93,20 +97,25 @@ export function codexEnvironment(runtime) {
 
 export function verifyIsolation(runtime, cwd) {
   if (!['linux','darwin'].includes(process.platform)) throw new RuntimeError('ISOLATION_UNAVAILABLE');
-  let outside, inside;
+  let outside, inside, adjacent;
   try {
     outside = mkdtempSync(join(runtime.home,'steer-node/.sandbox-check-'));
     inside = mkdtempSync(join(cwd,'.steer-sandbox-check-'));
+    adjacent = join(dirname(cwd),'.steer-outside-check-' + randomUUID());
     const protectedFile = join(outside,'private');
     const writableFile = join(inside,'writable');
     const symlink = join(inside,'external');
+    const adjacentLink = join(inside,'adjacent');
+    const sandboxHome = join(outside,'codex');
+    mkdirSync(sandboxHome,{mode:0o700});
     writeFileSync(protectedFile,'private',{mode:0o600});
     writeFileSync(writableFile,'readable',{mode:0o600});
     symlinkSync(protectedFile,symlink);
+    symlinkSync(adjacent,adjacentLink);
     execFileSync(runtime.codex, ['sandbox','-c',permissionArg(cwd),'-P',PROFILE,'-C',cwd,'--','/bin/sh','-c',
-      'test -r "$1" && printf allowed >"$1" && ! test -r "$2" && ! (printf denied >"$2") && ! (printf denied >"$3")',
-      'steer-sandbox',writableFile,protectedFile,symlink], {
-      cwd:runtime.home, timeout:5000, stdio:'ignore', env:{...codexEnvironment(runtime), CODEX_HOME:outside},
+      'test -r "$1" && printf allowed >"$1" && ! test -r "$2" && ! (printf denied >"$2") && ! (printf denied >"$3") && ! (printf denied >"$4")',
+      'steer-sandbox',writableFile,protectedFile,symlink,adjacentLink], {
+      cwd:runtime.home, timeout:5000, stdio:'ignore', env:{...codexEnvironment(runtime), CODEX_HOME:sandboxHome},
     });
     if (readFileSync(writableFile,'utf8') !== 'allowed' || readFileSync(protectedFile,'utf8') !== 'private') {
       throw new RuntimeError('ISOLATION_UNAVAILABLE');
@@ -114,7 +123,7 @@ export function verifyIsolation(runtime, cwd) {
   } catch {
     throw new RuntimeError('ISOLATION_UNAVAILABLE');
   } finally {
-    for (const dir of [outside,inside]) if (dir) rmSync(dir,{recursive:true,force:true});
+    for (const dir of [outside,inside,adjacent]) if (dir) rmSync(dir,{recursive:true,force:true});
   }
 }
 
@@ -167,12 +176,35 @@ async function synchronize(runtime, snapshot) {
   return root;
 }
 
+async function processDirectoryCommands(runtime, snapshot, root) {
+  if (!snapshot.directoryCommands?.length) return;
+  const {workerDirectoryExecutor} = await import('./directory-operations.mjs');
+  for (const command of snapshot.directoryCommands) {
+    const {operationId,traceId,engineId,engineEpoch,payload} = command;
+    if (payload?.workerKey !== snapshot.workerKey) continue;
+    // Re-fetch before a filesystem operation. A new root revision invalidates this command.
+    const latest = await getSnapshot(runtime.home);
+    let finding = {result:'DENIED',checkedAt:new Date().toISOString()};
+    if (latest.workerKey === snapshot.workerKey && latest.revision === payload.workingRootRevision &&
+        latest.workingRoot === payload.workingRoot && latest.workingRootStatus === 'CONFIRMED' &&
+        workerRoot(latest.workingRoot,runtime) === root) {
+      const execute = workerDirectoryExecutor({home:runtime.home,settings:{engineId,engineEpoch},
+        worker:latest.workerKey,roots:[root]});
+      finding = execute(command);
+      if (!finding) continue;
+    }
+    await request(runtime.home,'POST',{kind:'directory',operationId,traceId,op:payload.op,...finding});
+  }
+}
+
 export async function watchRuntimeConfig(home, signal, log) {
   let previous;
   while (!signal.aborted) {
     try {
       const runtime = launchSettings(home);
-      await synchronize(runtime, await getSnapshot(home));
+      const snapshot = await getSnapshot(home);
+      const root = await synchronize(runtime,snapshot);
+      await processDirectoryCommands(runtime,snapshot,root);
       previous = undefined;
     } catch (error) {
       if (error.message !== previous) log(error.message);

@@ -97,7 +97,7 @@ if (settings.worker) {
 }
 if (!settings.hub && !settings.worker) throw new Error('Autoloop 实例没有引擎或 Worker');
 
-for (const name of ['worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs']) {
+for (const name of ['worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','directory-operations.mjs','workers.mjs']) {
   const source = join(import.meta.dirname,name);
   const dest = join(home,'plugins','steer-engine-management',name);
   if (source !== dest) write(dest,readFileSync(source));
@@ -111,6 +111,9 @@ for (const {file,full,original,content} of changes) {
 if (runtime) {
   const initialRoot = join(homedir(),'steer-work');
   if (!existsSync(localFile) && !existsSync(initialRoot)) mkdirSync(initialRoot,{mode:0o700});
+  if (process.platform === 'linux') {
+    write(join(home,'steer-node/runtime-bin/bwrap'),readFileSync(join(import.meta.dirname,'worker-bwrap.sh')),0o700);
+  }
   write(adapter,adapterSource);
   write(localFile,JSON.stringify(runtime,null,2) + '\n');
   chmodSync(localFile,0o600);

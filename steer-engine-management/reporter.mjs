@@ -9,7 +9,7 @@ import {applyBusinessBinding,submitBusinessEvent} from './business-bindings.mjs'
 import {mailHandler} from './mail.mjs';
 import {observeWorkers} from './workers.mjs';
 import {checkEngineHealth,directedHealthChecks} from './engine-health.mjs';
-import {workerDirectoryHandler} from './directory-operations.mjs';
+import {workerDirectoryHandler,workerSeen} from './directory-operations.mjs';
 import {remoteDirectoryRelay} from './worker-directory-mqtt.mjs';
 import {bindWorkerRuntime} from './worker-runtime-relay.mjs';
 import version from './package.json' with {type:'json'};
@@ -151,7 +151,7 @@ export async function runReporter({options, signal, log}) {
           createdAt:new Date(now).toISOString(),expiresAt:new Date(now+180000).toISOString(),payload}),
           {qos:1,retain:false,properties:{messageExpiryInterval:180}});
       };
-    const runtimeSnapshot=bindWorkerRuntime({settings,send,signal});
+    const runtimeWorker=bindWorkerRuntime({settings,send,signal});
     if(options.releaseEnabled===true) releases=releaseHandler({home,settings,options,engineVersion,signal,send,
       parse:text=>parseRules(text,Date.now(),Intl.DateTimeFormat().resolvedOptions().timeZone)});
     const sourceKey=process.env.STEER_MAIL_SOURCE_KEY,channelKey=process.env.STEER_MAIL_CHANNEL_KEY;
@@ -176,9 +176,15 @@ export async function runReporter({options, signal, log}) {
       if(![base+'down/command',base+'down/event'].includes(topic))return;
       let message;
       try {message=JSON.parse(bytes);} catch {return;}
-      if(message.type==='WORKER_RUNTIME_CONFIG_SNAPSHOT' && topic===base+'down/command') return runtimeSnapshot(message);
+      if(message.type==='WORKER_RUNTIME_CONFIG_SNAPSHOT' && topic===base+'down/command') return runtimeWorker.snapshot(message);
       enqueue(async()=>{
         if(message.type==='WORKER_DIRECTORY' && topic===base+'down/command') {
+          if (message.payload?.workingRootRevision) {
+            const {workerKey,op} = message.payload;
+            if (workerSeen(home,workerKey)) return runtimeWorker.directory(message);
+            return send('WORKER_DIRECTORY_RESULT',message.operationId,{clientId:settings.clientId,
+              workerKey,op,result:'OFFLINE'},message.traceId);
+          }
           if(!await remote.command(message)) return directory(message);
           return;
         }

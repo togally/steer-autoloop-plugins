@@ -23,7 +23,7 @@ function projectTrust(cwd) {
   return `projects={${projects.join(',')}}`;
 }
 
-function codexArgs(turn, cwd) {
+function codexArgs(turn, cwd, env) {
   const {resume,model,effort,tier} = turn;
   if ((resume && !SESSION.test(resume)) || (model && !MODEL.test(model)) ||
       (effort && !EFFORT.has(effort)) || (tier && !TIER.has(tier))) {
@@ -39,6 +39,7 @@ function codexArgs(turn, cwd) {
     '-c','web_search="disabled"',
     '-c','allow_login_shell=false',
     '-c','shell_environment_policy.inherit="none"',
+    '-c',`shell_environment_policy.set={PATH=${JSON.stringify(env.PATH)}}`,
     ...['hooks','apps','plugins','remote_plugin','browser_use','computer_use','skill_mcp_dependency_install',
       'shell_snapshot'].flatMap(feature => ['--disable',feature]),
     ...(model ? ['-m',model] : []),
@@ -68,9 +69,10 @@ try {
   const turn = JSON.parse(process.argv[2]);
   const prompt = promptWithContext(home,turn);
   const {cwd, revision} = await prepareJob(runtime,turn.cwd);
-  const args = codexArgs(turn,cwd);
+  const env = codexEnvironment(runtime);
+  const args = codexArgs(turn,cwd,env);
   console.error('Steer Worker 使用已确认配置修订 ' + revision + '，工作目录 ' + cwd);
-  const child = spawn(runtime.codex,args,{cwd,env:codexEnvironment(runtime),stdio:['pipe','inherit','inherit']});
+  const child = spawn(runtime.codex,args,{cwd,env,stdio:['pipe','inherit','inherit']});
   child.stdin.on('error',() => {});
   child.stdin.end(prompt);
   const [code] = await once(child,'exit');
