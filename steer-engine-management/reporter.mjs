@@ -64,7 +64,11 @@ export async function runReporter({options, signal, log}) {
   if (!identity && !options.engineId) throw new Error('尚未接入 Steer，请使用 enroll.mjs 认领节点身份');
   const credentialsPath = resolve(home,'steer-node/mqtt-credentials.json');
   let env = process.env;
-  if (identity && existsSync(credentialsPath)) {
+  if (identity?.mqtt) {
+    env = {...process.env,STEER_NODE_MQTT_USERNAME:identity.mqtt.username,
+      STEER_NODE_MQTT_PASSWORD:identity.mqtt.password,STEER_NODE_MQTT_CLIENT_ID:identity.clientId,
+      STEER_NODE_MQTT_BROKER_URI:identity.brokerAddress};
+  } else if (identity && existsSync(credentialsPath)) {
     const saved = JSON.parse(readFileSync(credentialsPath,'utf8'));
     if (saved.clientId !== identity.clientId) throw new Error('MQTT 配置与当前节点不匹配，请重新运行 configure.sh');
     env = {...process.env,STEER_NODE_MQTT_USERNAME:saved.username,STEER_NODE_MQTT_PASSWORD:saved.password,
