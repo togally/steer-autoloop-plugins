@@ -95,6 +95,8 @@ node steer-engine-management/enroll.mjs --server https://steer.example.test --br
 
 1. 在目标引擎的规则配置中声明来源 `steer-mail`（收信）、`steer-mail-result`（草稿），以及通道 `steer-mail`（平台待办）。为收信来源和平台待办通道分别生成原生密钥，并以环境变量 `STEER_MAIL_SOURCE_KEY`、`STEER_MAIL_CHANNEL_KEY` 提供给管理插件进程。
 2. 将[邮箱分诊规则](examples/mail-triage-rule.json)加入引擎规则。把 `to` 改为目标 Worker 已绑定的 Agent，把 `cwd` 改为该 Worker 有权访问的专用目录。保留规则名称、来源、通道和草稿事件类型，以便按同一封邮件核对两轮执行。
+运行 `agent-autoloop rules explain` 核对配置能通过解析、邮箱来源与通道已登记，并为邮箱 Agent 选择本机 Codex 登录账号可用的模型。邮箱绑定会检查引擎实际加载的来源和通道。
+
 3. 在引擎管理插件配置中启用 `mailEnabled: true`。沿用本引擎的 MQTT 主题与身份；本机 `config.json` 的 `url` 应指向该引擎的回环 HTTP 地址。插件用来源密钥调用原生事件接口，用通道密钥登记卡片送达、提交本人回答，并从本机数据库读取实际执行结果。
 4. 平台在收到分诊卡片或无需回复回执前重投相同邮件；收到回答后重投相同回答，直到取得草稿或结束回执。邮件 UUID、卡片编号、答题人、所选选项和原生执行记录共同限定结果归属。实际投递使用每个引擎独立的 MQTT 主题，禁止日志记录邮件正文和密钥。
 
