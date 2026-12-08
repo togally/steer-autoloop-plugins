@@ -34,8 +34,11 @@ if [[ -f "$dir/identity.json" ]]; then
 fi
 if [[ "$mode" != resume ]]; then
   if [[ "$mode" == switch ]]; then exec node switch-profile.mjs </dev/tty; fi
-  args=()
-  if [[ "$mode" != new ]]; then args+=("--$mode"); fi
-  node enroll.mjs "${args[@]}" </dev/tty
+  # macOS Bash 3.2 在 nounset 模式下会拒绝展开空数组。
+  if [[ "$mode" == new ]]; then
+    node enroll.mjs </dev/tty
+  else
+    node enroll.mjs "--$mode" </dev/tty
+  fi
 fi
 node activate.mjs
