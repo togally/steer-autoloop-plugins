@@ -33,12 +33,8 @@ if [[ -f "$dir/identity.json" ]]; then
   esac
 fi
 if [[ "$mode" != resume ]]; then
-  read -r -p 'Steer HTTPS 接入地址: ' server </dev/tty
-  ca=/etc/ssl/cert.pem
-  [[ -f "$ca" ]] || ca=/etc/ssl/certs/ca-certificates.crt
-  read -r -p "Broker CA 文件 [$ca]: " path_input </dev/tty
-  args=(--server "$server" --broker-ca "${path_input:-$ca}")
-  if [[ "$mode" == switch ]]; then exec node switch-profile.mjs "${args[@]}" </dev/tty; fi
+  if [[ "$mode" == switch ]]; then exec node switch-profile.mjs </dev/tty; fi
+  args=()
   if [[ "$mode" != new ]]; then args+=("--$mode"); fi
   node enroll.mjs "${args[@]}" </dev/tty
 fi

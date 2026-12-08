@@ -48,7 +48,7 @@ async function switchEngine() {
   }
   const current = JSON.parse(readFileSync(join(state,'identity.json')));
   // 用户取消或空输入时，原服务应继续上报。
-  const code = await readCode();
+  const code = await readCode(8192);
   if (!code) throw new Error('未输入接入码，仍使用当前引擎');
   const staging = mkdtempSync(join(home,'.steer-preparing-'));
   copyFileSync(config,join(staging,'config.json'));

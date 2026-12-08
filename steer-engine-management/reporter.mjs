@@ -35,7 +35,7 @@ export function mqttSettings(options, env = process.env) {
   const connectOptions = {clientId, protocolVersion:5, clean:false, reconnectPeriod:2000, reconnectOnConnackError:true,
     connectTimeout:10000, properties:{sessionExpiryInterval:86400}};
   if (tls) {
-    connectOptions.ca = readFileSync(required(env.STEER_NODE_CA_FILE, 'STEER_NODE_CA_FILE'));
+    if (env.STEER_NODE_CA_FILE) connectOptions.ca = readFileSync(env.STEER_NODE_CA_FILE);
     connectOptions.cert = readFileSync(required(env.STEER_NODE_CERT_FILE, 'STEER_NODE_CERT_FILE'));
     connectOptions.key = readFileSync(required(env.STEER_NODE_KEY_FILE, 'STEER_NODE_KEY_FILE'));
   }
