@@ -25,7 +25,7 @@ async function readCode() {
   finally {input.close(); process.stderr.write('\n');}
 }
 
-export async function enroll({server, brokerCa, home, appHome, code, mode = 'new'}) {
+export async function enroll({server, brokerCa, home, appHome, code, switchFromEngineId, mode = 'new'}) {
   const origin = new URL(server);
   if (origin.protocol !== 'https:' || origin.href !== origin.origin+'/' || origin.username || origin.password)
     throw new Error('请填写不含路径和凭据的 HTTPS 接入地址');
@@ -57,7 +57,7 @@ export async function enroll({server, brokerCa, home, appHome, code, mode = 'new
       '-outform','DER','-out',csr],{stdio:'ignore'});
     const response = await fetch(new URL('/integration/v1/nodes/enroll',origin),{
       method:'POST',redirect:'error',signal:AbortSignal.timeout(20000),headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({code,...(previous ? {previousCertificate:readFileSync(previous.certFile,'utf8')} : {}),publicKeyRequest:readFileSync(csr).toString('base64'),nodeVersion:plugin.version,engineVersion})
+      body:JSON.stringify({code,...(switchFromEngineId ? {switchFromEngineId} : {}),...(previous ? {previousCertificate:readFileSync(previous.certFile,'utf8')} : {}),publicKeyRequest:readFileSync(csr).toString('base64'),nodeVersion:plugin.version,engineVersion})
     });
     if (response.status !== 201) {
       // 凭据已明确拒绝，本地临时密钥无需留存。超时、服务故障则保留请求供核对。
@@ -88,11 +88,11 @@ export async function enroll({server, brokerCa, home, appHome, code, mode = 'new
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
-    const {values} = parseArgs({options:{adopt:{type:'boolean'},server:{type:'string'},'broker-ca':{type:'string'},'app-home':{type:'string'}}});
+    const {values} = parseArgs({options:{'switch-from':{type:'string'},adopt:{type:'boolean'},server:{type:'string'},'broker-ca':{type:'string'},'app-home':{type:'string'}}});
     if (!values.server || !values['broker-ca']) throw new Error('用法：node enroll.mjs --server https://平台域名 --broker-ca /path/broker-ca.pem');
     const home = resolve(process.env.AGENT_AUTOLOOP_HOME || join(homedir(),'.agent-autoloop'));
     const id = await enroll({server:values.server,brokerCa:values['broker-ca'],home,mode:values.adopt ? 'adopt' : 'new',
-      appHome:resolve(values['app-home'] || join(home,'app')),code:await readCode()});
+      switchFromEngineId:values['switch-from'],appHome:resolve(values['app-home'] || join(home,'app')),code:await readCode()});
     console.log('节点已领证，引擎 ID '+id+'。首次上报后管理台将显示在线。');
   } catch (e) {console.error(e.message);process.exitCode=1;}
 }

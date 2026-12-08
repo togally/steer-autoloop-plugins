@@ -1,35 +1,85 @@
-// 切换引擎时为新目标使用独立 Hub、Worker 库和规则目录；成功上报后再停原实例。
-import {execFileSync,spawnSync} from 'node:child_process';
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,renameSync,symlinkSync,writeFileSync} from 'node:fs';
-import {createServer} from 'node:net';
-import {join} from 'node:path';
-const root = realpathSync(process.env.STEER_PROFILE_ROOT);
-const previous = realpathSync(process.env.AGENT_AUTOLOOP_HOME);
-const coordinator = join(root,'steer-node');
-const pendingFile = join(coordinator,'pending-profile');
-const activeFile = join(coordinator,'active-profile');
-const profiles = join(coordinator,'profiles');
-mkdirSync(profiles,{recursive:true,mode:0o700});
-const target = existsSync(pendingFile) ? readFileSync(pendingFile,'utf8').trim() : mkdtempSync(join(profiles,'node-'));
-if (!target.startsWith(realpathSync(profiles)+'/') || realpathSync(target) !== target) throw new Error('待切换目录无效');
-writeFileSync(pendingFile,target,{mode:0o600});
-for (const part of ['app','plugins']) {
-  if (!existsSync(join(target,part))) symlinkSync(realpathSync(join(previous,part)),join(target,part));
+// 同一个 Autoloop 服务先停后启。事务目录记录尚未确认的切换，供失败或中断后恢复。
+import {execFileSync} from 'node:child_process';
+import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
+import {join,resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {DatabaseSync} from 'node:sqlite';
+
+const home = resolve(process.env.AGENT_AUTOLOOP_HOME);
+const state = join(home,'steer-node');
+const tx = join(home,'.steer-switch');
+const rules = resolve(process.env.AGENT_AUTOLOOP_RULES || join(home,'rules.json'));
+const config = join(home,'config.json');
+const lock = new DatabaseSync(join(home,'.steer-switch.lock'));
+const service = await import(pathToFileURL(join(home,'app/host/service.ts')).href);
+const run = (file,args=[]) => execFileSync(process.execPath,[join(import.meta.dirname,file),...args],{stdio:'inherit'});
+const activate = () => run('activate.mjs');
+
+function stop() {
+  service.removeService();
+  service.stopUp();
+  if (service.runningUp() || service.serviceRunning()) throw new Error('原服务仍在运行，已停止切换');
 }
-const env = {...process.env,AGENT_AUTOLOOP_HOME:target,STEER_PROFILE_ROOT:root,STEER_SWITCH_CHILD:'1'};
-delete env.AGENT_AUTOLOOP_RULES;
-const cli = join(target,'app/bin/agent-autoloop.ts');
-if (!existsSync(join(target,'config.json'))) {
-  const socket = createServer();
-  await new Promise((ok,fail)=>socket.once('error',fail).listen(0,'127.0.0.1',ok));
-  const port = String(socket.address().port);
-  await new Promise(ok=>socket.close(ok));
-  execFileSync(process.execPath,[cli,'init','--port',port,'--no-service'],{env,stdio:'inherit'});
+
+function archive() {
+  const dir = mkdtempSync(join(home,'.steer-history-'));
+  renameSync(tx,join(dir,'switch'));
 }
-console.log('正在配置新引擎。新节点完成上报后将停用原 Autoloop 实例，原规则和运行记录保存在原目录。');
-const result = spawnSync('bash',[join(import.meta.dirname,'configure.sh')],{env,stdio:'inherit'});
-if (result.status !== 0) process.exit(result.status ?? 1);
-if (previous !== target) execFileSync(process.execPath,[join(previous,'app/bin/agent-autoloop.ts'),'service','remove'],
-  {env:{...process.env,AGENT_AUTOLOOP_HOME:previous},stdio:'inherit'});
-renameSync(pendingFile,activeFile);
-console.log('当前 Autoloop 实例目录：'+target);
+
+function restore() {
+  stop();
+  const previous = join(tx,'previous');
+  if (existsSync(previous)) {
+    if (existsSync(state)) renameSync(state,join(tx,'candidate'));
+    renameSync(previous,state);
+  }
+  copyFileSync(join(tx,'config.json'),config);
+  copyFileSync(join(tx,'rules.json'),rules);
+  activate();
+  archive();
+  console.log('原引擎已恢复上报。');
+}
+
+function switchEngine() {
+  if (existsSync(tx)) {
+    restore();
+    return;
+  }
+  const current = JSON.parse(readFileSync(join(state,'identity.json')));
+  const staging = mkdtempSync(join(home,'.steer-preparing-'));
+  copyFileSync(config,join(staging,'config.json'));
+  copyFileSync(rules,join(staging,'rules.json'));
+  renameSync(staging,tx);
+  try {
+    stop();
+    renameSync(state,join(tx,'previous'));
+    mkdirSync(state,{mode:0o700});
+    run('enroll.mjs',[...process.argv.slice(2),'--switch-from',current.engineId]);
+    // 仅停用原引擎下发的规则；实例的端口、Worker、原生规则及任务库仍沿用。
+    const journal = join(tx,'previous','release-state.json');
+    if (existsSync(journal)) {
+      const published = JSON.parse(readFileSync(journal));
+      const names = new Set([...(published.names || []),...(published.pending?.names || [])]);
+      const original = JSON.parse(readFileSync(rules));
+      original.rules = original.rules.filter(rule => !names.has(rule.name));
+      writeFileSync(rules,JSON.stringify(original,null,2)+'\n');
+    }
+    activate();
+    archive();
+  } catch (error) {
+    console.error('切换未完成，正在恢复原引擎。');
+    restore();
+    throw error;
+  }
+}
+
+try {
+  // OS 关闭进程连接时释放排他锁，异常退出后可以安全重试。
+  lock.exec('BEGIN EXCLUSIVE');
+  switchEngine();
+} catch (error) {
+  console.error(error.code === 'ERR_SQLITE_ERROR' ? '另一个切换操作正在运行或锁文件不可用' : error.message);
+  process.exitCode=1;
+} finally {
+  lock.close();
+}

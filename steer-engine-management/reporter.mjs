@@ -30,7 +30,7 @@ export function mqttSettings(options, env = process.env) {
     throw new Error('Broker 地址格式错误（WSS 路径应为 /mqtt）');
   if (!tls && !websocket && !(broker.protocol === 'mqtt:' && ['127.0.0.1','[::1]'].includes(broker.hostname)))
     throw new Error('远端 MQTT 连接必须使用 TLS');
-  const connectOptions = {clientId, protocolVersion:5, clean:false, reconnectPeriod:2000,
+  const connectOptions = {clientId, protocolVersion:5, clean:false, reconnectPeriod:2000, reconnectOnConnackError:true,
     connectTimeout:10000, properties:{sessionExpiryInterval:86400}};
   if (tls) {
     connectOptions.ca = readFileSync(required(env.STEER_NODE_CA_FILE, 'STEER_NODE_CA_FILE'));

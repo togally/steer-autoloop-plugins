@@ -1,40 +1,54 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, existsSync, rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,copyFileSync,existsSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
-test('新节点激活失败保留原服务，重试成功后停用旧实例', t => {
-  const tmp = mkdtempSync(join(tmpdir(), 'steer-switch-'));
-  t.after(() => rmSync(tmp, {recursive:true, force:true}));
-  const root = join(tmp, 'original');
-  const adapter = join(tmp, 'adapter');
-  mkdirSync(join(root, 'app/bin'), {recursive:true});
-  mkdirSync(join(root, 'plugins'));
-  mkdirSync(adapter);
-  writeFileSync(join(root, 'rules.json'), 'original');
-  writeFileSync(join(root, 'app/bin/agent-autoloop.ts'), `
-    const {writeFileSync} = require('node:fs');
-    const home = process.env.AGENT_AUTOLOOP_HOME;
-    if (process.argv[2] === 'init' && process.argv.includes('--no-service')) writeFileSync(home + '/config.json', '{}');
-    else if (process.argv.slice(2).join(' ') === 'service remove') writeFileSync(home + '/stopped', '');
-    else process.exit(2);
-  `);
-  copyFileSync(new URL('../steer-engine-management/switch-profile.mjs', import.meta.url), join(adapter, 'switch-profile.mjs'));
-  writeFileSync(join(adapter, 'configure.sh'), 'exit "$ACTIVATION_STATUS"\n');
-  function attempt(status) {
-    return spawnSync(process.execPath, [join(adapter, 'switch-profile.mjs')], {encoding:'utf8',
-      env:{...process.env, STEER_PROFILE_ROOT:root, AGENT_AUTOLOOP_HOME:root, ACTIVATION_STATUS:String(status)}});
-  }
-  assert.equal(attempt(1).status, 1);
-  const pending = readFileSync(join(root, 'steer-node/pending-profile'), 'utf8');
-  assert.equal(existsSync(join(root, 'stopped')), false);
-  assert.equal(existsSync(join(root, 'steer-node/active-profile')), false);
-  const retry = attempt(0);
-  assert.equal(retry.status, 0, retry.stderr);
-  assert.equal(readFileSync(join(root, 'steer-node/active-profile'), 'utf8'), pending);
-  assert.equal(existsSync(join(root, 'stopped')), true);
-  assert.equal(readFileSync(join(root, 'rules.json'), 'utf8'), 'original');
-  assert.equal(existsSync(join(pending, 'rules.json')), false);
-});
+for (const outcome of ['success','enrollment-error','activation-error']) {
+  test('原实例切换 '+outcome, t => {
+    const home = mkdtempSync(join(tmpdir(),'steer-in-place-'));
+    t.after(()=>rmSync(home,{recursive:true,force:true}));
+    const adapter = join(home,'plugin');
+    mkdirSync(adapter);
+    mkdirSync(join(home,'app/host'),{recursive:true});
+    mkdirSync(join(home,'steer-node'));
+    const state = join(home,'steer-node/identity.json');
+    writeFileSync(state,JSON.stringify({engineId:'1'}));
+    writeFileSync(join(home,'config.json'),'{"port":1234}');
+    writeFileSync(join(home,'rules.json'),'{"rules":[{"name":"local"},{"name":"old"}]}');
+    writeFileSync(join(home,'steer-node/release-state.json'),'{"names":["old"]}');
+    writeFileSync(join(home,'hub.db'),'original');
+    writeFileSync(join(home,'app/host/service.ts'),`
+      import {appendFileSync} from 'node:fs';
+      export function removeService(){appendFileSync(process.env.TRACE,'stop\\n')}
+      export function stopUp(){}
+      export function runningUp(){return false}
+      export function serviceRunning(){return false}
+    `);
+    copyFileSync(new URL('../steer-engine-management/switch-profile.mjs',import.meta.url),join(adapter,'switch-profile.mjs'));
+    writeFileSync(join(adapter,'enroll.mjs'),`
+      import {writeFileSync} from 'node:fs';
+      if(process.env.OUTCOME==='enrollment-error') process.exit(1);
+      writeFileSync(process.env.STATE,'{"engineId":"2"}');
+    `);
+    writeFileSync(join(adapter,'activate.mjs'),`
+      import {readFileSync,appendFileSync} from 'node:fs';
+      const id=JSON.parse(readFileSync(process.env.STATE)).engineId;
+      appendFileSync(process.env.TRACE,'start '+id+'\\n');
+      if(process.env.OUTCOME==='activation-error' && id==='2') process.exit(1);
+    `);
+    const trace = join(home,'trace');
+    const result = spawnSync(process.execPath,[join(adapter,'switch-profile.mjs')],{encoding:'utf8',
+      env:{...process.env,AGENT_AUTOLOOP_HOME:home,STATE:state,TRACE:trace,OUTCOME:outcome}});
+    const success = outcome==='success';
+    assert.equal(result.status,success?0:1,result.stderr);
+    assert.equal(JSON.parse(readFileSync(state)).engineId,success?'2':'1');
+    const actions = readFileSync(trace,'utf8').trim().split('\n');
+    assert.equal(actions[0],'stop');
+    assert.equal(actions.at(-1),success?'start 2':'start 1');
+    assert.deepEqual(JSON.parse(readFileSync(join(home,'rules.json'))).rules.map(r=>r.name),success?['local']:['local','old']);
+    assert.equal(readFileSync(join(home,'hub.db'),'utf8'),'original');
+    assert.equal(existsSync(join(home,'.steer-switch')),false);
+  });
+}
