@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Steer 节点操作入口，使用当前用户已经初始化的 Autoloop。
+# Steer 节点操作入口，无参数时先选角色，已有实例也可直接执行维护命令。
 set -euo pipefail
 umask 077
 base="$(cd "$(dirname "$0")" && pwd)"
@@ -7,14 +7,25 @@ export AGENT_AUTOLOOP_HOME="${AGENT_AUTOLOOP_HOME:-$HOME/.agent-autoloop}"
 active="$AGENT_AUTOLOOP_HOME"
 if [[ -f "$active/steer-node/active-profile" ]]; then active="$(cat "$active/steer-node/active-profile")"; fi
 plugin="$active/plugins/steer-engine-management"
-usage() { echo '用法：./steer.sh [install | runtime | create | register | switch | status | help]'; }
+usage() { echo '用法：./steer.sh [setup-engine | setup-worker | setup-both | install | runtime | create | register | switch | status | help]'; }
 action="${1:-menu}"
 if [[ "$action" == menu ]]; then
-  echo '1 安装或更新插件   2 注册接入   3 切换引擎   4 查看状态   5 新建引擎并生成接入码   6 安装 Worker 运行隔离'
-  read -r -p '请选择 [1-6]: ' action
+  printf '%s\n' '1 安装引擎' '2 安装 Worker' '3 同机安装引擎和 Worker' '4 查看状态' '0 退出'
+  printf '请选择 [0-4]: '
+  read -r choice || exit 1
+  case "$choice" in
+    1) action=setup-engine ;;
+    2) action=setup-worker ;;
+    3) action=setup-both ;;
+    4) action=status ;;
+    0) exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
 fi
 case "$action" in
   help|--help|-h) usage; exit ;;
+  setup-engine|setup-worker|setup-both)
+    AGENT_AUTOLOOP_HOME="$active" exec bash "$base/scripts/install-node.sh" "${action#setup-}" ;;
   install|1) action=install ;;
   runtime|6) action=runtime ;;
   create|5) exec python3 "$base/scripts/create-engine.py" ;;
@@ -23,12 +34,13 @@ case "$action" in
   status|4) action=status ;;
   *) usage >&2; exit 2 ;;
 esac
+if [[ -x "$active/steer-tools/node/bin/node" ]]; then export PATH="$active/steer-tools/node/bin:$PATH"; fi
 node -e 'if (+process.versions.node.split(".")[0] < 24) { console.error("需要 Node.js 24 或更高版本"); process.exit(1) }'
 if [[ "$action" == runtime ]]; then
   export AGENT_AUTOLOOP_HOME="$active"
   exec node "$base/steer-engine-management/install-worker-runtime.mjs"
 fi
-[[ -f "$active/app/bin/agent-autoloop.ts" && -f "$active/config.json" ]] || { echo '请先安装并初始化 Autoloop' >&2; exit 1; }
+[[ -f "$active/app/bin/agent-autoloop.ts" ]] || { echo '请先安装 Autoloop' >&2; exit 1; }
 if [[ "$action" == install ]]; then
   src="$base/steer-engine-management"
   mkdir -p "$active/plugins"
@@ -47,6 +59,10 @@ if [[ "$action" == install ]]; then
   fi
   echo '插件已安装。运行 register 完成接入，已有身份将沿用。'
 elif [[ "$action" == status ]]; then
+  if [[ -f "$plugin/worker-enroll.mjs" && -f "$active/config.json" ]] &&
+     node -e 'process.exit(require(process.argv[1]).steerMqtt ? 0 : 1)' "$active/config.json"; then
+    AGENT_AUTOLOOP_HOME="$active" exec node "$plugin/worker-enroll.mjs" --status
+  fi
   STEER_STATUS_HOME="$active" node --input-type=module <<'JS'
 import {existsSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
