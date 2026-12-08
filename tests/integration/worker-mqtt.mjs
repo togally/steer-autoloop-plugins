@@ -152,15 +152,21 @@ try {
     bridgeStop?.abort();
     bridgeStop = new AbortController();
     origin = await startWorkerMqttBridge({home:workerHome,config,signal:bridgeStop.signal,log:()=>{}});
-    for (let attempt=0; attempt<30; attempt++) {
-      const ready = await fetch(origin+'/v1/work?claim=ready&capacity=0&wait=0',{headers:{authorization:'Bearer '+keyA}});
-      await ready.text();
-      if (ready.ok) return;
-      await delay(150);
-    }
-    throw new Error('Worker MQTT 未确认原生报到');
+    // 空闲时只等安装脚本的状态命令，不发起任何会领取任务的本机请求。
+    const {stdout} = await promisify(execFile)(process.execPath,[enrollEntry,'--wait','8'],{
+      timeout:12000,env:{...process.env,AGENT_AUTOLOOP_HOME:workerHome},
+    });
+    assert.deepEqual(JSON.parse(stdout),{workerKey:'worker-a',engineId:settings.engineId,transport:'mqtt',authenticated:true});
   }
   await restartWorker();
+  const descriptor = join(workerHome,'steer-node','worker-mqtt-loopback.json');
+  const current = JSON.parse(readFileSync(descriptor,'utf8'));
+  writeFileSync(descriptor,JSON.stringify({...current,engineId:'992'}));
+  const wrongEngine = await promisify(execFile)(process.execPath,[enrollEntry,'--status'],{
+    env:{...process.env,AGENT_AUTOLOOP_HOME:workerHome},
+  });
+  assert.equal(JSON.parse(wrongEngine.stdout).authenticated,false);
+  writeFileSync(descriptor,JSON.stringify(current));
   const shadow = await fetch('http://127.0.0.1:'+server.address().port+workPath,
     {headers:{'x-steer-worker':'worker-a'}});
   assert.equal(shadow.status,401);

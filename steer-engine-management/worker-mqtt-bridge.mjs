@@ -11,10 +11,10 @@ const LOCAL_STATE = 'steer-node/worker-mqtt-loopback.json';
 const reply = (res,status,body) => res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'})
   .end(JSON.stringify(body));
 
-export function currentWorkerBridge(home, workerKey) {
+export function currentWorkerBridge(home, workerKey, engineId) {
   try {
-    const {origin,key,pid} = JSON.parse(readFileSync(join(home,LOCAL_STATE),'utf8'));
-    const matches = key === workerKey && /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(origin) &&
+    const {origin,key,engineId:target,pid} = JSON.parse(readFileSync(join(home,LOCAL_STATE),'utf8'));
+    const matches = key === workerKey && target === engineId && /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(origin) &&
       Number.isSafeInteger(pid) && pid > 0;
     if (matches) {process.kill(pid,0);return origin;}
   } catch {}
@@ -47,10 +47,35 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
   const incarnation = randomUUID();
   let updated = 0;
   let origin;
+  let probeTimer;
+  let probing = false;
   function writeDescriptor(authenticatedAt) {
     const temp = descriptor + '.' + incarnation;
-    writeFileSync(temp,JSON.stringify({origin,key:worker.name,pid:process.pid,authenticatedAt}),{mode:0o600});
+    writeFileSync(temp,JSON.stringify({origin,key:worker.name,engineId:connection.engineId,
+      pid:process.pid,authenticatedAt}),{mode:0o600});
     renameSync(temp,descriptor);
+  }
+  function authenticated() {
+    const now = Date.now();
+    if (now-updated <= 10000) return;
+    try {
+      writeDescriptor(new Date(now).toISOString());
+      updated = now;
+      clearInterval(probeTimer);
+    } catch (error) {log('Worker MQTT 状态写入失败 '+error.code);}
+  }
+  async function probe() {
+    if (signal.aborted || updated || probing || !rpc.ready()) return;
+    probing = true;
+    try {
+      // 首次普通 long poll 可能在空队列中等待 50 秒。快速验证走同一原生鉴权和心跳入口。
+      const query = '/v1/work?' + new URLSearchParams({claim:'steer-ready-'+incarnation,capacity:'0',wait:'0'});
+      const {packet} = runtimeEnvelope('GET',query);
+      const response = await rpc.request(packet,{timeout:8000,signal});
+      if (response?.type === 'WORKER_RPC_RESULT' && response.status === 200 && response.payload?.job === null) {
+        authenticated();
+      }
+    } finally {probing = false;}
   }
   const server = createServer(async(req,res)=>{
     const kind = runtimeQuery(req.method,req.url);
@@ -71,13 +96,11 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     if (cancel.signal.aborted) return;
     if (answer?.type !== 'WORKER_RPC_RESULT' || !Number.isInteger(answer.status) ||
         answer.status < 200 || answer.status > 599) return reply(res,503,{error:'Worker MQTT 通道未就绪'});
-    if (kind === 'work' && answer.status === 200 && Date.now()-updated > 10000) {
-      updated = Date.now();
-      try {writeDescriptor(new Date(updated).toISOString());} catch (error) {log('Worker MQTT 状态写入失败 '+error.code);}
-    }
+    if (kind === 'work' && answer.status === 200) authenticated();
     reply(res,answer.status,answer.payload);
   });
   const stop = () => {
+    clearInterval(probeTimer);
     server.close();
     server.closeAllConnections();
     try {rmSync(descriptor,{force:true});} catch {}
@@ -87,6 +110,8 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     await once(server,'listening');
     origin = 'http://127.0.0.1:' + server.address().port;
     writeDescriptor();
+    probeTimer = setInterval(()=>{void probe();},250);
+    probeTimer.unref();
     signal.addEventListener('abort',stop,{once:true});
     if (signal.aborted) stop();
     log('已启动本机回环桥；引擎通信使用 Worker MQTT');

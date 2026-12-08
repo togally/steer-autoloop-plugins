@@ -174,7 +174,9 @@ if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathTo
         function online() {
           try {
             const active = read(path);
-            if (active.key !== mqtt.workerKey || !active.authenticatedAt || Date.now()-Date.parse(active.authenticatedAt)>=120000) return false;
+            const age = Date.now()-Date.parse(active.authenticatedAt);
+            if (active.key !== mqtt.workerKey || active.engineId !== mqtt.engineId || !(age >= 0 && age < 120000) ||
+                !Number.isSafeInteger(active.pid) || active.pid < 1) return false;
             process.kill(active.pid,0);
             return true;
           } catch {return false;}

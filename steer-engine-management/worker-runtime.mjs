@@ -132,7 +132,9 @@ async function request(home, method, data) {
   if (typeof worker?.name !== 'string' || !worker.name || typeof worker.key !== 'string' || !worker.key) {
     throw new Error('本机 Autoloop Worker 身份未配置');
   }
-  const configured = steerMqtt ? (await import('./worker-mqtt-bridge.mjs')).currentWorkerBridge(home,worker.name) : url;
+  const configured = steerMqtt
+    ? (await import('./worker-mqtt-bridge.mjs')).currentWorkerBridge(home,worker.name,steerMqtt.engineId)
+    : url;
   const endpoint = new URL(configured.replace(/\/$/,'') + RUNTIME_PATH);
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash ||
       (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' &&
