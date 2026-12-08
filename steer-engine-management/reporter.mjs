@@ -11,6 +11,7 @@ import {observeWorkers} from './workers.mjs';
 import {checkEngineHealth,directedHealthChecks} from './engine-health.mjs';
 import {workerDirectoryHandler} from './directory-operations.mjs';
 import {remoteDirectoryRelay} from './worker-directory-mqtt.mjs';
+import {bindWorkerRuntime} from './worker-runtime-relay.mjs';
 import version from './package.json' with {type:'json'};
 
 function required(value, field) {
@@ -144,11 +145,13 @@ export async function runReporter({options, signal, log}) {
     const {parseRules}=await import(pathToFileURL(resolve(dirname(upstream),'../protocol/rules.ts')).href);
     const send=async(type,operationId,payload,traceId)=>{
         const now=Date.now();
+        if (type.startsWith('WORKER_RUNTIME_CONFIG_') && !client.connected) throw new Error('配置通道未连接');
         await client.publishAsync(base+'up/receipt',JSON.stringify({schemaVersion:1,messageId:randomUUID(),
           type,tenant:'steer',engineId:settings.engineId,engineEpoch:settings.engineEpoch,operationId,traceId,
           createdAt:new Date(now).toISOString(),expiresAt:new Date(now+180000).toISOString(),payload}),
           {qos:1,retain:false,properties:{messageExpiryInterval:180}});
       };
+    const runtimeSnapshot=bindWorkerRuntime({settings,send,signal});
     if(options.releaseEnabled===true) releases=releaseHandler({home,settings,options,engineVersion,signal,send,
       parse:text=>parseRules(text,Date.now(),Intl.DateTimeFormat().resolvedOptions().timeZone)});
     const sourceKey=process.env.STEER_MAIL_SOURCE_KEY,channelKey=process.env.STEER_MAIL_CHANNEL_KEY;
@@ -171,8 +174,10 @@ export async function runReporter({options, signal, log}) {
       if(packet.retain || bytes.length>400000)return;
       if(remote.topics.includes(topic))return enqueue(()=>remote.receipt(topic,bytes));
       if(![base+'down/command',base+'down/event'].includes(topic))return;
+      let message;
+      try {message=JSON.parse(bytes);} catch {return;}
+      if(message.type==='WORKER_RUNTIME_CONFIG_SNAPSHOT' && topic===base+'down/command') return runtimeSnapshot(message);
       enqueue(async()=>{
-        const message=JSON.parse(bytes);
         if(message.type==='WORKER_DIRECTORY' && topic===base+'down/command') {
           if(!await remote.command(message)) return directory(message);
           return;

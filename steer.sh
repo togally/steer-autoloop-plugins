@@ -7,15 +7,16 @@ export AGENT_AUTOLOOP_HOME="${AGENT_AUTOLOOP_HOME:-$HOME/.agent-autoloop}"
 active="$AGENT_AUTOLOOP_HOME"
 if [[ -f "$active/steer-node/active-profile" ]]; then active="$(cat "$active/steer-node/active-profile")"; fi
 plugin="$active/plugins/steer-engine-management"
-usage() { echo '用法：./steer.sh [install | create | register | switch | status | help]'; }
+usage() { echo '用法：./steer.sh [install | runtime | create | register | switch | status | help]'; }
 action="${1:-menu}"
 if [[ "$action" == menu ]]; then
-  echo '1 安装或更新插件   2 注册接入   3 切换引擎   4 查看状态   5 新建引擎并生成接入码'
-  read -r -p '请选择 [1-5]: ' action
+  echo '1 安装或更新插件   2 注册接入   3 切换引擎   4 查看状态   5 新建引擎并生成接入码   6 安装 Worker 运行隔离'
+  read -r -p '请选择 [1-6]: ' action
 fi
 case "$action" in
   help|--help|-h) usage; exit ;;
   install|1) action=install ;;
+  runtime|6) action=runtime ;;
   create|5) exec python3 "$base/scripts/create-engine.py" ;;
   register|2) action=register ;;
   switch|3) action=switch ;;
@@ -23,6 +24,10 @@ case "$action" in
   *) usage >&2; exit 2 ;;
 esac
 node -e 'if (+process.versions.node.split(".")[0] < 24) { console.error("需要 Node.js 24 或更高版本"); process.exit(1) }'
+if [[ "$action" == runtime ]]; then
+  export AGENT_AUTOLOOP_HOME="$active"
+  exec node "$base/steer-engine-management/install-worker-runtime.mjs"
+fi
 [[ -f "$active/app/bin/agent-autoloop.ts" && -f "$active/config.json" ]] || { echo '请先安装并初始化 Autoloop' >&2; exit 1; }
 if [[ "$action" == install ]]; then
   src="$base/steer-engine-management"
