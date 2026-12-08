@@ -1,7 +1,7 @@
 // 真实 Autoloop 和 MQTT 5 Broker，平台领证与配置应答为夹具。Broker 账户由测试环境预配置。
 import assert from 'node:assert/strict';
 import {createHash,createHmac,randomBytes,randomUUID} from 'node:crypto';
-import {execFileSync} from 'node:child_process';
+import {execFile,execFileSync} from 'node:child_process';
 import {once} from 'node:events';
 import {cpSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
@@ -9,6 +9,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
+import {promisify} from 'node:util';
 import {enrollWorker} from '../../steer-engine-management/worker-enroll.mjs';
 import {workerMqttHub} from '../../steer-engine-management/worker-mqtt-hub.mjs';
 import {startWorkerMqttBridge} from '../../steer-engine-management/worker-mqtt-bridge.mjs';
@@ -125,6 +126,19 @@ try {
   assert.equal((await enrollWorker({home:workerHome,code,engine:settings.engineId})).resumed,true);
   assert.equal(discovered,1);
   assert.equal(enrolled,1);
+  const enrollEntry = new URL('../../steer-engine-management/worker-enroll.mjs',import.meta.url).pathname;
+  const pty = new URL('./worker-enroll-pty.py',import.meta.url).pathname;
+  for (const mode of ['terminal','pipe']) {
+    const cliHome = join(temp,'worker-'+mode);
+    mkdirSync(cliHome);
+    writeFileSync(join(cliHome,'config.json'),JSON.stringify({worker:{name:'worker-a',key:keyA}}));
+    await promisify(execFile)('python3',[pty,process.execPath,enrollEntry,mode],{
+      timeout:18000,env:{...process.env,AGENT_AUTOLOOP_HOME:cliHome,STEER_FIXTURE_CODE:code},
+    });
+    assert.equal(JSON.parse(readFileSync(join(cliHome,'config.json'))).steerMqtt.engineId,settings.engineId);
+  }
+  assert.equal(discovered,3);
+  assert.equal(enrolled,3);
   let origin;
   const workPath = '/v1/work?claim=worker-a-stable-claim&capacity=1&wait=0';
   const request = async (path,{method='GET',token=keyA,payload,status=200}={})=>{
