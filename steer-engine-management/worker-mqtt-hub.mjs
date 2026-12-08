@@ -1,0 +1,148 @@
+// 已登记 Worker 的 Broker ACL 各自只允许发布自己的上行主题。
+// 引擎按主题取身份，再由 Autoloop 原生 key 投影复核该身份。
+import {createHash} from 'node:crypto';
+import {chmodSync,mkdirSync} from 'node:fs';
+import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
+import {decoded,publishPacket,runtimeQuery,UUID,WORKER_KEY,workerTopics} from './worker-mqtt-transport.mjs';
+import {serveWorkerRuntime} from './worker-runtime-relay.mjs';
+
+const HASH = /^[a-f0-9]{64}$/;
+const ID = /^[1-9]\d{0,18}$/;
+const RUN_TOKEN = /^[A-Za-z0-9_-]{43}$/;
+const SEVEN_DAYS = 7*86400_000;
+const digest = value => createHash('sha256').update(value).digest('hex');
+const workerReply = (status,error) => ({status,payload:{error}});
+
+export function workerMqttHub({home,native,handle,settings,client,send,signal,log}) {
+  const {engineId,engineEpoch} = settings;
+  const topicBase = 'steer/v1/steer/engines/' + engineId + '/workers/';
+  const subscription = topicBase + '+/up/runtime';
+  const dir = join(home,'steer-node');
+  mkdirSync(dir,{recursive:true,mode:0o700});
+  const file = join(dir,'worker-mqtt.db');
+  const state = new DatabaseSync(file);
+  chmodSync(file,0o600);
+  state.exec(`PRAGMA busy_timeout=3000;
+    CREATE TABLE IF NOT EXISTS worker_credentials (
+      engine_id TEXT NOT NULL, engine_epoch TEXT NOT NULL, worker_key TEXT NOT NULL, hash TEXT NOT NULL,
+      PRIMARY KEY(engine_id, engine_epoch, worker_key));
+    CREATE TABLE IF NOT EXISTS worker_runs (
+      engine_id TEXT NOT NULL, engine_epoch TEXT NOT NULL, worker_key TEXT NOT NULL, run_id INTEGER NOT NULL,
+      token_hash TEXT NOT NULL, expires_at INTEGER NOT NULL,
+      PRIMARY KEY(engine_id, engine_epoch, worker_key, run_id, token_hash));`);
+  const lookup = state.prepare('SELECT hash FROM worker_credentials WHERE engine_id=? AND engine_epoch=? AND worker_key=?');
+  const record = state.prepare('INSERT OR IGNORE INTO worker_credentials VALUES (?, ?, ?, ?)');
+  const rememberRun = state.prepare('INSERT OR REPLACE INTO worker_runs VALUES (?, ?, ?, ?, ?, ?)');
+  const ownsRun = state.prepare('SELECT 1 FROM worker_runs WHERE engine_id=? AND engine_epoch=? AND worker_key=? AND run_id=? AND token_hash=? AND expires_at>?');
+  const purgeRuns = state.prepare('DELETE FROM worker_runs WHERE expires_at<=?');
+  const nativeKey = native.db.prepare("SELECT hash FROM keys WHERE kind='worker' AND name=?");
+  const active = new Map();
+  const workersInFlight = new Map();
+  const recent = new Map();
+  const shutdown = () => {if (state.isOpen) state.close();};
+  signal.addEventListener('abort',shutdown,{once:true});
+
+  async function register(message) {
+    const {payload,operationId,traceId,createdAt,expiresAt} = message;
+    const {workerKey,credentialSha256} = payload ?? {};
+    if (message.type !== 'WORKER_CREDENTIAL_REGISTER' || message.schemaVersion !== 1 || message.tenant !== 'steer' ||
+        message.engineId !== engineId || message.engineEpoch !== engineEpoch ||
+        typeof operationId !== 'string' || !ID.test(operationId) || !UUID.test(traceId) ||
+        typeof workerKey !== 'string' || !WORKER_KEY.test(workerKey) ||
+        typeof credentialSha256 !== 'string' || !HASH.test(credentialSha256) ||
+        !(Date.parse(createdAt) <= Date.now()+30000 && Date.parse(expiresAt) > Date.now())) return;
+    let reasonCode;
+    if (typeof handle !== 'function') reasonCode = 'NATIVE_UNAVAILABLE';
+    else {
+      // keepKeyHash is an upsert. Keep the existence check and write under the native database lock.
+      native.db.exec('BEGIN IMMEDIATE');
+      try {
+        const existing = nativeKey.get(workerKey);
+        const previous = lookup.get(engineId,engineEpoch,workerKey);
+        if ((existing && existing.hash !== credentialSha256) || (previous && previous.hash !== credentialSha256)) {
+          reasonCode = 'WORKER_KEY_CONFLICT';
+        } else if (!existing) native.keepKeyHash('worker',workerKey,credentialSha256);
+        native.db.exec('COMMIT');
+      } catch (error) {
+        native.db.exec('ROLLBACK');
+        throw error;
+      }
+      // A retry after a crash here can read the same native hash and restore the MQTT association.
+      if (!reasonCode) record.run(engineId,engineEpoch,workerKey,credentialSha256);
+    }
+    await send('WORKER_CREDENTIAL_RESULT',operationId,{clientId:settings.clientId,workerKey,credentialSha256,
+      status:reasonCode ? 'REJECTED' : 'REGISTERED',...(reasonCode && {reasonCode})},traceId);
+  }
+
+  async function dispatch(workerKey, query, message) {
+    const registered = lookup.get(engineId,engineEpoch,workerKey);
+    if (!registered || nativeKey.get(workerKey)?.hash !== registered.hash) {
+      return workerReply(401,'Worker MQTT 身份未登记或已失效');
+    }
+    if (query === 'run') {
+      const run = Number(message.path.split('/')[3]);
+      if (!RUN_TOKEN.test(message.token ?? '') || !ownsRun.get(engineId,engineEpoch,workerKey,run,digest(message.token),Date.now())) {
+        return workerReply(401,'当前 Worker 没有这轮执行凭证');
+      }
+    }
+    const timeout = Math.max(1,Date.parse(message.expiresAt)-Date.now());
+    const request = new Request('http://127.0.0.1' + message.path,{
+      method:message.method,
+      signal:AbortSignal.any([signal,AbortSignal.timeout(timeout)]),
+      ...(message.method === 'POST' && {body:JSON.stringify(message.payload ?? null)}),
+      ...(query !== 'work' && {headers:{authorization:'Bearer '+(message.token || 'scoped-worker-mqtt')}}),
+    });
+    if (typeof handle !== 'function') return workerReply(503,'本机原生引擎未运行');
+    const response = query === 'directory' ? await serveWorkerRuntime(request,()=>workerKey)
+      : await handle(request,{name:workerKey,credentialSha256:registered.hash});
+    const payload = await response.json();
+    if (query === 'work' && response.ok && payload.job) {
+      const {run, token} = payload.job;
+      if (!Number.isSafeInteger(run) || run < 1 || !RUN_TOKEN.test(token ?? '')) return workerReply(500,'原生任务凭证格式无效');
+      purgeRuns.run(Date.now());
+      rememberRun.run(engineId,engineEpoch,workerKey,run,digest(token),Date.now()+SEVEN_DAYS);
+    }
+    return {status:response.status,payload};
+  }
+
+  function message(topic,bytes,packet) {
+    if (!topic.startsWith(topicBase) || !topic.endsWith('/up/runtime')) return false;
+    const workerKey = topic.slice(topicBase.length,-'/up/runtime'.length);
+    if (signal.aborted || !WORKER_KEY.test(workerKey)) return true;
+    const data = decoded(packet,bytes);
+    if (!data || data.type !== 'WORKER_RPC' || typeof data.path !== 'string') return true;
+    const query = runtimeQuery(data.method,data.path);
+    const remaining = Date.parse(data.expiresAt)-Date.now();
+    if (!query || !(remaining > 0 && remaining <= 70000)) return true;
+    const key = workerKey+':'+data.requestId;
+    const checksum = digest(bytes);
+    const {down} = workerTopics(engineId,workerKey);
+    const same = active.get(key) || recent.get(key);
+    if (same && same.checksum !== checksum) return true;
+    const waiting = workersInFlight.get(workerKey) || 0;
+    if (!same && (active.size >= 256 || waiting >= 8)) return true;
+    const answer = same?.answer || dispatch(workerKey,query,data).catch(error=>{
+      log('Worker MQTT 原生请求失败 '+(error.code || error.name));
+      return workerReply(503,'本机原生引擎暂不可用');
+    });
+    if (!same) {
+      workersInFlight.set(workerKey,waiting+1);
+      active.set(key,{checksum,answer});
+    }
+    answer.then(result=>{
+      if (active.delete(key)) {
+        const count = workersInFlight.get(workerKey);
+        if (count > 1) workersInFlight.set(workerKey,count-1);
+        else workersInFlight.delete(workerKey);
+      }
+      if (recent.size >= 64) recent.delete(recent.keys().next().value);
+      recent.set(key,{checksum,answer});
+      if (!signal.aborted && Date.parse(data.expiresAt) > Date.now()) {
+        return publishPacket(client,down,{schemaVersion:1,type:'WORKER_RPC_RESULT',requestId:data.requestId,...result},15);
+      }
+    }).catch(error=>log('Worker MQTT 回包失败 '+(error.code || error.name)));
+    return true;
+  }
+  return {subscription,register,message};
+}

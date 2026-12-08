@@ -1,0 +1,192 @@
+import {createHash,createHmac,randomBytes,randomUUID} from 'node:crypto';
+import {existsSync,mkdirSync,readFileSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {homedir,hostname} from 'node:os';
+import {join,resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {setTimeout as delay} from 'node:timers/promises';
+import {parseArgs} from 'node:util';
+import {DatabaseSync} from 'node:sqlite';
+import {readCode} from './code-input.mjs';
+import {brokerEndpoint,ENGINE_ID,requestClient,UUID,WORKER_KEY,workerTopics} from './worker-mqtt-transport.mjs';
+
+const SESSION = /^[A-Za-z0-9_-]{1,128}$/;
+const PRIVATE = /^[A-Za-z0-9_-]{43}$/;
+const PREFIX = 'steer-worker-v1.';
+const LOOPBACK = 'http://127.0.0.1';
+const read = file => JSON.parse(readFileSync(file,'utf8'));
+
+function write(file, data) {
+  const temp = file + '.' + randomUUID() + '.tmp';
+  writeFileSync(temp,JSON.stringify(data,null,2)+'\n',{mode:0o600,flag:'wx'});
+  renameSync(temp,file);
+}
+
+export function parseWorkerCode(code) {
+  if (!code.startsWith(PREFIX) || code.length > 8192 || !/^[A-Za-z0-9_-]+$/.test(code.slice(PREFIX.length))) {
+    throw new Error('请输入 Worker 专用接入码');
+  }
+  let data;
+  try {data = JSON.parse(Buffer.from(code.slice(PREFIX.length),'base64url'));}
+  catch {throw new Error('Worker 接入码格式无效');}
+  const {brokerUri,sessionId,clientId,password,expiresAt} = data ?? {};
+  if (typeof sessionId !== 'string' || !SESSION.test(sessionId) || typeof clientId !== 'string' ||
+      !SESSION.test(clientId) || typeof password !== 'string' || password.length < 16 || password.length > 256 ||
+      typeof brokerUri !== 'string' || !(Date.parse(expiresAt) > Date.now())) {
+    throw new Error('Worker 接入码无效或已过期');
+  }
+  return {brokerUri:brokerEndpoint(brokerUri),sessionId,clientId,password,expiresAt,username:'steer-managed-'+clientId};
+}
+
+function defaultWorker() {
+  return hostname().toLowerCase().replace(/[^a-z0-9_.-]+/g,'-').replace(/^[^a-z0-9]+/,'').slice(0,100) || 'worker';
+}
+
+async function selectEngine(engines, provided) {
+  if (!Array.isArray(engines) || !engines.length) throw new Error('尚无授权且在线的引擎');
+  if (provided) {
+    if (!engines.some(engine=>engine.engineId === provided)) throw new Error('该引擎不在本次可接入的列表中');
+    return provided;
+  }
+  console.log('可接入的引擎');
+  for (const [index, engine] of engines.entries()) console.log(`${index + 1} ${engine.name}（${engine.engineId}）`);
+  // 接入码可从管道传入。引擎必须由操作终端明确单选，自动化可以传 --engine。
+  const {createInterface} = await import('node:readline/promises');
+  const {createReadStream} = await import('node:fs');
+  const tty = createReadStream('/dev/tty');
+  const input = createInterface({input:tty,output:process.stderr});
+  try {
+    const choice = (await input.question('请选择一台引擎：')).trim();
+    if (!/^[1-9]\d*$/.test(choice) || !engines[Number(choice)-1]) throw new Error('引擎选择无效');
+    return engines[Number(choice)-1].engineId;
+  } finally {input.close(); tty.destroy();}
+}
+
+export async function enrollWorker({home, code, engine, name, caFile, choose = selectEngine}) {
+  const bootstrap = parseWorkerCode(code);
+  if (caFile) bootstrap.caFile = resolve(caFile);
+  const stateDir = join(home,'steer-node');
+  mkdirSync(stateDir,{recursive:true,mode:0o700});
+  const lock = new DatabaseSync(join(stateDir,'worker-enroll.lock'));
+  try {
+    lock.exec('BEGIN EXCLUSIVE');
+    const configFile = join(home,'config.json');
+    const original = existsSync(configFile) ? readFileSync(configFile,'utf8') : undefined;
+    const config = original ? JSON.parse(original) : {};
+    if (config.hub || config.owner || config.source || Object.keys(config.channels ?? {}).length) {
+      throw new Error('请为此 Worker 使用独立的 Autoloop 实例目录');
+    }
+    const previous = config.worker;
+    const workerKey = previous?.name || name || defaultWorker();
+    if (!WORKER_KEY.test(workerKey) || (name && workerKey !== name) ||
+        (previous && !PRIVATE.test(previous.key))) throw new Error('现有 Worker 身份无效或请求改名');
+    if (config.steerMqtt) {
+      if (config.steerMqtt.workerKey !== workerKey || (engine && config.steerMqtt.engineId !== engine)) {
+        throw new Error('Worker 已登记到另一引擎，先保留现有实例');
+      }
+      return {workerKey,engineId:config.steerMqtt.engineId,resumed:true};
+    }
+    const pendingFile = join(stateDir,'worker-enroll-pending.json');
+    const pending = existsSync(pendingFile) ? read(pendingFile) : null;
+    if (pending && (pending.workerKey !== workerKey || !PRIVATE.test(pending.nativeKey) ||
+        !UUID.test(pending.requestId) || (previous && previous.key !== pending.nativeKey))) {
+      throw new Error('此前 Worker 接入记录的本机身份不一致');
+    }
+    const nativeKey = previous?.key || pending?.nativeKey || randomBytes(32).toString('base64url');
+    const credentialSha256 = createHash('sha256').update(nativeKey).digest('hex');
+    const base = 'steer/v1/steer/workers/bootstrap/' + bootstrap.sessionId;
+    const rpc = requestClient(bootstrap,{up:base+'/up',down:base+'/down'});
+    const deadline = Math.min(Date.parse(bootstrap.expiresAt),Date.now()+120000);
+    async function request(message, type) {
+      while (Date.now() < deadline) {
+        const reply = await rpc.request(message);
+        if (reply?.type === type) return reply;
+        await delay(300);
+      }
+      throw new Error('Worker MQTT 接入超时，请检查 Broker 连接后用原码重试');
+    }
+    try {
+      let target = pending?.sessionId === bootstrap.sessionId ? pending.engineId : null;
+      if (target && engine && target !== engine) throw new Error('这次接入已选择另一台引擎');
+      if (!target) {
+        const discovery = await request({type:'DISCOVER',requestId:randomUUID()},'DISCOVERY');
+        if (discovery.status !== 'READY') throw new Error('获取引擎目录失败：'+(discovery.reasonCode || discovery.status));
+        target = await choose(discovery.engines,engine);
+      }
+      if (typeof target !== 'string' || !ENGINE_ID.test(target)) throw new Error('引擎身份无效');
+      workerTopics(target,workerKey);
+      const requestId = pending?.sessionId === bootstrap.sessionId ? pending.requestId : randomUUID();
+      write(pendingFile,{sessionId:bootstrap.sessionId,requestId,engineId:target,workerKey,nativeKey});
+      let reply = await request({type:'ENROLL',requestId,engineId:target,workerKey,credentialSha256},'ENROLLMENT');
+      while (reply.status === 'PENDING' && Date.now() < deadline) {
+        await delay(800);
+        reply = await request({type:'STATUS',requestId},'ENROLLMENT');
+      }
+      if (reply.status !== 'COMPLETED') throw new Error('Worker MQTT 接入未完成：'+(reply.reasonCode || reply.status));
+      const {clientId,username,engineId,workerKey:registered} = reply.connection ?? {};
+      if (engineId !== target || registered !== workerKey || typeof clientId !== 'string' || !SESSION.test(clientId) ||
+          username !== 'steer-managed-'+clientId || clientId === bootstrap.clientId) {
+        throw new Error('正式 Worker MQTT 身份与本次接入不符');
+      }
+      const password = createHmac('sha256',bootstrap.password).update('steer-worker-session/v1/'+clientId).digest('base64url');
+      const unchanged = existsSync(configFile) ? readFileSync(configFile,'utf8') : undefined;
+      if (unchanged !== original) throw new Error('Autoloop 配置已被修改，请重试接入');
+      let persistedCa;
+      if (bootstrap.caFile) {
+        persistedCa = join(stateDir,'worker-broker-ca.pem');
+        const temp = persistedCa + '.' + randomUUID();
+        writeFileSync(temp,readFileSync(bootstrap.caFile),{mode:0o600,flag:'wx'});
+        renameSync(temp,persistedCa);
+      }
+      write(configFile,{...config,url:LOOPBACK,worker:{...previous,name:workerKey,key:nativeKey},
+        steerMqtt:{brokerUri:bootstrap.brokerUri,engineId,workerKey,clientId,username,password,
+          ...(persistedCa && {caFile:persistedCa})}});
+      rmSync(pendingFile,{force:true});
+      return {workerKey,engineId,resumed:false};
+    } finally {rpc.stop();}
+  } finally {lock.close();}
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    const {values} = parseArgs({options:{engine:{type:'string'},name:{type:'string'},'broker-ca':{type:'string'},
+      status:{type:'boolean'},wait:{type:'string'}}});
+    const home = resolve(process.env.AGENT_AUTOLOOP_HOME || join(homedir(),'.agent-autoloop'));
+    if (values.status || values.wait !== undefined) {
+      const file = join(home,'config.json');
+      const mqtt = existsSync(file) ? read(file).steerMqtt : null;
+      if (!mqtt) {
+        console.log('Worker 尚未登记 MQTT 接入');
+        process.exitCode = 2;
+      }
+      else {
+        const path = join(home,'steer-node','worker-mqtt-loopback.json');
+        if (values.wait !== undefined && !/^([1-9][0-9]?|1[0-7][0-9]|180)$/.test(values.wait)) {
+          throw new Error('--wait 需要 1 至 180 秒');
+        }
+        function online() {
+          try {
+            const active = read(path);
+            if (active.key !== mqtt.workerKey || !active.authenticatedAt || Date.now()-Date.parse(active.authenticatedAt)>=120000) return false;
+            process.kill(active.pid,0);
+            return true;
+          } catch {return false;}
+        }
+        const deadline = Date.now()+1000*Number(values.wait || 0);
+        let fresh = online();
+        while (!fresh && Date.now()<deadline) {
+          await delay(500);
+          fresh = online();
+        }
+        console.log(JSON.stringify({workerKey:mqtt.workerKey,engineId:mqtt.engineId,transport:'mqtt',authenticated:Boolean(fresh)}));
+        if (!fresh && values.wait !== undefined) process.exitCode = 3;
+      }
+    } else {
+      const {workerKey,engineId} = await enrollWorker({home,code:await readCode(8192),engine:values.engine,name:values.name,
+        caFile:values['broker-ca'] || process.env.NODE_EXTRA_CA_CERTS});
+      console.log('Worker '+workerKey+' 已登记到引擎 '+engineId+'，启动 Autoloop 后将使用 MQTT 接单。');
+    }
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}

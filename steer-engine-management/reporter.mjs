@@ -12,6 +12,7 @@ import {checkEngineHealth,directedHealthChecks} from './engine-health.mjs';
 import {workerDirectoryHandler,workerSeen} from './directory-operations.mjs';
 import {remoteDirectoryRelay} from './worker-directory-mqtt.mjs';
 import {bindWorkerRuntime} from './worker-runtime-relay.mjs';
+import {workerMqttHub} from './worker-mqtt-hub.mjs';
 import version from './package.json' with {type:'json'};
 
 function required(value, field) {
@@ -152,6 +153,9 @@ export async function runReporter({options, signal, log}) {
           {qos:1,retain:false,properties:{messageExpiryInterval:180}});
       };
     const runtimeWorker=bindWorkerRuntime({settings,send,signal});
+    const nativeWorker = globalThis[Symbol.for('steer.autoloop.mqtt-worker')];
+    const mqttWorker = nativeWorker ? workerMqttHub({home,settings,client,send,signal,log,
+      native:await nativeWorker.native(),handle:nativeWorker.handle}) : null;
     if(options.releaseEnabled===true) releases=releaseHandler({home,settings,options,engineVersion,signal,send,
       parse:text=>parseRules(text,Date.now(),Intl.DateTimeFormat().resolvedOptions().timeZone)});
     const sourceKey=process.env.STEER_MAIL_SOURCE_KEY,channelKey=process.env.STEER_MAIL_CHANNEL_KEY;
@@ -171,6 +175,7 @@ export async function runReporter({options, signal, log}) {
       work=work.then(action).catch(e=>log('规则发布或验证失败：'+e.message));
     }
     client.on('message',(topic,bytes,packet)=>{
+      if (mqttWorker?.message(topic,bytes,packet)) return;
       if(packet.retain || bytes.length>400000)return;
       if(remote.topics.includes(topic))return enqueue(()=>remote.receipt(topic,bytes));
       if(![base+'down/command',base+'down/event'].includes(topic))return;
@@ -178,6 +183,9 @@ export async function runReporter({options, signal, log}) {
       try {message=JSON.parse(bytes);} catch {return;}
       if(message.type==='WORKER_RUNTIME_CONFIG_SNAPSHOT' && topic===base+'down/command') return runtimeWorker.snapshot(message);
       enqueue(async()=>{
+        if(message.type==='WORKER_CREDENTIAL_REGISTER' && topic===base+'down/command') {
+          return mqttWorker?.register(message);
+        }
         if(message.type==='WORKER_DIRECTORY' && topic===base+'down/command') {
           if (message.payload?.workingRootRevision) {
             const {workerKey,op} = message.payload;
@@ -199,6 +207,14 @@ export async function runReporter({options, signal, log}) {
     });
     client.on('connect',()=>enqueue(async()=>{
       await client.subscribeAsync([base+'down/command',base+'down/event',...remote.topics],{qos:1});
+      if (mqttWorker) {
+        try {
+          const grants = await client.subscribeAsync(mqttWorker.subscription,{qos:1});
+          if (!grants.some(grant=>grant.topic===mqttWorker.subscription && grant.qos<=1)) {
+            log('Broker 未授权引擎接收所属 Worker 的 MQTT 请求');
+          }
+        } catch (error) {log('Worker MQTT 订阅失败 '+(error.code || error.name));}
+      }
       await releases?.baseline();
     }));
     pollTimer=setInterval(()=>{

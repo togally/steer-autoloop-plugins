@@ -27,6 +27,22 @@ const shellAnchor = '    const login = [process.env.SHELL ?? "/bin/sh", "-lc", \
 const shellHook = `    const login = steerCodex
       ? ["/bin/sh", command]
       : [process.env.SHELL ?? "/bin/sh", "-lc", 'exec /bin/sh "$AGENT_AUTOLOOP_COMMAND"'];`;
+const nativeWorker = `type VerifiedWorker = { name: string; credentialSha256: string };
+
+function callFrom(services: Services, request: Request, verifiedWorker?: VerifiedWorker) {`;
+const nativeKey = `const keyHolder = (call: Call, kind: string) => {
+  const verified = kind === "worker" ? call.verifiedWorker : undefined;
+  if (!verified) return whose(call.view, kind, call.token);
+  const registered = call.view.get("keys", \`worker:\${verified.name}\`);
+  return registered?.hash === verified.credentialSha256 ? verified.name : null;
+};`;
+const originalWorkerLaunch = '    const worker = createWorker({ hub: hubClient(config.url, key), name, capacity, unreachable, log: say });';
+const mqttWorkerLaunch = `    const mqttSettings = (config as typeof config & { steerMqtt?: object }).steerMqtt;
+    const mqttBridge = mqttSettings
+      ? await import(pathToFileURL(path.join(HOME, "plugins/steer-engine-management/worker-mqtt-bridge.mjs")).href)
+      : undefined;
+    const url = mqttBridge ? await mqttBridge.startWorkerMqttBridge({home:HOME, config, signal:stop.signal, log:say}) : config.url;
+    const worker = createWorker({ hub: hubClient(url, key), name, capacity, unreachable, log: say });`;
 
 function replace(content, anchor, replacement, file) {
   if (content.includes(replacement)) return content;
@@ -63,7 +79,26 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { HOME } from "./home.ts";`,
-  ],[hubAnchor,hubHook]);
+  ],[hubAnchor,hubHook],[
+    '  const runtime = makeHandler(commit);',
+    '  const runtime = makeHandler(commit);\n  (globalThis as any)[Symbol.for("steer.autoloop.mqtt-worker")] = { handle: runtime.handle, native: () => import("./runtime.ts") };',
+  ]);
+  patch('kernel/http.ts',[
+    'function callFrom(services: Services, request: Request) {',nativeWorker,
+  ],[
+    'return { services, request, url, token, now, view, rules: configuration(view) };',
+    'return { services, request, url, token, now, view, verifiedWorker, rules: configuration(view) };',
+  ],[
+    'const keyHolder = (call: Call, kind: string) => whose(call.view, kind, call.token);',nativeKey,
+  ],[
+    '  const { services, request, url, token } = call;','  const { services, request, url } = call;',
+  ],[
+    '    if (!whose(services.view(), "worker", token)) throw new AuthError("密钥已失效");',
+    '    if (keyHolder({ ...call, view: services.view() }, "worker") !== worker) throw new AuthError("密钥已失效");',
+  ],[
+    '  return async function handle(request: Request): Promise<Response> {\n    const call = callFrom(services, request);',
+    '  return async function handle(request: Request, verifiedWorker?: VerifiedWorker): Promise<Response> {\n    const call = callFrom(services, request, verifiedWorker);',
+  ]);
 }
 
 let runtime;
@@ -93,11 +128,12 @@ if (settings.worker) {
     [shellAnchor,shellHook]);
   patch('host/up.ts',[
     'import path from "node:path";','import path from "node:path";\nimport { pathToFileURL } from "node:url";',
-  ],[watchAnchor,watchHook]);
+  ],[watchAnchor,watchHook],[originalWorkerLaunch,mqttWorkerLaunch]);
 }
 if (!settings.hub && !settings.worker) throw new Error('Autoloop 实例没有引擎或 Worker');
 
-for (const name of ['worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','directory-operations.mjs','workers.mjs']) {
+for (const name of ['worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','directory-operations.mjs','workers.mjs',
+  'worker-mqtt-bridge.mjs','worker-mqtt-transport.mjs']) {
   const source = join(import.meta.dirname,name);
   const dest = join(home,'plugins','steer-engine-management',name);
   if (source !== dest) write(dest,readFileSync(source));

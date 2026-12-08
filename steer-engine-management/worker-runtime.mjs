@@ -128,11 +128,12 @@ export function verifyIsolation(runtime, cwd) {
 }
 
 async function request(home, method, data) {
-  const {url, worker} = JSON.parse(readFileSync(join(home,'config.json'),'utf8'));
+  const {url, worker, steerMqtt} = JSON.parse(readFileSync(join(home,'config.json'),'utf8'));
   if (typeof worker?.name !== 'string' || !worker.name || typeof worker.key !== 'string' || !worker.key) {
     throw new Error('本机 Autoloop Worker 身份未配置');
   }
-  const endpoint = new URL(url.replace(/\/$/,'') + RUNTIME_PATH);
+  const configured = steerMqtt ? (await import('./worker-mqtt-bridge.mjs')).currentWorkerBridge(home,worker.name) : url;
+  const endpoint = new URL(configured.replace(/\/$/,'') + RUNTIME_PATH);
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash ||
       (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' &&
         ['localhost','127.0.0.1','[::1]'].includes(endpoint.hostname)))) {
