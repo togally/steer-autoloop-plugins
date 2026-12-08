@@ -51,17 +51,22 @@ async function selectEngine(engines, provided) {
   for (const [index, engine] of engines.entries()) console.log(`${index + 1} ${engine.name}（${engine.engineId}）`);
   // 接入码可从管道传入。引擎必须由操作终端明确单选，自动化可以传 --engine。
   const {createInterface} = await import('node:readline/promises');
-  const {createReadStream} = await import('node:fs');
-  let descriptor;
-  try {descriptor = openSync('/dev/tty','r');}
-  catch {throw new Error('在终端选择一台引擎，或使用 --engine 指定引擎');}
-  const tty = createReadStream('/dev/tty',{fd:descriptor});
-  const input = createInterface({input:tty,output:process.stderr});
+  let terminal = process.stdin;
+  if (!process.stdin.isTTY) {
+    const {ReadStream} = await import('node:tty');
+    try {terminal = new ReadStream(openSync('/dev/tty','r'));}
+    catch {throw new Error('在终端选择一台引擎，或使用 --engine 指定引擎');}
+  }
+  const input = createInterface({input:terminal,output:process.stderr,terminal:true});
   try {
     const choice = (await input.question('请选择一台引擎：')).trim();
     if (!/^[1-9]\d*$/.test(choice) || !engines[Number(choice)-1]) throw new Error('引擎选择无效');
     return engines[Number(choice)-1].engineId;
-  } finally {input.close(); tty.destroy();}
+  } finally {
+    input.close();
+    if (terminal === process.stdin) terminal.pause();
+    else terminal.destroy();
+  }
 }
 
 export async function enrollWorker({home, code, engine, name, caFile, choose = selectEngine}) {
