@@ -5,7 +5,7 @@ import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,copyFileSync,existsSync
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
-for (const outcome of ['success','enrollment-error','activation-error']) {
+for (const outcome of ['success','enrollment-error','activation-error','empty-input']) {
   test('原实例切换 '+outcome, t => {
     const home = mkdtempSync(join(tmpdir(),'steer-in-place-'));
     t.after(()=>rmSync(home,{recursive:true,force:true}));
@@ -27,6 +27,7 @@ for (const outcome of ['success','enrollment-error','activation-error']) {
       export function serviceRunning(){return false}
     `);
     copyFileSync(new URL('../steer-engine-management/switch-profile.mjs',import.meta.url),join(adapter,'switch-profile.mjs'));
+    copyFileSync(new URL('../steer-engine-management/code-input.mjs',import.meta.url),join(adapter,'code-input.mjs'));
     writeFileSync(join(adapter,'enroll.mjs'),`
       import {writeFileSync} from 'node:fs';
       if(process.env.OUTCOME==='enrollment-error') process.exit(1);
@@ -39,11 +40,16 @@ for (const outcome of ['success','enrollment-error','activation-error']) {
       if(process.env.OUTCOME==='activation-error' && id==='2') process.exit(1);
     `);
     const trace = join(home,'trace');
-    const result = spawnSync(process.execPath,[join(adapter,'switch-profile.mjs')],{encoding:'utf8',
+    const result = spawnSync(process.execPath,[join(adapter,'switch-profile.mjs')],{encoding:'utf8',input:outcome==='empty-input'?'':'fixture-code',
       env:{...process.env,AGENT_AUTOLOOP_HOME:home,STATE:state,TRACE:trace,OUTCOME:outcome}});
     const success = outcome==='success';
     assert.equal(result.status,success?0:1,result.stderr);
     assert.equal(JSON.parse(readFileSync(state)).engineId,success?'2':'1');
+    if (outcome === 'empty-input') {
+      assert.equal(existsSync(trace),false);
+      assert.equal(existsSync(join(home,'.steer-switch')),false);
+      return;
+    }
     const actions = readFileSync(trace,'utf8').trim().split('\n');
     assert.equal(actions[0],'stop');
     assert.equal(actions.at(-1),success?'start 2':'start 1');

@@ -34,6 +34,14 @@ async function bindingFailure(home,key,mail) {
   if(!isMail && !secret)return 'EXTERNAL_SOURCE_UNAVAILABLE';
   const db=new DatabaseSync(join(home,'hub.db'),{readOnly:true});
   try {
+    if (isMail) {
+      // 引擎拒绝无效规则时会沿用旧配置。仅凭已签发的密钥无法证明邮箱能力已加载。
+      const row = db.prepare("SELECT data FROM projections WHERE collection='config' AND key='rules'").get();
+      const active = row && JSON.parse(row.data).value;
+      if (!active?.sources?.['steer-mail'] || !active.sources['steer-mail-result'] || !active.channels?.['steer-mail']) {
+        return 'MAIL_HANDLER_UNAVAILABLE';
+      }
+    }
     if(!authorized(db,'source',key,secret))return isMail ? 'MAIL_SOURCE_NOT_AUTHORIZED' : 'EXTERNAL_SOURCE_UNAVAILABLE';
     if(isMail && !authorized(db,'channel',key,mail.channelKey))return 'MAIL_CHANNEL_NOT_AUTHORIZED';
   } finally {

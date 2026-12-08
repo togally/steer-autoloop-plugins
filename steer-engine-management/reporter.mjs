@@ -9,8 +9,9 @@ import {applyBusinessBinding,submitBusinessEvent} from './business-bindings.mjs'
 import {mailHandler} from './mail.mjs';
 import {observeWorkers} from './workers.mjs';
 import {checkEngineHealth,directedHealthChecks} from './engine-health.mjs';
-import {workerDirectoryHandler} from './directory-operations.mjs';
+import {workerDirectoryHandler,workerSeen} from './directory-operations.mjs';
 import {remoteDirectoryRelay} from './worker-directory-mqtt.mjs';
+import {bindWorkerRuntime} from './worker-runtime-relay.mjs';
 import version from './package.json' with {type:'json'};
 
 function required(value, field) {
@@ -48,6 +49,7 @@ export function mqttSettings(options, env = process.env) {
         throw new Error('STEER_NODE_MQTT_CLIENT_ID 格式错误');
       connectOptions.clientId = env.STEER_NODE_MQTT_CLIENT_ID;
     }
+    if (env.STEER_NODE_CA_FILE) connectOptions.ca = readFileSync(env.STEER_NODE_CA_FILE);
     connectOptions.rejectUnauthorized = true;
   }
   if (env.STEER_NODE_MQTT_USERNAME) connectOptions.username = env.STEER_NODE_MQTT_USERNAME;
@@ -90,15 +92,13 @@ export async function runReporter({options, signal, log}) {
   // 每次连接立即采样。离线期间不积压观测，重连时重新读取数据库。
   let timer;
   let pending = false;
-  let activationReported = false;
   function recordActivation(result) {
-    if (activationReported || typeof options.activationId !== 'string') return;
+    if (typeof options.activationId !== 'string') return;
     const receipt = resolve(home,'steer-node/activation.json');
     const tmp = receipt + '.' + bootId;
     writeFileSync(tmp,JSON.stringify({activationId:options.activationId,engineId:settings.engineId,
       clientId:settings.clientId,...result}),{mode:0o600});
     renameSync(tmp,receipt);
-    activationReported = !result.error;
   }
   async function report() {
     if (!client.connected || signal.aborted || pending) return;
@@ -126,7 +126,8 @@ export async function runReporter({options, signal, log}) {
         await client.publishAsync(settings.topic, JSON.stringify(envelope),
           {qos:1, retain:false, properties:{messageExpiryInterval:180}});
       }
-      recordActivation({workers:workers.length,reportedAt:new Date().toISOString()});
+      recordActivation({workers:workers.length,reportedAt:new Date().toISOString(),
+        localWorkerLastSeenAt:workers.find(worker => worker.key === options.activationWorker)?.lastSeenAt ?? null});
       if(releases && client.connected) {
         await releases?.baseline();
       }
@@ -144,11 +145,13 @@ export async function runReporter({options, signal, log}) {
     const {parseRules}=await import(pathToFileURL(resolve(dirname(upstream),'../protocol/rules.ts')).href);
     const send=async(type,operationId,payload,traceId)=>{
         const now=Date.now();
+        if (type.startsWith('WORKER_RUNTIME_CONFIG_') && !client.connected) throw new Error('配置通道未连接');
         await client.publishAsync(base+'up/receipt',JSON.stringify({schemaVersion:1,messageId:randomUUID(),
           type,tenant:'steer',engineId:settings.engineId,engineEpoch:settings.engineEpoch,operationId,traceId,
           createdAt:new Date(now).toISOString(),expiresAt:new Date(now+180000).toISOString(),payload}),
           {qos:1,retain:false,properties:{messageExpiryInterval:180}});
       };
+    const runtimeWorker=bindWorkerRuntime({settings,send,signal});
     if(options.releaseEnabled===true) releases=releaseHandler({home,settings,options,engineVersion,signal,send,
       parse:text=>parseRules(text,Date.now(),Intl.DateTimeFormat().resolvedOptions().timeZone)});
     const sourceKey=process.env.STEER_MAIL_SOURCE_KEY,channelKey=process.env.STEER_MAIL_CHANNEL_KEY;
@@ -171,9 +174,17 @@ export async function runReporter({options, signal, log}) {
       if(packet.retain || bytes.length>400000)return;
       if(remote.topics.includes(topic))return enqueue(()=>remote.receipt(topic,bytes));
       if(![base+'down/command',base+'down/event'].includes(topic))return;
+      let message;
+      try {message=JSON.parse(bytes);} catch {return;}
+      if(message.type==='WORKER_RUNTIME_CONFIG_SNAPSHOT' && topic===base+'down/command') return runtimeWorker.snapshot(message);
       enqueue(async()=>{
-        const message=JSON.parse(bytes);
         if(message.type==='WORKER_DIRECTORY' && topic===base+'down/command') {
+          if (message.payload?.workingRootRevision) {
+            const {workerKey,op} = message.payload;
+            if (workerSeen(home,workerKey)) return runtimeWorker.directory(message);
+            return send('WORKER_DIRECTORY_RESULT',message.operationId,{clientId:settings.clientId,
+              workerKey,op,result:'OFFLINE'},message.traceId);
+          }
           if(!await remote.command(message)) return directory(message);
           return;
         }

@@ -7,15 +7,16 @@ export AGENT_AUTOLOOP_HOME="${AGENT_AUTOLOOP_HOME:-$HOME/.agent-autoloop}"
 active="$AGENT_AUTOLOOP_HOME"
 if [[ -f "$active/steer-node/active-profile" ]]; then active="$(cat "$active/steer-node/active-profile")"; fi
 plugin="$active/plugins/steer-engine-management"
-usage() { echo '用法：./steer.sh [install | create | register | switch | status | help]'; }
+usage() { echo '用法：./steer.sh [install | runtime | create | register | switch | status | help]'; }
 action="${1:-menu}"
 if [[ "$action" == menu ]]; then
-  echo '1 安装或更新插件   2 注册接入   3 切换引擎   4 查看状态   5 新建引擎并生成接入码'
-  read -r -p '请选择 [1-5]: ' action
+  echo '1 安装或更新插件   2 注册接入   3 切换引擎   4 查看状态   5 新建引擎并生成接入码   6 安装 Worker 运行隔离'
+  read -r -p '请选择 [1-6]: ' action
 fi
 case "$action" in
   help|--help|-h) usage; exit ;;
   install|1) action=install ;;
+  runtime|6) action=runtime ;;
   create|5) exec python3 "$base/scripts/create-engine.py" ;;
   register|2) action=register ;;
   switch|3) action=switch ;;
@@ -23,11 +24,16 @@ case "$action" in
   *) usage >&2; exit 2 ;;
 esac
 node -e 'if (+process.versions.node.split(".")[0] < 24) { console.error("需要 Node.js 24 或更高版本"); process.exit(1) }'
+if [[ "$action" == runtime ]]; then
+  export AGENT_AUTOLOOP_HOME="$active"
+  exec node "$base/steer-engine-management/install-worker-runtime.mjs"
+fi
 [[ -f "$active/app/bin/agent-autoloop.ts" && -f "$active/config.json" ]] || { echo '请先安装并初始化 Autoloop' >&2; exit 1; }
 if [[ "$action" == install ]]; then
   src="$base/steer-engine-management"
   mkdir -p "$active/plugins"
-  if [[ -d "$plugin/node_modules" ]] && diff -qr -x node_modules "$src" "$plugin" >/dev/null; then
+  if [[ -d "$plugin/node_modules" ]] && diff -qr -x node_modules "$src" "$plugin" >/dev/null &&
+     (cd "$plugin" && node --input-type=module -e "await import('./reporter.mjs')" >/dev/null 2>&1); then
     echo '引擎管理插件已是当前版本'; exit
   fi
   staging="$(mktemp -d "$active/.steer-install-XXXXXX")"
@@ -52,7 +58,14 @@ const id = read('identity.json');
 console.log('引擎 '+id.engineId+'，客户端 '+id.clientId);
 if (existsSync(join(home,'steer-node/activation.json'))) {
   const ack = read('activation.json');
-  if (ack.clientId === id.clientId) console.log(ack.error || ('最近启动回执 '+ack.reportedAt+'，Worker 数 '+ack.workers));
+  if (ack.clientId === id.clientId) {
+    if (ack.error) console.log(ack.error);
+    else {
+      const stale = Date.now() - Date.parse(ack.reportedAt) > 90000;
+      console.log((stale ? '上报已超过 90 秒，检查节点服务。' : '')+'最近 MQTT 回执 '+ack.reportedAt);
+      if (ack.localWorkerLastSeenAt) console.log('本机 Worker 最近报到 '+ack.localWorkerLastSeenAt);
+    }
+  }
 }
 JS
 else
