@@ -8,7 +8,6 @@ import {Writable} from 'node:stream';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 import plugin from './package.json' with {type:'json'};
-import {mqttSettings} from './reporter.mjs';
 
 async function readCode() {
   if (!process.stdin.isTTY) {
@@ -75,8 +74,6 @@ export async function enroll({server, brokerCa, home, appHome, code}) {
     if (!['mqtts:','wss:'].includes(new URL(identity.brokerAddress).protocol)) throw new Error('节点接入需要 TLS Broker');
     writeFileSync(identity.certFile,result.certificate,{mode:0o600});
     writeFileSync(identity.caFile,ca,{mode:0o600});
-    mqttSettings(identity,{STEER_NODE_MQTT_USERNAME:process.env.STEER_NODE_MQTT_USERNAME,
-      STEER_NODE_MQTT_PASSWORD:process.env.STEER_NODE_MQTT_PASSWORD,STEER_NODE_CA_FILE:identity.caFile,STEER_NODE_CERT_FILE:identity.certFile,STEER_NODE_KEY_FILE:key});
     const prepared = join(attempt,'identity.json');
     writeFileSync(prepared,JSON.stringify(identity)+'\n',{mode:0o600});
     linkSync(prepared,manifest);

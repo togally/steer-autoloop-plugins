@@ -103,3 +103,9 @@ node steer-engine-management/enroll.mjs --server https://steer.example.test --br
 ```sh
 node tests/integration/mail-reply.mjs /path/to/agent-autoloop/app
 ```
+
+### 交互配置节点 MQTT 账号
+
+在已经安装的最新版 `steer-engine-management` 插件目录运行 `bash configure.sh`。输入分配给该节点的 MQTT 账号、密码。首次接入还会提示输入 Steer HTTPS 地址、Broker CA 路径和一次性接入码。密码及接入码隐藏输入。平台使用私有 CA 时，请在启动脚本前设置 `NODE_EXTRA_CA_CERTS` 指向该 CA 文件。
+
+已领证的节点复用原身份，可单独更新 MQTT 凭据。凭据保存在当前 Autoloop 实例的 `steer-node/mqtt-credentials.json`（0600），管理插件启动时读取，并使用身份文件中分配的客户端 ID。请为同机第二个引擎使用独立的 `AGENT_AUTOLOOP_HOME` 及对应的节点账号。配置保存后启动或重启该实例的管理插件，在 Steer 核对最近上报时间和 Worker。
