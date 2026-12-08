@@ -126,12 +126,24 @@ ensure_autoloop() {
 }
 
 ensure_codex() {
-  local tools="$active/steer-tools"
-  if [[ -n "${STEER_CODEX_BIN:-}" ]]; then [[ -x "$STEER_CODEX_BIN" ]] || die '找不到指定的 Codex。'; return; fi
-  if ! command -v codex >/dev/null; then
-    if [[ ! -x "$tools/node_modules/.bin/codex" ]]; then npm install --prefix "$tools" --omit=dev @openai/codex; fi
-    export STEER_CODEX_BIN="$tools/node_modules/.bin/codex"
+  local tools="$active/steer-tools" previous="$active/steer-node/worker-runtime.json"
+  if [[ -f "$previous" ]]; then
+    STEER_CODEX_BIN="${STEER_CODEX_BIN:-$(node -p 'require(process.argv[1]).codex ?? ""' "$previous")}"
+    STEER_CODEX_HOME="${STEER_CODEX_HOME:-$(node -p 'require(process.argv[1]).codexHome ?? ""' "$previous")}"
   fi
+  STEER_CODEX_BIN="${STEER_CODEX_BIN:-$(command -v codex || true)}"
+  if [[ -z "$STEER_CODEX_BIN" ]]; then
+    if [[ ! -x "$tools/node_modules/.bin/codex" ]]; then npm install --prefix "$tools" --omit=dev @openai/codex; fi
+    STEER_CODEX_BIN="$tools/node_modules/.bin/codex"
+  fi
+  [[ -x "$STEER_CODEX_BIN" ]] || die '找不到指定的 Codex。'
+  export STEER_CODEX_BIN
+  export STEER_CODEX_HOME="${STEER_CODEX_HOME:-${CODEX_HOME:-$HOME/.codex}}"
+  if CODEX_HOME="$STEER_CODEX_HOME" "$STEER_CODEX_BIN" login status >/dev/null 2>&1; then return; fi
+  if ! (: </dev/tty) 2>/dev/null; then die 'Codex 尚未授权，请在 Worker 的交互终端完成 Codex 登录后重新运行。'; fi
+  echo '请按 Codex 显示的地址和设备码完成本人登录。已有授权时不会走这一步。'
+  CODEX_HOME="$STEER_CODEX_HOME" "$STEER_CODEX_BIN" login --device-auth </dev/tty
+  CODEX_HOME="$STEER_CODEX_HOME" "$STEER_CODEX_BIN" login status >/dev/null 2>&1 || die 'Codex 授权尚未完成。'
 }
 
 native_running() {
