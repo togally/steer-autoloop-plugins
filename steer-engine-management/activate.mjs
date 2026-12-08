@@ -5,6 +5,7 @@ import {randomUUID} from 'node:crypto';
 import {existsSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
+import {startService} from './start-service.mjs';
 
 const home = process.env.AGENT_AUTOLOOP_HOME;
 const file = join(home,'config.json');
@@ -25,7 +26,7 @@ const tmp = file+'.'+channel.activationId;
 writeFileSync(tmp,JSON.stringify(config,null,2)+'\n',{mode:0o600,flag:'wx'});
 renameSync(tmp,file);
 console.log('正在启动 Autoloop 管理通道，等待首次 MQTT 上报…');
-execFileSync(process.execPath,[cli,'service','install'],{stdio:'inherit'});
+await startService(home);
 const receipt = join(home,'steer-node/activation.json');
 let lastError;
 for (let i=0;i<90;i++) {
