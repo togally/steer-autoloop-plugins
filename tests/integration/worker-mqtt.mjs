@@ -33,7 +33,7 @@ const bootstrap = 'steer/v1/steer/workers/bootstrap/session-test';
 const stop = new AbortController();
 const failures = [];
 const clients = [];
-let native,server;
+let native,server,bridgeStop;
 
 async function connect(username,password) {
   const client = await mqtt.connectAsync(broker,{clientId:username,username,password,protocolVersion:5,
@@ -125,7 +125,7 @@ try {
   assert.equal((await enrollWorker({home:workerHome,code,engine:settings.engineId})).resumed,true);
   assert.equal(discovered,1);
   assert.equal(enrolled,1);
-  const origin = await startWorkerMqttBridge({home:workerHome,config,signal:stop.signal,log:()=>{}});
+  let origin;
   const workPath = '/v1/work?claim=worker-a-stable-claim&capacity=1&wait=0';
   const request = async (path,{method='GET',token=keyA,payload,status=200}={})=>{
     const response = await fetch(origin+path,{method,headers:{authorization:'Bearer '+token},
@@ -134,13 +134,19 @@ try {
     assert.equal(response.status,status,JSON.stringify(body));
     return body;
   };
-  for (let attempt=0; attempt<30; attempt++) {
-    const ready = await fetch(origin+'/v1/work?claim=ready&capacity=0&wait=0',{headers:{authorization:'Bearer '+keyA}});
-    await ready.text();
-    if (ready.ok) break;
-    if (attempt===29) throw new Error('Worker MQTT 未确认首次原生报到');
-    await delay(150);
+  async function restartWorker() {
+    bridgeStop?.abort();
+    bridgeStop = new AbortController();
+    origin = await startWorkerMqttBridge({home:workerHome,config,signal:bridgeStop.signal,log:()=>{}});
+    for (let attempt=0; attempt<30; attempt++) {
+      const ready = await fetch(origin+'/v1/work?claim=ready&capacity=0&wait=0',{headers:{authorization:'Bearer '+keyA}});
+      await ready.text();
+      if (ready.ok) return;
+      await delay(150);
+    }
+    throw new Error('Worker MQTT 未确认原生报到');
   }
+  await restartWorker();
   const shadow = await fetch('http://127.0.0.1:'+server.address().port+workPath,
     {headers:{'x-steer-worker':'worker-a'}});
   assert.equal(shadow.status,401);
@@ -148,6 +154,7 @@ try {
   await request('/v1/state',{status:404});
   native.execute('ingest',['fixture',{id:'mqtt-job',type:'fixture.test',subject:'fixture-application',summary:'测试'}]);
   const same = await request(workPath);
+  await restartWorker();
   const retransmitted = await request(workPath);
   const {run,token} = retransmitted.job;
   assert.deepEqual({...retransmitted.job,token:null},{...same.job,token:null});
@@ -171,11 +178,13 @@ try {
   assert.equal((await b.request(guessed.packet)).status,401);
   await request('/v1/runs/'+run+'/started',{method:'POST',token,payload:{}});
   const completed = await request(path,{method:'POST',token,payload:done});
+  await restartWorker();
   assert.deepEqual(await request(path,{method:'POST',token,payload:done}),{...completed,duplicate:true});
   assert.equal(native.db.prepare('SELECT state FROM runs WHERE id=?').get(run).state,'done');
   assert.deepEqual(failures,[]);
   console.log('通过：MQTT 接入保留现有原生密钥；重复领证、接单、结果幂等；跨 Worker 和猜测运行号被拒；实时目录经专属主题到达。');
 } finally {
+  bridgeStop?.abort();
   stop.abort();
   for (const client of clients) await client.endAsync(true);
   if (server) {server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}

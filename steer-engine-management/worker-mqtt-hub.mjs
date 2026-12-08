@@ -42,6 +42,10 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
   const recent = new Map();
   const shutdown = () => {if (state.isOpen) state.close();};
   signal.addEventListener('abort',shutdown,{once:true});
+  function currentCredential(workerKey) {
+    const registered = lookup.get(engineId,engineEpoch,workerKey);
+    return registered && nativeKey.get(workerKey)?.hash === registered.hash ? registered : null;
+  }
 
   async function register(message) {
     const {payload,operationId,traceId,createdAt,expiresAt} = message;
@@ -76,8 +80,8 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
   }
 
   async function dispatch(workerKey, query, message) {
-    const registered = lookup.get(engineId,engineEpoch,workerKey);
-    if (!registered || nativeKey.get(workerKey)?.hash !== registered.hash) {
+    const registered = currentCredential(workerKey);
+    if (!registered) {
       return workerReply(401,'Worker MQTT 身份未登记或已失效');
     }
     if (query === 'run') {
@@ -139,7 +143,8 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
       if (recent.size >= 64) recent.delete(recent.keys().next().value);
       recent.set(key,{checksum,answer});
       if (!signal.aborted && Date.parse(data.expiresAt) > Date.now()) {
-        return publishPacket(client,down,{schemaVersion:1,type:'WORKER_RPC_RESULT',requestId:data.requestId,...result},15);
+        const reply = currentCredential(workerKey) ? result : workerReply(401,'Worker MQTT 身份未登记或已失效');
+        return publishPacket(client,down,{schemaVersion:1,type:'WORKER_RPC_RESULT',requestId:data.requestId,...reply},15);
       }
     }).catch(error=>log('Worker MQTT 回包失败 '+(error.code || error.name)));
     return true;

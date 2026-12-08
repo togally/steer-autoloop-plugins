@@ -1,5 +1,5 @@
 import {createHash,createHmac,randomBytes,randomUUID} from 'node:crypto';
-import {existsSync,mkdirSync,readFileSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,openSync,readFileSync,realpathSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {homedir,hostname} from 'node:os';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -52,7 +52,10 @@ async function selectEngine(engines, provided) {
   // 接入码可从管道传入。引擎必须由操作终端明确单选，自动化可以传 --engine。
   const {createInterface} = await import('node:readline/promises');
   const {createReadStream} = await import('node:fs');
-  const tty = createReadStream('/dev/tty');
+  let descriptor;
+  try {descriptor = openSync('/dev/tty','r');}
+  catch {throw new Error('在终端选择一台引擎，或使用 --engine 指定引擎');}
+  const tty = createReadStream('/dev/tty',{fd:descriptor});
   const input = createInterface({input:tty,output:process.stderr});
   try {
     const choice = (await input.question('请选择一台引擎：')).trim();
@@ -146,7 +149,7 @@ export async function enrollWorker({home, code, engine, name, caFile, choose = s
   } finally {lock.close();}
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
     const {values} = parseArgs({options:{engine:{type:'string'},name:{type:'string'},'broker-ca':{type:'string'},
       status:{type:'boolean'},wait:{type:'string'}}});
