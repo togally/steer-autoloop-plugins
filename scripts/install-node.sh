@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 
 role="$1"
-base="$(cd "$(dirname "$0")/.." && pwd)"
+base="$(cd "$(dirname "$0")/.." && pwd -P)"
 active="$AGENT_AUTOLOOP_HOME"
 platform="$(uname -s)"
 upstream='https://github.com/KKKKhazix/agent-autoloop.git'
@@ -153,7 +153,7 @@ native_running() {
 }
 
 mkdir -p "$active"
-active="$(cd "$active" && pwd)"
+active="$(cd "$active" && pwd -P)"
 export AGENT_AUTOLOOP_HOME="$active"
 ensure_system_tools
 ensure_node
@@ -176,6 +176,9 @@ if [[ "$role" == worker ]]; then
     enrolled=true
   else
     node "$plugin/worker-enroll.mjs"
+    [[ -f "$active/config.json" ]] &&
+      node -e 'process.exit(require(process.argv[1]).steerMqtt ? 0 : 1)' "$active/config.json" ||
+      die 'Worker MQTT 接入未保存正式配置，Autoloop 服务尚未启动。'
   fi
   if [[ "$unchanged" != true || "$enrolled" != true || ! -f "$active/steer-node/worker-runtime.json" ]] || ! native_running; then
     bash "$base/steer.sh" runtime

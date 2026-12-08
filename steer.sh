@@ -2,10 +2,11 @@
 # Steer 节点操作入口，无参数时先选角色，已有实例也可直接执行维护命令。
 set -euo pipefail
 umask 077
-base="$(cd "$(dirname "$0")" && pwd)"
+base="$(cd "$(dirname "$0")" && pwd -P)"
 export AGENT_AUTOLOOP_HOME="${AGENT_AUTOLOOP_HOME:-$HOME/.agent-autoloop}"
 active="$AGENT_AUTOLOOP_HOME"
 if [[ -f "$active/steer-node/active-profile" ]]; then active="$(cat "$active/steer-node/active-profile")"; fi
+if [[ -d "$active" ]]; then active="$(cd "$active" && pwd -P)"; fi
 plugin="$active/plugins/steer-engine-management"
 usage() { echo '用法：./steer.sh [setup-engine | setup-worker | setup-both | install | runtime | create | register | switch | status | help]'; }
 action="${1:-menu}"
