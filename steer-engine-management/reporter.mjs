@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {existsSync, readFileSync} from 'node:fs';
+import {existsSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {dirname,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -79,10 +79,23 @@ export async function runReporter({options, signal, log}) {
   const bootId = randomUUID();
   let seq = 0n;
   const client = mqtt.connect(settings.address, {...settings.connectOptions, manualConnect:true});
-  client.on('error', e => log('MQTT 连接异常：' + (e.code || e.name)));
+  client.on('error', e => {
+    log('MQTT 连接异常：' + (e.code || e.name));
+    if ([134,135].includes(e.code)) recordActivation({error:'Broker 拒绝节点登录，请检查节点账号和密码'});
+  });
   // 每次连接立即采样。离线期间不积压观测，重连时重新读取数据库。
   let timer;
   let pending = false;
+  let activationReported = false;
+  function recordActivation(result) {
+    if (activationReported || typeof options.activationId !== 'string') return;
+    const receipt = resolve(home,'steer-node/activation.json');
+    const tmp = receipt + '.' + bootId;
+    writeFileSync(tmp,JSON.stringify({activationId:options.activationId,engineId:settings.engineId,
+      clientId:settings.clientId,...result}),{mode:0o600});
+    renameSync(tmp,receipt);
+    activationReported = !result.error;
+  }
   async function report() {
     if (!client.connected || signal.aborted || pending) return;
     try {
@@ -109,10 +122,12 @@ export async function runReporter({options, signal, log}) {
         await client.publishAsync(settings.topic, JSON.stringify(envelope),
           {qos:1, retain:false, properties:{messageExpiryInterval:180}});
       }
+      recordActivation({workers:workers.length,reportedAt:new Date().toISOString()});
       if(releases && client.connected) {
         await releases?.baseline();
       }
     } catch (e) {
+      if (e.code === 135) recordActivation({error:'MQTT 已连接，但 Broker 拒绝向 '+settings.topic+' 发布心跳（0x87）'});
       if (!signal.aborted) log('Worker 采样或 MQTT 上报失败：' + (e.code || e.name));
     } finally {
       pending = false;
