@@ -8,6 +8,7 @@ import {releaseHandler,inventory} from './release.mjs';
 import {applyBusinessBinding,submitBusinessEvent} from './business-bindings.mjs';
 import {mailHandler} from './mail.mjs';
 import {observeWorkers} from './workers.mjs';
+import {checkEngineHealth,directedHealthChecks} from './engine-health.mjs';
 import {workerDirectoryHandler} from './directory-operations.mjs';
 import {remoteDirectoryRelay} from './worker-directory-mqtt.mjs';
 import version from './package.json' with {type:'json'};
@@ -78,15 +79,15 @@ export async function runReporter({options, signal, log}) {
     if (!client.connected || signal.aborted || pending) return;
     try {
       pending = true;
-      let selfCheck='FAILED';
+      const selfCheck = await checkEngineHealth(home);
+      let workers = [];
+      let nativeAgents = [];
       try {
-        const origin=new URL(JSON.parse(readFileSync(resolve(home,'config.json'),'utf8')).url);
-        if(['localhost','127.0.0.1','[::1]'].includes(origin.hostname)) {
-          const response=await fetch(new URL('/healthz',origin),{redirect:'error',signal:AbortSignal.timeout(3000)});
-          if(response.ok && (await response.json()).ok===true) selfCheck='HEALTHY';
-        }
-      } catch { /* 采样超时由 OSD 如实上报。 */ }
-      const workers = observeWorkers(database);
+        workers = observeWorkers(database);
+        if (options.releaseEnabled === true) nativeAgents = inventory(database);
+      } catch (error) {
+        log('Worker 采样不可用：' + (error.code || error.name));
+      }
       // 服务端按 Worker 合并观测；分包避免单个大引擎超过接收端的报文上限。
       for (let offset = 0; offset < Math.max(1, workers.length); offset += 128) {
         if (!client.connected || signal.aborted) return;
@@ -96,7 +97,7 @@ export async function runReporter({options, signal, log}) {
           engineId:settings.engineId, engineEpoch:settings.engineEpoch, operationId:null,
           traceId:messageId, createdAt:now.toISOString(), expiresAt:new Date(+now + 180000).toISOString(),
           payload:{selfCheck,clientId:settings.clientId, mqttClientId:settings.connectOptions.clientId, brokerAddress:settings.address, bootId, seq:String(++seq), reportedAt:now.toISOString(),
-            nodeVersion:version.version, engineVersion, ...(options.releaseEnabled===true?{nativeAgents:inventory(database)}:{}), workers:workers.slice(offset,offset+128)}};
+            nodeVersion:version.version, engineVersion, ...(options.releaseEnabled===true?{nativeAgents}:{}), workers:workers.slice(offset,offset+128)}};
         await client.publishAsync(settings.topic, JSON.stringify(envelope),
           {qos:1, retain:false, properties:{messageExpiryInterval:180}});
       }
@@ -123,8 +124,13 @@ export async function runReporter({options, signal, log}) {
       };
     if(options.releaseEnabled===true) releases=releaseHandler({home,settings,options,engineVersion,signal,send,
       parse:text=>parseRules(text,Date.now(),Intl.DateTimeFormat().resolvedOptions().timeZone)});
-    const mail=options.mailEnabled===true && mailHandler({home,settings,send,signal,
-      sourceKey:process.env.STEER_MAIL_SOURCE_KEY,channelKey:process.env.STEER_MAIL_CHANNEL_KEY});
+    const sourceKey=process.env.STEER_MAIL_SOURCE_KEY,channelKey=process.env.STEER_MAIL_CHANNEL_KEY;
+    let mail;
+    if(options.mailEnabled===true && sourceKey && channelKey) {
+      try {mail=mailHandler({home,settings,send,signal,sourceKey,channelKey});}
+      catch {log('邮箱处理初始化失败，请核对本机引擎配置');}
+    }
+    const selfCheck=directedHealthChecks({home,settings,send});
     const roots=process.env.STEER_LOCAL_WORKER_DIRECTORY_ROOTS;
     const directory=workerDirectoryHandler({home,settings,send,
       localWorker:process.env.STEER_LOCAL_WORKER_KEY,roots:roots ? JSON.parse(roots) : []});
@@ -145,8 +151,11 @@ export async function runReporter({options, signal, log}) {
           return;
         }
         if(message.type==='PLUGIN_EVENT' && topic===base+'down/event') return submitBusinessEvent(home,settings,message,send,signal);
-        if(message.type==='PLUGIN_BINDING' && topic===base+'down/command') return applyBusinessBinding(home,settings,message,send);
-        if(message.type==='MAIL_RECEIVED' || message.type==='MAIL_ANSWER') return mail && mail(message,topic.slice(base.length));
+        if(message.type==='SELF_CHECK' && topic===base+'down/command') return selfCheck(message);
+        if(message.type==='PLUGIN_BINDING' && topic===base+'down/command') {
+          return applyBusinessBinding(home,settings,message,send,{ready:Boolean(mail),sourceKey,channelKey});
+        }
+        if(['MAIL_RECEIVED','MAIL_ANSWER','MAIL_CARD_STORED'].includes(message.type)) return mail && mail(message,topic.slice(base.length));
         return releases?.handle(message,topic.slice(base.length));
       });
     });

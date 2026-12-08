@@ -1,11 +1,48 @@
 import {readFile,writeFile,rename,mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
+import {createHash,timingSafeEqual} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
 
 const pluginKey=/^(?:steer-mail|steer-ext-[1-9][0-9]{0,18})$/;
 const uuid=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
+async function externalSourceSecret(key) {
+  const mapping=process.env.STEER_EXTERNAL_SOURCE_KEYS_FILE;
+  if(!mapping)return;
+  try {
+    const refs=JSON.parse(await readFile(mapping,'utf8'));
+    if(!Object.hasOwn(refs,key)||typeof refs[key]!=='string')return;
+    return (await readFile(refs[key],'utf8')).trim();
+  } catch {
+    return undefined;
+  }
+}
+
+function authorized(db,kind,key,secret) {
+  if(!secret)return false;
+  const row=db.prepare("SELECT json_extract(data,'$.hash') AS hash FROM projections WHERE collection='keys' AND key=?")
+    .get(kind+':'+key);
+  if(!row || !/^[a-f0-9]{64}$/i.test(row.hash))return false;
+  const expected=Buffer.from(row.hash,'hex');
+  return timingSafeEqual(expected,createHash('sha256').update(secret).digest());
+}
+
+async function bindingFailure(home,key,mail) {
+  const isMail=key==='steer-mail';
+  if(isMail && !mail?.ready)return 'MAIL_HANDLER_UNAVAILABLE';
+  const secret=isMail ? mail.sourceKey : await externalSourceSecret(key);
+  if(!isMail && !secret)return 'EXTERNAL_SOURCE_UNAVAILABLE';
+  const db=new DatabaseSync(join(home,'hub.db'),{readOnly:true});
+  try {
+    if(!authorized(db,'source',key,secret))return isMail ? 'MAIL_SOURCE_NOT_AUTHORIZED' : 'EXTERNAL_SOURCE_UNAVAILABLE';
+    if(isMail && !authorized(db,'channel',key,mail.channelKey))return 'MAIL_CHANNEL_NOT_AUTHORIZED';
+  } finally {
+    db.close();
+  }
+}
+
 // 节点按引擎代次保存配置。重发可再次确认，迟到的旧申请不能覆盖新设置。
-export async function applyBusinessBinding(home,settings,m,send) {
+export async function applyBusinessBinding(home,settings,m,send,mail) {
   const p=m?.payload;
   const start=Date.parse(m.createdAt),end=Date.parse(m.expiresAt),now=Date.now();
   if(m.tenant!=='steer'||m.schemaVersion!==1||m.engineId!==settings.engineId||m.engineEpoch!==settings.engineEpoch||
@@ -19,10 +56,22 @@ export async function applyBusinessBinding(home,settings,m,send) {
   if(state.engineEpoch!==settings.engineEpoch)state={engineEpoch:settings.engineEpoch,bindings:{}};
   const old=state.bindings[p.pluginKey];
   if(old && (BigInt(old.generation)>BigInt(p.generation)||
-     old.generation===p.generation && (old.bound!==p.bound||old.operationId!==m.operationId)))return;
-  state.bindings[p.pluginKey]={generation:p.generation,bound:p.bound,operationId:m.operationId};
-  await writeFile(file+'.tmp',JSON.stringify(state),{mode:0o600});await rename(file+'.tmp',file);
-  await send('PLUGIN_BOUND',m.operationId,p,m.traceId);
+     old.generation===p.generation && ((old.requestedBound ?? old.bound)!==p.bound||old.operationId!==m.operationId)))return;
+  let outcome=old;
+  if(old?.generation!==p.generation) {
+    const reason=p.bound ? await bindingFailure(home,p.pluginKey,mail) : undefined;
+    outcome={generation:p.generation,bound:reason ? old?.bound===true : p.bound,operationId:m.operationId};
+    if(reason)Object.assign(outcome,{reason,requestedBound:p.bound});
+    state.bindings[p.pluginKey]=outcome;
+    await writeFile(file+'.tmp',JSON.stringify(state),{mode:0o600});
+    await rename(file+'.tmp',file);
+  }
+  const receipt={...p,clientId:settings.clientId};
+  if(outcome.reason) {
+    await send('PLUGIN_BINDING_REJECTED',m.operationId,{...receipt,reason:outcome.reason,previouslyBound:outcome.bound},m.traceId);
+  } else {
+    await send('PLUGIN_BOUND',m.operationId,receipt,m.traceId);
+  }
 }
 
 // 每个外部来源独立授权；按平台事件号调原生幂等入口，再回传真实事件编号。
@@ -33,11 +82,8 @@ export async function submitBusinessEvent(home,settings,m,send,signal) {
     !Number.isFinite(start)||!Number.isFinite(end)||start>now+30000||end<=now||end<=start||end-start>301000)return;
   const state=JSON.parse(await readFile(join(home,'steer-node','business-bindings.json'),'utf8'));
   if(state.engineEpoch!==m.engineEpoch||state.bindings[p.pluginKey]?.bound!==true)return;
-  const mappingFile=process.env.STEER_EXTERNAL_SOURCE_KEYS_FILE;
-  if(!mappingFile)throw Error('尚未配置外部插件来源凭据引用');
-  const refs=JSON.parse(await readFile(mappingFile,'utf8'));
-  if(!Object.hasOwn(refs,p.pluginKey))throw Error('目标外部来源缺少专用授权');
-  const secret=(await readFile(refs[p.pluginKey],'utf8')).trim();
+  const secret=await externalSourceSecret(p.pluginKey);
+  if(!secret)throw Error('目标外部来源缺少专用授权');
   const origin=new URL(JSON.parse(await readFile(join(home,'config.json'),'utf8')).url);
   if(!['127.0.0.1','localhost','[::1]'].includes(origin.hostname))throw Error('外部事件仅投递本机引擎');
   const response=await fetch(new URL('/v1/events',origin),{method:'POST',redirect:'error',
@@ -47,5 +93,5 @@ export async function submitBusinessEvent(home,settings,m,send,signal) {
   if(!response.ok)throw Error('插件事件投递未确认，HTTP '+response.status);
   const {event}=await response.json();
   if(!Number.isSafeInteger(event)||event<1)throw Error('引擎尚未提供有效的事件编号');
-  await send('PLUGIN_EVENT_ACCEPTED',id,{pluginKey:p.pluginKey,nativeEvent:String(event)},id);
+  await send('PLUGIN_EVENT_ACCEPTED',id,{pluginKey:p.pluginKey,nativeEvent:String(event),clientId:settings.clientId},id);
 }

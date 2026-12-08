@@ -58,11 +58,14 @@ function lookup(db, eventId) {
     .map((row) => JSON.parse(row.data));
   requireMatch(cards.length <= 1, '同一封信关联了多项决定');
   const card = cards[0];
+  const receipt = card && db.prepare("SELECT data FROM projections WHERE collection='deliveries' AND key=?")
+    .get(card.id + ':' + source);
+  const delivery = receipt && JSON.parse(receipt.data);
   const notices = db.prepare(
     "SELECT data FROM projections WHERE collection='cards' AND json_extract(data,'$.run_id')=? AND json_extract(data,'$.kind')='notice'",
   ).all(triage.run.id).map((row) => JSON.parse(row.data)).filter((row) => row.fyi);
   const reply = card?.answer_event && onlyRun(db, card.answer_event, ruleName);
-  if (!reply) return { triage, card, notices };
+  if (!reply) return { triage, card, notices, delivery };
   requireMatch(
     reply.run.agent === triage.run.agent && reply.workerKey === triage.workerKey,
     '续办 Worker 身份不符',
@@ -73,7 +76,7 @@ function lookup(db, eventId) {
   const drafts = emitted.filter(
     (e) => e?.source === draftSource && e.type === 'mail.reply.drafted' && e.subject === eventId,
   );
-  return { triage, card, notices, reply, draft: drafts.length === 1 ? drafts[0]?.detail : null };
+  return { triage, card, notices, delivery, reply, draft: drafts.length === 1 ? drafts[0]?.detail : null };
 }
 
 function isCalendarDate(date) {
@@ -109,8 +112,9 @@ export function mailHandler({ home, settings, send, sourceKey, channelKey, signa
     const { type, operationId: eventId, traceId, payload: p } = message;
     const incoming = type === 'MAIL_RECEIVED' && leaf === 'down/event';
     const answering = type === 'MAIL_ANSWER' && leaf === 'down/command';
+    const stored = type === 'MAIL_CARD_STORED' && leaf === 'down/command';
     requireMatch(
-      (incoming || answering) &&
+      (incoming || answering || stored) &&
         message.schemaVersion === 1 &&
         message.tenant === 'steer' &&
         message.engineId === settings.engineId &&
@@ -153,7 +157,7 @@ export function mailHandler({ home, settings, send, sourceKey, channelKey, signa
         '邮件未匹配唯一的分诊规则',
       );
     }
-    let { triage, card, notices, reply, draft } = read(eventId);
+    let { triage, card, notices, delivery, reply, draft } = read(eventId);
     if (!triage) return;
     if (incoming) {
       if (!triage.run.finished_at) return;
@@ -180,6 +184,18 @@ export function mailHandler({ home, settings, send, sourceKey, channelKey, signa
     }
     if (!card) return;
     const cardId = String(card.id);
+    const ref = 'steer-mail-' + eventId + '-' + cardId;
+    if (stored) {
+      requireMatch(cardId === p.cardId && Number.isInteger(p.version) && p.version > 0, '送达与原卡不符');
+      if (delivery?.ref !== ref || delivery.version < p.version) {
+        requireMatch(card.state === 'open' && p.version === card.version, '送达的待办版本已更新');
+        await post('/v1/cards/' + cardId + '/delivered', channelKey, { version: p.version, ref });
+        ({ delivery } = read(eventId));
+      }
+      requireMatch(delivery?.ref === ref && delivery.version >= p.version, '原生通道尚未确认送达');
+      await report('MAIL_DELIVERED', triage, { cardId, version: p.version });
+      return;
+    }
     const options = JSON.parse(card.options);
     requireMatch(
       cardId === p.cardId &&
@@ -194,11 +210,12 @@ export function mailHandler({ home, settings, send, sourceKey, channelKey, signa
     const needsDate = options[p.choice] === reschedule;
     requireMatch(needsDate ? isCalendarDate(p.decisionDate) : p.decisionDate == null, '新的交付日期无效');
     const answerFields = { cardId, requestId: p.requestId };
-    const ref = 'steer-mail-' + eventId + '-' + cardId;
     if (card.state === 'open') {
       requireMatch(p.version === card.version, '回答的待办版本已更新');
-      // 此命令证明平台已保存并展示提问；先登记稳定 ref，再按原生通道约束提交回答。
-      await post('/v1/cards/' + cardId + '/delivered', channelKey, { version: card.version, ref });
+      // 回答与送达命令可能交错。原卡仍使用同一送达 ref，兼容旧平台发来的回答。
+      if (delivery?.ref !== ref) {
+        await post('/v1/cards/' + cardId + '/delivered', channelKey, { version: card.version, ref });
+      }
       const decision = { choice: p.choice, by: p.by, ref };
       if (needsDate) decision.text = p.decisionDate;
       await post('/v1/cards/' + cardId + '/answer', channelKey, decision);
