@@ -94,6 +94,21 @@ try {
   await handle(mail, 'down/event');
   assert.deepEqual(messages.at(-1), card);
   assert.equal(await take(), null);
+  const stored = {
+    ...base, type: 'MAIL_CARD_STORED',
+    payload: {eventId, cardId: card.payload.cardId, version: card.payload.version},
+  };
+  await handle(stored, 'down/command');
+  const delivered = messages.at(-1);
+  assert.equal(delivered.type, 'MAIL_DELIVERED');
+  // 丢弃首份原生回执后重发平台存妥命令，仍只登记同一送达且不会多派一次任务。
+  await handle(stored, 'down/command');
+  assert.deepEqual(messages.at(-1), delivered);
+  const nativeDelivery = runtime.db.prepare(
+    "SELECT data FROM projections WHERE collection='deliveries' AND key=?",
+  ).get(card.payload.cardId + ':steer-mail');
+  assert.equal(JSON.parse(nativeDelivery.data).ref, 'steer-mail-' + eventId + '-' + card.payload.cardId);
+  assert.equal(await take(), null);
   const answer = {
     ...base,
     type: 'MAIL_ANSWER',
@@ -110,7 +125,10 @@ try {
     handle({ ...answer, payload: { ...answer.payload, cardId: '99999' } }, 'down/command'),
   );
   await handle(answer, 'down/command');
+  const accepted = messages.at(-1);
+  assert.equal(accepted.type, 'MAIL_ANSWERED');
   await handle(answer, 'down/command');
+  assert.deepEqual(messages.at(-1), accepted);
   const second = await take();
   assert.equal(second.context.answers.length, 1);
   const body = '您好，已收到交付安排，时间核实后回复。';
@@ -215,7 +233,29 @@ try {
   assert.equal(messages.at(-1).type, 'MAIL_FAILED');
   assert.equal(messages.at(-1).payload.reason, 'EXECUTION_STOPPED');
   assert.equal(await take(), null);
-  console.log('旧卡、按期、改期、通知、无匹配、缺草稿和中断均走过原生协议；重投没有重复分诊或续办。');
+
+  const modelFailure = await receive('模型失败后等待重试', '虚构模型返回出错');
+  await call('/v1/runs/' + modelFailure.job.run + '/result', modelFailure.job.token, {
+    outcome: 'failed', error: '隔离模型不可用',
+  });
+  const recorded = messages.length;
+  await handle(modelFailure.event, 'down/event');
+  assert.equal(messages.length, recorded, '原生重试期间不能伪造决定或草稿');
+  runtime.execute('cancel', [modelFailure.job.run]);
+  await handle(modelFailure.event, 'down/event');
+  assert.equal(messages.at(-1).type, 'MAIL_FAILED');
+  assert.equal(messages.at(-1).payload.reason, 'EXECUTION_STOPPED');
+  assert.equal(await take(), null);
+  const activeRules = JSON.parse(readFileSync(process.env.AGENT_AUTOLOOP_RULES));
+  writeFileSync(process.env.AGENT_AUTOLOOP_RULES, JSON.stringify({...activeRules, rules: []}));
+  assert.equal(runtime.reloadRules().problem, undefined);
+  const unmatched = crypto.randomUUID();
+  await handle({...mail, operationId: unmatched, traceId: crypto.randomUUID(),
+    payload: {...mail.payload, eventId: unmatched}}, 'down/event');
+  assert.equal(messages.at(-1).type, 'MAIL_IGNORED');
+  assert.equal(messages.at(-1).payload.runId, undefined);
+  assert.equal(await take(), null);
+  console.log('原生验证覆盖两点丢回执、按期、改期、通知、无路由、缺草稿、模型重试及中断。');
 } finally {
   if (server) {
     server.closeAllConnections();
