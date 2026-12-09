@@ -186,8 +186,16 @@ if [[ "$role" == worker ]]; then
   fi
   node "$plugin/worker-enroll.mjs" --wait 75
 else
-  # 首次运行在启动服务前写入接线。已启动且版本一致时保留当前进程和节点身份。
-  if [[ "$unchanged" != true || ! -f "$active/steer-node/identity.json" ]] || ! native_running; then
+  mail_ready=false
+  if [[ -f "$active/steer-mail-credentials.json" && -f "$active/steer-node/activation.json" ]] && node -e '
+    const config=require(process.argv[1]), receipt=require(process.argv[2]);
+    const channel=Object.entries(config.channels ?? {}).find(([id,c]) => (c.use ?? id) === "steer-engine-management")?.[1];
+    process.exit(channel?.mailEnabled === true && channel.activationId === receipt.activationId && receipt.mailReady === true ? 0 : 1)' \
+    "$active/config.json" "$active/steer-node/activation.json"; then
+    mail_ready=true
+  fi
+  # 重跑补齐邮箱能力。已有身份会复用，版本相同且原生配置已确认时沿用进程。
+  if [[ "$unchanged" != true || "$mail_ready" != true || ! -f "$active/steer-node/identity.json" ]] || ! native_running; then
     bash "$base/steer.sh" runtime
     bash "$base/steer.sh" register
   fi

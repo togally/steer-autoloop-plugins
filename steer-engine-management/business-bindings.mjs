@@ -2,6 +2,7 @@ import {readFile,writeFile,rename,mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createHash,timingSafeEqual} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
+import {hasMailObjects} from './mail-preparation.mjs';
 
 const pluginKey=/^(?:steer-mail|steer-ext-[1-9][0-9]{0,18})$/;
 const uuid=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -27,23 +28,27 @@ function authorized(db,kind,key,secret) {
   return timingSafeEqual(expected,createHash('sha256').update(secret).digest());
 }
 
-async function bindingFailure(home,key,mail) {
-  const isMail=key==='steer-mail';
-  if(isMail && !mail?.ready)return 'MAIL_HANDLER_UNAVAILABLE';
-  const secret=isMail ? mail.sourceKey : await externalSourceSecret(key);
-  if(!isMail && !secret)return 'EXTERNAL_SOURCE_UNAVAILABLE';
+export function mailBindingFailure(home,mail) {
+  if(!mail?.ready)return 'MAIL_HANDLER_UNAVAILABLE';
   const db=new DatabaseSync(join(home,'hub.db'),{readOnly:true});
   try {
-    if (isMail) {
-      // 引擎拒绝无效规则时会沿用旧配置。仅凭已签发的密钥无法证明邮箱能力已加载。
-      const row = db.prepare("SELECT data FROM projections WHERE collection='config' AND key='rules'").get();
-      const active = row && JSON.parse(row.data).value;
-      if (!active?.sources?.['steer-mail'] || !active.sources['steer-mail-result'] || !active.channels?.['steer-mail']) {
-        return 'MAIL_HANDLER_UNAVAILABLE';
-      }
-    }
-    if(!authorized(db,'source',key,secret))return isMail ? 'MAIL_SOURCE_NOT_AUTHORIZED' : 'EXTERNAL_SOURCE_UNAVAILABLE';
-    if(isMail && !authorized(db,'channel',key,mail.channelKey))return 'MAIL_CHANNEL_NOT_AUTHORIZED';
+    // 绑定和安装回执都以实际加载的原生配置及授权为准。
+    const row = db.prepare("SELECT data FROM projections WHERE collection='config' AND key='rules'").get();
+    if (!hasMailObjects(row && JSON.parse(row.data).value)) return 'MAIL_HANDLER_UNAVAILABLE';
+    if (!authorized(db,'source','steer-mail',mail.sourceKey)) return 'MAIL_SOURCE_NOT_AUTHORIZED';
+    if (!authorized(db,'channel','steer-mail',mail.channelKey)) return 'MAIL_CHANNEL_NOT_AUTHORIZED';
+  } finally {
+    db.close();
+  }
+}
+
+async function bindingFailure(home,key,mail) {
+  if (key === 'steer-mail') return mailBindingFailure(home,mail);
+  const secret = await externalSourceSecret(key);
+  if (!secret) return 'EXTERNAL_SOURCE_UNAVAILABLE';
+  const db = new DatabaseSync(join(home,'hub.db'),{readOnly:true});
+  try {
+    if (!authorized(db,'source',key,secret)) return 'EXTERNAL_SOURCE_UNAVAILABLE';
   } finally {
     db.close();
   }
