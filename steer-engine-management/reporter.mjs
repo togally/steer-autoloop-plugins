@@ -5,8 +5,9 @@ import {dirname,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import mqtt from 'mqtt';
 import {releaseHandler,inventory} from './release.mjs';
-import {applyBusinessBinding,submitBusinessEvent} from './business-bindings.mjs';
+import {applyBusinessBinding,mailBindingFailure,submitBusinessEvent} from './business-bindings.mjs';
 import {mailHandler} from './mail.mjs';
+import {MailPreparationError,prepareMail} from './mail-preparation.mjs';
 import {observeWorkers} from './workers.mjs';
 import {checkEngineHealth,directedHealthChecks} from './engine-health.mjs';
 import {workerDirectoryHandler,workerSeen} from './directory-operations.mjs';
@@ -93,6 +94,7 @@ export async function runReporter({options, signal, log}) {
   // 每次连接立即采样。离线期间不积压观测，重连时重新读取数据库。
   let timer;
   let pending = false;
+  let mailError, mailAccess;
   function recordActivation(result) {
     if (typeof options.activationId !== 'string') return;
     const receipt = resolve(home,'steer-node/activation.json');
@@ -127,8 +129,14 @@ export async function runReporter({options, signal, log}) {
         await client.publishAsync(settings.topic, JSON.stringify(envelope),
           {qos:1, retain:false, properties:{messageExpiryInterval:180}});
       }
+      let mailReady = false;
+      if (mailAccess) {
+        try {mailReady = !mailBindingFailure(home,mailAccess);}
+        catch {log('邮箱原生配置读回失败');}
+      }
       recordActivation({workers:workers.length,reportedAt:new Date().toISOString(),
-        localWorkerLastSeenAt:workers.find(worker => worker.key === options.activationWorker)?.lastSeenAt ?? null});
+        localWorkerLastSeenAt:workers.find(worker => worker.key === options.activationWorker)?.lastSeenAt ?? null,
+        ...(options.mailEnabled === true && {mailReady,...(mailError && {mailError})})});
       if(releases && client.connected) {
         await releases?.baseline();
       }
@@ -156,14 +164,20 @@ export async function runReporter({options, signal, log}) {
     const nativeWorker = globalThis[Symbol.for('steer.autoloop.mqtt-worker')];
     const mqttWorker = nativeWorker ? workerMqttHub({home,settings,client,send,signal,log,
       native:await nativeWorker.native(),handle:nativeWorker.handle}) : null;
+    let mail;
+    if (options.mailEnabled === true) {
+      try {
+        const runtime = await import(pathToFileURL(resolve(dirname(upstream),'runtime.ts')).href);
+        const credentials = prepareMail(home,runtime);
+        mail = mailHandler({home,settings,send,signal,...credentials});
+        mailAccess = {ready:true,...credentials};
+      } catch (error) {
+        mailError = error instanceof MailPreparationError ? error.message : '邮箱能力准备失败，请检查本机规则文件和服务账号权限';
+        log(mailError);
+      }
+    }
     if(options.releaseEnabled===true) releases=releaseHandler({home,settings,options,engineVersion,signal,send,
       parse:text=>parseRules(text,Date.now(),Intl.DateTimeFormat().resolvedOptions().timeZone)});
-    const sourceKey=process.env.STEER_MAIL_SOURCE_KEY,channelKey=process.env.STEER_MAIL_CHANNEL_KEY;
-    let mail;
-    if(options.mailEnabled===true && sourceKey && channelKey) {
-      try {mail=mailHandler({home,settings,send,signal,sourceKey,channelKey});}
-      catch {log('邮箱处理初始化失败，请核对本机引擎配置');}
-    }
     const selfCheck=directedHealthChecks({home,settings,send});
     const roots=process.env.STEER_LOCAL_WORKER_DIRECTORY_ROOTS;
     const directory=workerDirectoryHandler({home,settings,send,
@@ -199,7 +213,7 @@ export async function runReporter({options, signal, log}) {
         if(message.type==='PLUGIN_EVENT' && topic===base+'down/event') return submitBusinessEvent(home,settings,message,send,signal);
         if(message.type==='SELF_CHECK' && topic===base+'down/command') return selfCheck(message);
         if(message.type==='PLUGIN_BINDING' && topic===base+'down/command') {
-          return applyBusinessBinding(home,settings,message,send,{ready:Boolean(mail),sourceKey,channelKey});
+          return applyBusinessBinding(home,settings,message,send,mailAccess);
         }
         if(['MAIL_RECEIVED','MAIL_ANSWER','MAIL_CARD_STORED'].includes(message.type)) return mail && mail(message,topic.slice(base.length));
         return releases?.handle(message,topic.slice(base.length));

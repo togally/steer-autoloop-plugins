@@ -10,6 +10,7 @@ import {startService} from './start-service.mjs';
 const home = process.env.AGENT_AUTOLOOP_HOME;
 const file = join(home,'config.json');
 const config = JSON.parse(readFileSync(file,'utf8'));
+if (!config.hub) throw new Error('引擎管理通道需要本机 Autoloop 引擎');
 const cli = join(home,'app/bin/agent-autoloop.ts');
 const plugin = 'steer-engine-management';
 const channels = config.channels ??= {};
@@ -19,6 +20,7 @@ const id = matches[0] ?? plugin;
 const channel = channels[id] ??= {use:plugin};
 if (!channel.key) channel.key = execFileSync(process.execPath,[cli,'key','new','channel',id],{encoding:'utf8'}).trim();
 channel.releaseEnabled ??= true;
+channel.mailEnabled = true;
 channel.activationId = randomUUID();
 channel.activationWorker = config.worker?.name ?? null;
 const startedAt = Date.now();
@@ -39,13 +41,23 @@ for (let i=0;i<90;i++) {
         await delay(1000);
         continue;
       }
+      if (ack.mailError) {
+        console.error(ack.mailError);
+        process.exit(1);
+      }
+      if (ack.mailReady !== true) {
+        if (lastError !== 'mail') console.log('引擎已上报，等待原生邮箱配置及凭据确认…');
+        lastError = 'mail';
+        await delay(1000);
+        continue;
+      }
       if (!matchesActivation(ack,channel,startedAt)) {
         if (lastError !== 'worker') console.log('引擎已上报，等待本机 Worker '+channel.activationWorker+' 本次报到…');
         lastError = 'worker';
         await delay(1000);
         continue;
       }
-      console.log('MQTT 已确认收到引擎 '+ack.engineId+' 的上报，客户端 '+ack.clientId+'，采集到 '+ack.workers+' 个 Worker。');
+      console.log('MQTT 已确认收到引擎 '+ack.engineId+' 的上报，客户端 '+ack.clientId+'，采集到 '+ack.workers+' 个 Worker。原生邮箱能力已就绪。');
       process.exit(0);
     }
   }

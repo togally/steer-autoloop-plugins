@@ -1,11 +1,13 @@
 // 独立引擎、临时数据库和测试身份，模拟重复投递并验证原生提问与续办。
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { mailHandler } from '../../steer-engine-management/mail.mjs';
+import { prepareMail } from '../../steer-engine-management/mail-preparation.mjs';
+import { applyBusinessBinding } from '../../steer-engine-management/business-bindings.mjs';
 
 const app = resolve(process.argv[2]);
 const home = mkdtempSync(join(tmpdir(), 'steer-native-mail-'));
@@ -17,18 +19,66 @@ try {
   const rule = JSON.parse(readFileSync(new URL('../../examples/mail-triage-rule.json', import.meta.url)));
   rule.name = process.argv[3] ?? rule.name;
   rule.cwd = home;
-  writeFileSync(
-    process.env.AGENT_AUTOLOOP_RULES,
-    JSON.stringify({
-      agents: { codex: { name: '分诊', worker: 'worker-b', use: 'command', command: ['fixture'] } },
-      sources: { 'steer-mail': { name: '邮箱' }, 'steer-mail-result': { name: '草稿' } },
-      channels: { 'steer-mail': { name: '待办' } },
-      rules: [rule],
-    }),
-  );
+  const rulesPath = process.env.AGENT_AUTOLOOP_RULES;
+  const existing = {
+    agents: { codex: { name: '分诊', worker: 'worker-b', use: 'command', command: ['fixture'] } },
+    sources: { 'fixture-source': {name:'已有来源'} },
+    rules: [{name:'fixture-existing',to:'codex',cwd:home,when:{source:'fixture-source',types:['fixture.event']},prompt:'已有规则'}],
+  };
+  writeFileSync(rulesPath,JSON.stringify(existing));
+  const configPath = join(home,'config.json');
+  const config = {url:'http://127.0.0.1:3350',hub:{listen:'127.0.0.1:3350'}};
+  writeFileSync(configPath,JSON.stringify(config));
   runtime = await load('host/runtime.ts');
-  const sourceKey = runtime.addKey('source', 'steer-mail');
-  const channelKey = runtime.addKey('channel', 'steer-mail');
+  const state = join(home,'steer-node');
+  mkdirSync(state);
+  const journal = join(state,'release-state.json');
+  writeFileSync(journal,JSON.stringify({pending:{generation:'1'}}));
+  assert.throws(()=>prepareMail(home,runtime),/待确认的规则发布/);
+  assert.equal(readFileSync(rulesPath,'utf8'),JSON.stringify(existing));
+  rmSync(journal);
+
+  delete process.env.STEER_MAIL_SOURCE_KEY;
+  delete process.env.STEER_MAIL_CHANNEL_KEY;
+  const {sourceKey,channelKey} = prepareMail(home,runtime);
+  const credentialFile = join(home,'steer-mail-credentials.json');
+  assert.equal(statSync(credentialFile).mode & 0o777,0o600);
+  const prepared = JSON.parse(readFileSync(rulesPath,'utf8'));
+  assert.deepEqual(prepared.agents,existing.agents);
+  assert.deepEqual(prepared.rules,existing.rules);
+  assert.deepEqual(prepared.sources['fixture-source'],existing.sources['fixture-source']);
+  assert.ok(runtime.rules.sources['steer-mail-result']);
+  assert.equal(runtime.whose('source',sourceKey),'steer-mail');
+  assert.equal(runtime.whose('channel',channelKey),'steer-mail');
+  const configText = readFileSync(configPath,'utf8');
+  assert.equal(configText,JSON.stringify(config));
+  const raw = readFileSync(rulesPath,'utf8');
+  assert.deepEqual(prepareMail(home,runtime),{sourceKey,channelKey});
+  assert.equal(readFileSync(rulesPath,'utf8'),raw);
+
+  rmSync(credentialFile);
+  process.env.STEER_MAIL_SOURCE_KEY = 'm'.repeat(43);
+  process.env.STEER_MAIL_CHANNEL_KEY = channelKey;
+  assert.throws(()=>prepareMail(home,runtime),/与原生授权不符/);
+  assert.equal(runtime.whose('source',sourceKey),'steer-mail');
+  process.env.STEER_MAIL_SOURCE_KEY = sourceKey;
+  assert.deepEqual(prepareMail(home,runtime),{sourceKey,channelKey});
+  delete process.env.STEER_MAIL_SOURCE_KEY;
+  delete process.env.STEER_MAIL_CHANNEL_KEY;
+  assert.deepEqual(prepareMail(home,runtime),{sourceKey,channelKey});
+
+  const settings = {engineId:'22',engineEpoch:'epoch',clientId:'test'};
+  const op = crypto.randomUUID();
+  const receipts = [];
+  await applyBusinessBinding(home,settings,{...settings,schemaVersion:1,tenant:'steer',operationId:op,traceId:op,
+    createdAt:new Date().toISOString(),expiresAt:new Date(Date.now()+60000).toISOString(),
+    payload:{pluginKey:'steer-mail',bound:true,generation:'1'}}, (...args)=>receipts.push(args),
+  {ready:true,sourceKey,channelKey});
+  assert.equal(receipts[0][0],'PLUGIN_BOUND');
+
+  prepared.rules.push(rule);
+  writeFileSync(rulesPath,JSON.stringify(prepared));
+  assert.deepEqual(runtime.reloadRules(),{});
   const workerKey = runtime.addKey('worker', 'worker-b');
   server = (await load('host/http.ts')).serve(0, '127.0.0.1', { commit: 'mail-integration' });
   await once(server, 'listening');
@@ -37,7 +87,7 @@ try {
   const messages = [];
   const handle = mailHandler({
     home,
-    settings: { engineId: '22', engineEpoch: 'epoch', clientId: 'test' },
+    settings,
     sourceKey,
     channelKey,
     signal: new AbortController().signal,

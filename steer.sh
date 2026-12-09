@@ -80,6 +80,8 @@ if (existsSync(join(home,'steer-node/activation.json'))) {
     else {
       const stale = Date.now() - Date.parse(ack.reportedAt) > 90000;
       console.log((stale ? '上报已超过 90 秒，检查节点服务。' : '')+'最近 MQTT 回执 '+ack.reportedAt);
+      if (ack.mailReady === true) console.log('原生邮箱能力已就绪');
+      else if (ack.mailError) console.log(ack.mailError);
       if (ack.localWorkerLastSeenAt) console.log('本机 Worker 最近报到 '+ack.localWorkerLastSeenAt);
     }
   }
