@@ -10,6 +10,7 @@ const draftSource = 'steer-mail-result';
 const draftChoices = ['帮我起草回复', '确认按期交付', '提出改期'];
 const reschedule = '提出改期';
 const success = ['done', 'nothing'];
+const missingChannel = { reason: 'CHANNEL_NOT_CONFIGURED' };
 
 function requireMatch(ok, message) {
   if (!ok) throw new Error(message);
@@ -20,36 +21,41 @@ function onlyRun(db, nativeEvent, ruleName) {
   const rows = db
     .prepare(
       `
-    SELECT r.data FROM run_events l JOIN projections r ON r.collection='runs' AND r.key=CAST(l.run_id AS TEXT)
-    WHERE l.event_id=? AND (SELECT count(*) FROM run_events a WHERE a.run_id=l.run_id)=1`,
+    SELECT r.data,(SELECT count(*) FROM run_events a WHERE a.run_id=l.run_id) AS inputs
+    FROM run_events l JOIN projections r ON r.collection='runs' AND r.key=CAST(l.run_id AS TEXT)
+    WHERE l.event_id=?`,
     )
     .all(nativeEvent);
-  const runs = rows
-    .map((row) => JSON.parse(row.data))
-    .filter((r) => r.rule === ruleName);
-  if (runs.length !== 1) return;
-  const run = runs[0];
+  if (rows.length !== 1 || rows[0].inputs !== 1) return;
+  const run = JSON.parse(rows[0].data);
+  if (run.rule !== ruleName) return;
   const config = db
     .prepare("SELECT data FROM projections WHERE collection='config' AND key=?")
     .get(String(run.rules_version));
   const rules = config && JSON.parse(config.data).value;
   const rule = rules?.rules?.find((item) => item.name === ruleName);
   const worker = rules?.agents?.[run.agent]?.worker;
-  if (rule?.to !== run.agent || !worker || !rule.channels?.includes(source)) return;
-  return { run, workerKey: worker, runId: String(run.id) };
+  if (rule?.to !== run.agent || !worker) return;
+  return { run, workerKey: worker, runId: String(run.id), channelAllowed: rule.channels?.includes(source) === true };
 }
 
 function lookup(db, eventId) {
   const native = db
-    .prepare('SELECT id,routed FROM events WHERE source=? AND key=? AND subject=? AND type=?')
-    .get(source, 'steer-mail-' + eventId, eventId, 'mail.received');
-  if (!native) return {};
+    .prepare(`
+      SELECT json_extract(data,'$.id') AS id,json_extract(data,'$.routed') AS routed,json_extract(data,'$.paused') AS paused
+      FROM projections WHERE collection='events' AND json_extract(data,'$.source')=? AND json_extract(data,'$.key')=?
+      AND json_extract(data,'$.subject')=? AND json_extract(data,'$.type')=? AND json_extract(data,'$.sent')=1`)
+    .all(source, 'steer-mail-' + eventId, eventId, 'mail.received');
+  if (!native.length) return {};
+  requireMatch(native.length === 1, '同一封信关联了多个原生收信事件');
+  const [event] = native;
   // 使用原生收信当时保存的路由，续办仍沿原规则，不依赖规则名称或当前配置。
-  const rules = JSON.parse(native.routed);
-  if (rules.length !== 1) return {};
-  const [ruleName] = rules;
-  const triage = onlyRun(db, native.id, ruleName);
-  if (!triage) return {};
+  const paused = JSON.parse(event.paused ?? '[]');
+  const routed = JSON.parse(event.routed).filter((name) => !paused.includes(name));
+  if (routed.length !== 1) return { routed };
+  const [ruleName] = routed;
+  const triage = onlyRun(db, event.id, ruleName);
+  if (!triage) return { routed };
   const cards = db
     .prepare(
       "SELECT data FROM projections WHERE collection='cards' AND json_extract(data,'$.run_id')=? AND json_extract(data,'$.kind')='ask'",
@@ -65,7 +71,7 @@ function lookup(db, eventId) {
     "SELECT data FROM projections WHERE collection='cards' AND json_extract(data,'$.run_id')=? AND json_extract(data,'$.kind')='notice'",
   ).all(triage.run.id).map((row) => JSON.parse(row.data)).filter((row) => row.fyi);
   const reply = card?.answer_event && onlyRun(db, card.answer_event, ruleName);
-  if (!reply) return { triage, card, notices, delivery };
+  if (!reply) return { routed, triage, card, notices, delivery };
   requireMatch(
     reply.run.agent === triage.run.agent && reply.workerKey === triage.workerKey,
     '续办 Worker 身份不符',
@@ -76,7 +82,7 @@ function lookup(db, eventId) {
   const drafts = emitted.filter(
     (e) => e?.source === draftSource && e.type === 'mail.reply.drafted' && e.subject === eventId,
   );
-  return { triage, card, notices, delivery, reply, draft: drafts.length === 1 ? drafts[0]?.detail : null };
+  return { routed, triage, card, notices, delivery, reply, draft: drafts.length === 1 ? drafts[0]?.detail : null };
 }
 
 function isCalendarDate(date) {
@@ -86,12 +92,13 @@ function isCalendarDate(date) {
 }
 
 export function mailHandler({ home, settings, send, sourceKey, channelKey, signal }) {
-  requireMatch(sourceKey && channelKey, '邮箱插件缺少本机来源或通道密钥');
+  requireMatch(sourceKey, '邮箱插件缺少本机来源密钥');
   const origin = new URL(JSON.parse(readFileSync(join(home, 'config.json'))).url);
   requireMatch(['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname), '邮箱插件仅访问本机引擎');
   const read = (id) => {
     const db = new DatabaseSync(join(home, 'hub.db'), { readOnly: true });
     try {
+      db.exec('BEGIN');
       return lookup(db, id);
     } finally {
       db.close();
@@ -133,14 +140,16 @@ export function mailHandler({ home, settings, send, sourceKey, channelKey, signa
         { eventId, clientId: settings.clientId, ...run && { runId: run.runId, workerKey: run.workerKey }, ...fields },
         traceId,
       );
-    if (incoming) {
-      requireMatch(
-        typeof p.subject === 'string' && typeof p.body === 'string' && typeof p.sender === 'string',
-        '邮件字段不完整',
-      );
+    if (incoming) requireMatch(
+      typeof p.subject === 'string' && typeof p.body === 'string' && typeof p.sender === 'string',
+      '邮件字段不完整',
+    );
+    // 平台重投用真实收信记录读回原结果，已有事件无需再次通过原生入站接口。
+    let fact = read(eventId);
+    if (incoming && !fact.routed) {
       // 原生协议以字符计长；显式标记超长正文，以免分诊将截断误判为空。
       const detail = Array.from('发件人：' + p.sender + '\n主题：' + p.subject + '\n正文：\n' + p.body);
-      const result = await post('/v1/events', sourceKey, {
+      await post('/v1/events', sourceKey, {
         id: 'steer-mail-' + eventId,
         type: 'mail.received',
         subject: eventId,
@@ -148,22 +157,24 @@ export function mailHandler({ home, settings, send, sourceKey, channelKey, signa
         detail:
           detail.length <= 4000 ? detail.join('') : detail.slice(0, 3980).join('') + '\n（下文已截断）',
       });
-      if (Array.isArray(result.routed) && result.routed.length === 0) {
+      fact = read(eventId);
+    }
+    if (incoming) {
+      if (fact.routed?.length === 0) {
         await report('MAIL_IGNORED');
         return;
       }
-      requireMatch(
-        result.routed?.length === 1,
-        '邮件未匹配唯一的分诊规则',
-      );
+      requireMatch(fact.routed?.length === 1, '邮件未匹配唯一的分诊规则');
     }
-    let { triage, card, notices, delivery, reply, draft } = read(eventId);
+    let { triage, card, notices, delivery, reply, draft } = fact;
     if (!triage) return;
+    const canInteract = triage.channelAllowed && Boolean(channelKey);
     if (incoming) {
       if (!triage.run.finished_at) return;
       if (!success.includes(triage.run.state)) {
         await report('MAIL_FAILED', triage, { reason: 'EXECUTION_STOPPED' });
       } else if (card?.state === 'open') {
+        if (!canInteract) return report('MAIL_FAILED', triage, missingChannel);
         await report('MAIL_CARD', triage, {
           cardId: String(card.id),
           version: card.version,
@@ -187,6 +198,7 @@ export function mailHandler({ home, settings, send, sourceKey, channelKey, signa
     const ref = 'steer-mail-' + eventId + '-' + cardId;
     if (stored) {
       requireMatch(cardId === p.cardId && Number.isInteger(p.version) && p.version > 0, '送达与原卡不符');
+      if (!canInteract) return report('MAIL_FAILED', triage, { cardId, ...missingChannel });
       if (delivery?.ref !== ref || delivery.version < p.version) {
         requireMatch(card.state === 'open' && p.version === card.version, '送达的待办版本已更新');
         await post('/v1/cards/' + cardId + '/delivered', channelKey, { version: p.version, ref });
@@ -210,6 +222,7 @@ export function mailHandler({ home, settings, send, sourceKey, channelKey, signa
     const needsDate = options[p.choice] === reschedule;
     requireMatch(needsDate ? isCalendarDate(p.decisionDate) : p.decisionDate == null, '新的交付日期无效');
     const answerFields = { cardId, requestId: p.requestId };
+    if (!canInteract) return report('MAIL_FAILED', triage, { ...answerFields, ...missingChannel });
     if (card.state === 'open') {
       requireMatch(p.version === card.version, '回答的待办版本已更新');
       // 回答与送达命令可能交错。原卡仍使用同一送达 ref，兼容旧平台发来的回答。

@@ -6,7 +6,7 @@ if ! ( : </dev/tty ) 2>/dev/null; then
   echo '请在目标机器的交互终端运行安装命令。' >&2
   exit 1
 fi
-revision=061f7ae4e9a61fcbc3517ee07523998cdb6ddc17
+revision=866836f0e2d111029f4bf4c09a6603d04a8fbd78
 stage=$(mktemp -d "${TMPDIR:-/tmp}/steer-tools.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 curl -fsSL --retry 2 "https://codeload.github.com/togally/steer-autoloop-plugins/tar.gz/$revision" -o "$stage/tools.tar.gz"
