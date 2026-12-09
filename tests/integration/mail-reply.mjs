@@ -263,16 +263,51 @@ try {
     assert.equal(await take(), null);
   }
 
-  const notice = await receive('验收归档', '12 份验收材料备份校验完成。');
-  await call('/v1/runs/' + notice.job.run + '/result', notice.job.token, {
-    outcome: 'done', summary: '仅通知',
-    notice: [{title: '验收材料归档', text: '12 份验收材料备份校验完成。', fyi: true}],
+  const {channels: _mailChannel, ...notificationRule} = rule;
+  writeFileSync(rulesPath,JSON.stringify({...prepared,rules:[notificationRule]}));
+  assert.deepEqual(runtime.reloadRules(),{});
+  const notifications = [];
+  for (const title of ['验收归档','物流更新']) {
+    const notice = await receive(title,'虚构通知内容');
+    await call('/v1/runs/' + notice.job.run + '/result', notice.job.token, {
+      outcome:'done',summary:'仅通知',notice:[{title,text:'虚构通知内容',fyi:true}],
+    });
+    notifications.push(notice);
+  }
+  const readback = mailHandler({home,settings,sourceKey:'无权再次入站的测试凭据',signal:new AbortController().signal,
+    send:async (type,id,payload,traceId)=>messages.push({type,id,payload,traceId})});
+  const beforeReplay = runtime.db.prepare('SELECT count(*) AS count FROM facts').get().count;
+  for (const notice of notifications) {
+    await readback(notice.event,'down/event');
+    const notification = messages.at(-1);
+    assert.equal(notification.type,'MAIL_NOTICE');
+    assert.equal(notification.payload.runId,String(notice.job.run));
+    assert.equal(notification.payload.workerKey,'worker-b');
+    assert.equal(notification.payload.summary,'虚构通知内容');
+    assert.equal(notification.payload.options,undefined);
+    await readback(notice.event,'down/event');
+    assert.deepEqual(messages.at(-1),notification);
+  }
+  assert.equal(runtime.db.prepare('SELECT count(*) AS count FROM facts').get().count,beforeReplay);
+
+  const needsChannel = await receive('待办通道缺失','虚构待办内容');
+  await call('/v1/runs/' + needsChannel.job.run + '/result',needsChannel.job.token,{
+    outcome:'done',ask:[{title:'需要确认',text:'请选择',options:['确认','不确认'],about:'虚构待办'}],
   });
-  await handle(notice.event, 'down/event');
-  const notification = messages.at(-1);
-  assert.equal(notification.type, 'MAIL_NOTICE');
-  assert.equal(notification.payload.summary, '12 份验收材料备份校验完成。');
-  assert.equal(notification.payload.options, undefined);
+  await handle(needsChannel.event,'down/event');
+  const failure = messages.at(-1);
+  assert.equal(failure.type,'MAIL_FAILED');
+  assert.equal(failure.payload.reason,'CHANNEL_NOT_CONFIGURED');
+  assert.equal(failure.payload.runId,String(needsChannel.job.run));
+  const undelivered = runtime.db.prepare('SELECT id,version FROM cards WHERE run_id=?').get(needsChannel.job.run);
+  const undeliveredPayload = {eventId:needsChannel.id,cardId:String(undelivered.id),version:undelivered.version};
+  await handle({...needsChannel.event,type:'MAIL_CARD_STORED',payload:undeliveredPayload},'down/command');
+  assert.equal(messages.at(-1).payload.reason,'CHANNEL_NOT_CONFIGURED');
+  await handle({...needsChannel.event,type:'MAIL_ANSWER',payload:{...undeliveredPayload,choice:0,by:'fixture',
+    requestId:crypto.randomUUID()}},'down/command');
+  assert.equal(messages.at(-1).payload.reason,'CHANNEL_NOT_CONFIGURED');
+  assert.equal(runtime.db.prepare('SELECT count(*) AS count FROM deliveries WHERE card_id=?').get(undelivered.id).count,0);
+  assert.equal(await take(),null);
   const ignored = await receive('无关来信', '无关示例');
   await call('/v1/runs/' + ignored.job.run + '/result', ignored.job.token, {outcome: 'nothing'});
   await handle(ignored.event, 'down/event');
@@ -296,6 +331,22 @@ try {
   assert.equal(messages.at(-1).type, 'MAIL_FAILED');
   assert.equal(messages.at(-1).payload.reason, 'EXECUTION_STOPPED');
   assert.equal(await take(), null);
+  const {parallel:_parallel,...mergedRule} = notificationRule;
+  writeFileSync(rulesPath,JSON.stringify({...prepared,rules:[mergedRule]}));
+  assert.deepEqual(runtime.reloadRules(),{});
+  const combined = Array.from({length:2},()=>{
+    const id = crypto.randomUUID();
+    return {...mail,operationId:id,traceId:crypto.randomUUID(),payload:{...mail.payload,eventId:id}};
+  });
+  for (const event of combined) await handle(event,'down/event');
+  const merged = await take();
+  assert.equal(merged.context.events.length,2);
+  await call('/v1/runs/' + merged.run + '/result',merged.token,{
+    outcome:'done',notice:[{title:'混合通知',text:'不能归给单封信',fyi:true}],
+  });
+  const beforeMixed = messages.length;
+  for (const event of combined) await handle(event,'down/event');
+  assert.equal(messages.length,beforeMixed);
   const activeRules = JSON.parse(readFileSync(process.env.AGENT_AUTOLOOP_RULES));
   writeFileSync(process.env.AGENT_AUTOLOOP_RULES, JSON.stringify({...activeRules, rules: []}));
   assert.equal(runtime.reloadRules().problem, undefined);
@@ -305,7 +356,7 @@ try {
   assert.equal(messages.at(-1).type, 'MAIL_IGNORED');
   assert.equal(messages.at(-1).payload.runId, undefined);
   assert.equal(await take(), null);
-  console.log('原生验证覆盖两点丢回执、按期、改期、通知、无路由、缺草稿、模型重试及中断。');
+  console.log('原生验证覆盖提问续办、通知无通道回放、缺通道明确失败、混合输入隔离及无新增运行。');
 } finally {
   if (server) {
     server.closeAllConnections();
