@@ -125,6 +125,10 @@ if (settings.worker) {
   patch('worker/worker.ts',
     [cwdAnchor,cwdHook],
     ['      cwd,\n      model: agent.model,','      cwd: adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,'],
+    ['    const argv = adapter.command(turn);', `    const argv = adapter.command(turn);
+    if (steerCodex) log("Codex 派单 " + JSON.stringify({
+      run: entry.job.run, turn: entry.turn, agentId: agent.id, model: turn.model ?? null, effort: turn.effort ?? null
+    }));`],
     [shellAnchor,shellHook]);
   patch('host/up.ts',[
     'import path from "node:path";','import path from "node:path";\nimport { pathToFileURL } from "node:url";',

@@ -42,10 +42,11 @@ function codexArgs(turn, cwd, env) {
     '-c',`shell_environment_policy.set={PATH=${JSON.stringify(env.PATH)}}`,
     ...['hooks','apps','plugins','remote_plugin','browser_use','computer_use','skill_mcp_dependency_install',
       'shell_snapshot'].flatMap(feature => ['--disable',feature]),
+    ...(resume ? ['resume'] : []),
     ...(model ? ['-m',model] : []),
     ...(effort ? ['-c',`model_reasoning_effort=${JSON.stringify(effort)}`] : []),
     ...(tier ? ['-c',`service_tier=${JSON.stringify(tier)}`] : []),
-    ...(resume ? ['resume',resume] : []),
+    ...(resume ? [resume] : []),
     '-',
   ];
 }
