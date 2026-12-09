@@ -11,6 +11,10 @@ import {brokerEndpoint,ENGINE_ID,requestClient,UUID,WORKER_KEY,workerTopics} fro
 
 const SESSION = /^[A-Za-z0-9_-]{1,128}$/;
 const PRIVATE = /^[A-Za-z0-9_-]{43}$/;
+const WORKER_ID_MAX_LENGTH = 160;
+// 新登记的 ID 既要能写入 Autoloop 规则，也要符合 MQTT 的长度限制。
+const WORKER_ID = /^[a-z][a-z0-9-]*$/;
+const WORKER_ID_REQUIREMENTS = '须以小写字母开头，只能使用小写字母、数字和连字符，最多 160 个字符';
 const PREFIX = 'steer-worker-v1.';
 const LOOPBACK = 'http://127.0.0.1';
 const read = file => JSON.parse(readFileSync(file,'utf8'));
@@ -37,8 +41,19 @@ export function parseWorkerCode(code) {
   return {brokerUri:brokerEndpoint(brokerUri),sessionId,clientId,password,expiresAt,username:'steer-managed-'+clientId};
 }
 
-function defaultWorker() {
-  return hostname().toLowerCase().replace(/[^a-z0-9_.-]+/g,'-').replace(/^[^a-z0-9]+/,'').slice(0,100) || 'worker';
+export function defaultWorker(host = hostname()) {
+  const slug = host.toLowerCase().replace(/[^a-z0-9-]+/g,'-').replace(/^-+|-+$/g,'');
+  if (!slug) return 'worker';
+  const name = /^[a-z]/.test(slug) ? slug : 'worker-' + slug;
+  return name.slice(0,WORKER_ID_MAX_LENGTH).replace(/-+$/,'');
+}
+
+function isWorkerId(name) {
+  return typeof name === 'string' && name.length <= WORKER_ID_MAX_LENGTH && WORKER_ID.test(name);
+}
+
+function validateExplicitName(name) {
+  if (name !== undefined && !isWorkerId(name)) throw new Error('Worker ID ' + WORKER_ID_REQUIREMENTS);
 }
 
 async function selectEngine(engines, provided) {
@@ -70,6 +85,7 @@ async function selectEngine(engines, provided) {
 }
 
 export async function enrollWorker({home, code, engine, name, caFile, choose = selectEngine}) {
+  validateExplicitName(name);
   const bootstrap = parseWorkerCode(code);
   if (caFile) bootstrap.caFile = resolve(caFile);
   const stateDir = join(home,'steer-node');
@@ -84,8 +100,10 @@ export async function enrollWorker({home, code, engine, name, caFile, choose = s
       throw new Error('请为此 Worker 使用独立的 Autoloop 实例目录');
     }
     const previous = config.worker;
-    const workerKey = previous?.name || name || defaultWorker();
-    if (!WORKER_KEY.test(workerKey) || (name && workerKey !== name) ||
+    const pendingFile = join(stateDir,'worker-enroll-pending.json');
+    const pending = !config.steerMqtt && existsSync(pendingFile) ? read(pendingFile) : null;
+    const workerKey = previous?.name ?? pending?.workerKey ?? name ?? defaultWorker();
+    if (typeof workerKey !== 'string' || !WORKER_KEY.test(workerKey) || (name !== undefined && workerKey !== name) ||
         (previous && !PRIVATE.test(previous.key))) throw new Error('现有 Worker 身份无效或请求改名');
     if (config.steerMqtt) {
       if (config.steerMqtt.workerKey !== workerKey || (engine && config.steerMqtt.engineId !== engine)) {
@@ -93,8 +111,7 @@ export async function enrollWorker({home, code, engine, name, caFile, choose = s
       }
       return {workerKey,engineId:config.steerMqtt.engineId,resumed:true};
     }
-    const pendingFile = join(stateDir,'worker-enroll-pending.json');
-    const pending = existsSync(pendingFile) ? read(pendingFile) : null;
+    if (!isWorkerId(workerKey)) throw new Error('用于登记的现有 Worker ID ' + WORKER_ID_REQUIREMENTS + '，请核对原实例身份');
     if (pending && (pending.workerKey !== workerKey || !PRIVATE.test(pending.nativeKey) ||
         !UUID.test(pending.requestId) || (previous && previous.key !== pending.nativeKey))) {
       throw new Error('此前 Worker 接入记录的本机身份不一致');
@@ -191,6 +208,7 @@ if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathTo
         if (!fresh && values.wait !== undefined) process.exitCode = 3;
       }
     } else {
+      validateExplicitName(values.name);
       const {workerKey,engineId} = await enrollWorker({home,code:await readCode(8192),engine:values.engine,name:values.name,
         caFile:values['broker-ca'] || process.env.NODE_EXTRA_CA_CERTS});
       console.log('Worker '+workerKey+' 已登记到引擎 '+engineId+'，启动 Autoloop 后将使用 MQTT 接单。');
