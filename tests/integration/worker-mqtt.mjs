@@ -24,6 +24,8 @@ const app = join(temp,'app');
 const home = join(temp,'hub');
 const workerHome = join(temp,'worker');
 const workerB = 'worker-b';
+const freshHostname = 'MacBook-Pro-2.local';
+const freshWorker = 'macbook-pro-2-local';
 const keyA = randomBytes(32).toString('base64url'), keyB = randomBytes(32).toString('base64url');
 const hash = value=>createHash('sha256').update(value).digest('hex');
 const seed = 'bootstrap-fixture-secret-123456789';
@@ -95,19 +97,22 @@ try {
   assert.equal(publications.at(-1).payload.status,'REGISTERED');
   await platform.subscribeAsync(bootstrap+'/up',{qos:1});
   let discovered = 0, enrolled = 0;
+  let expectedWorker = 'worker-a';
+  let registeredHash;
   platform.on('message',async(topic,bytes)=>{
     if (topic !== bootstrap+'/up') return;
     try {
       const {type,requestId,engineId,workerKey,credentialSha256} = JSON.parse(bytes);
       const base = {schemaVersion:1,requestId};
       const reply = type === 'DISCOVER' ? {type:'DISCOVERY',status:'READY',engines:[{engineId:settings.engineId,name:'隔离引擎'}]}
-        : {type:'ENROLLMENT',status:'COMPLETED',connection:{clientId:formal,username:'steer-managed-'+formal,engineId:settings.engineId,workerKey:'worker-a'}};
+        : {type:'ENROLLMENT',status:'COMPLETED',connection:{clientId:formal,username:'steer-managed-'+formal,engineId:settings.engineId,workerKey:expectedWorker}};
       if (type === 'DISCOVER') discovered++;
       if (type === 'ENROLL') {
         enrolled++;
         assert.equal(engineId,settings.engineId);
-        assert.equal(workerKey,'worker-a');
-        assert.equal(credentialSha256,hash(keyA));
+        assert.equal(workerKey,expectedWorker);
+        if (workerKey === 'worker-a') assert.equal(credentialSha256,hash(keyA));
+        else registeredHash = credentialSha256;
         assert.equal(bytes.includes(keyA),false);
         await register(workerKey,credentialSha256);
         assert.equal(publications.at(-1).payload.status,'REGISTERED');
@@ -139,6 +144,21 @@ try {
   }
   assert.equal(discovered,3);
   assert.equal(enrolled,3);
+  expectedWorker = freshWorker;
+  const freshHome = join(temp,'worker-fresh');
+  const setHostname = 'import os from "node:os"; import {syncBuiltinESMExports} from "node:module";' +
+    `os.hostname = () => ${JSON.stringify(freshHostname)}; syncBuiltinESMExports();`;
+  await promisify(execFile)('python3',[pty,process.execPath,enrollEntry,'terminal'],{
+    timeout:18000,env:{...process.env,AGENT_AUTOLOOP_HOME:freshHome,STEER_FIXTURE_CODE:code,
+      NODE_OPTIONS:'--import=data:text/javascript,'+encodeURIComponent(setHostname)},
+  });
+  const freshConfig = JSON.parse(readFileSync(join(freshHome,'config.json')));
+  assert.equal(freshConfig.worker.name,freshWorker);
+  assert.equal(freshConfig.steerMqtt.workerKey,freshWorker);
+  assert.equal(registeredHash,hash(freshConfig.worker.key));
+  assert.equal(native.whose('worker',freshConfig.worker.key),freshWorker);
+  assert.equal(discovered,4);
+  assert.equal(enrolled,4);
   let origin;
   const workPath = '/v1/work?claim=worker-a-stable-claim&capacity=1&wait=0';
   const request = async (path,{method='GET',token=keyA,payload,status=200}={})=>{
@@ -202,7 +222,7 @@ try {
   assert.deepEqual(await request(path,{method:'POST',token,payload:done}),{...completed,duplicate:true});
   assert.equal(native.db.prepare('SELECT state FROM runs WHERE id=?').get(run).state,'done');
   assert.deepEqual(failures,[]);
-  console.log('通过：MQTT 接入保留现有原生密钥；重复领证、接单、结果幂等；跨 Worker 和猜测运行号被拒；实时目录经专属主题到达。');
+  console.log('通过：新 Worker 用规范化主机名登记；MQTT 接入保留现有原生密钥；重复领证、接单、结果幂等；跨 Worker 和猜测运行号被拒；实时目录经专属主题到达。');
 } finally {
   bridgeStop?.abort();
   stop.abort();
