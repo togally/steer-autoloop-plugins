@@ -1,10 +1,11 @@
 import {randomUUID} from 'node:crypto';
 import {existsSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {homedir} from 'node:os';
-import {dirname,resolve} from 'node:path';
+import {dirname,join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import mqtt from 'mqtt';
 import {releaseHandler,inventory} from './release.mjs';
+import {checkWorkerCodex} from './codex-model-check.mjs';
 import {applyBusinessBinding,mailBindingFailure,submitBusinessEvent} from './business-bindings.mjs';
 import {mailHandler} from './mail.mjs';
 import {MailPreparationError,prepareMail} from './mail-preparation.mjs';
@@ -179,7 +180,11 @@ export async function runReporter({options, signal, log}) {
         log(mailError);
       }
     }
+    const localWorker = existsSync(join(home,'config.json'))
+      ? JSON.parse(readFileSync(join(home,'config.json'),'utf8')).worker?.name : undefined;
     if(options.releaseEnabled===true) releases=releaseHandler({home,settings,options,engineVersion,signal,send,
+      checkCodex:(worker,selection)=>worker === localWorker
+        ? checkWorkerCodex(home,selection) : mqttWorker?.checkCodex(worker,selection),
       parse:text=>parseRules(text,Date.now(),Intl.DateTimeFormat().resolvedOptions().timeZone)});
     const selfCheck=directedHealthChecks({home,settings,send});
     const roots=process.env.STEER_LOCAL_WORKER_DIRECTORY_ROOTS;

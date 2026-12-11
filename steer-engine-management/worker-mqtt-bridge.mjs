@@ -6,6 +6,8 @@ import {readFileSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {MAX_PACKET,requestClient,runtimeEnvelope,runtimeQuery,workerTopics} from './worker-mqtt-transport.mjs';
 
+import { checkWorkerCodex } from './codex-model-check.mjs';
+
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const LOCAL_STATE = 'steer-node/worker-mqtt-loopback.json';
 const reply = (res,status,body) => res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'})
@@ -42,7 +44,20 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     throw new Error('Worker MQTT 本机配置无效');
   }
   const topics = workerTopics(connection.engineId,connection.workerKey);
-  const rpc = requestClient(connection,topics,{signal,log:code=>log('Worker MQTT '+code)});
+  const checks = new Map();
+  const rpc = requestClient(connection,topics,{signal,log:code=>log('Worker MQTT '+code),
+    async onCommand(message) {
+      const expires = Date.parse(message.expiresAt);
+      if (!(expires > Date.now() && expires <= Date.now()+110000) || signal.aborted) return;
+      for (const [id,job] of checks) if (job.expires <= Date.now()) checks.delete(id);
+      const earlier = checks.get(message.requestId);
+      if (earlier) return earlier.result;
+      if (checks.size >= 32) return 'CODEX_CHECK_UNAVAILABLE';
+      const result = checkWorkerCodex(home,{model:message.model,effort:message.effort});
+      checks.set(message.requestId,{expires,result});
+      return result;
+    },
+  });
   const descriptor = join(home,LOCAL_STATE);
   const incarnation = randomUUID();
   let updated = 0;

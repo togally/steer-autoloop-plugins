@@ -1,11 +1,12 @@
 // 已登记 Worker 的 Broker ACL 各自只允许发布自己的上行主题。
 // 引擎按主题取身份，再由 Autoloop 原生 key 投影复核该身份。
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {chmodSync,mkdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {decoded,publishPacket,runtimeQuery,UUID,WORKER_KEY,workerTopics} from './worker-mqtt-transport.mjs';
 import {serveWorkerRuntime} from './worker-runtime-relay.mjs';
+import {codexCheckResults} from './codex-model-check.mjs';
 
 const HASH = /^[a-f0-9]{64}$/;
 const ID = /^[1-9]\d{0,18}$/;
@@ -40,11 +41,33 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
   const active = new Map();
   const workersInFlight = new Map();
   const recent = new Map();
-  const shutdown = () => {if (state.isOpen) state.close();};
+  const checks = new Map();
+  const shutdown = () => {
+    for (const pending of checks.values()) pending.finish('CODEX_CHECK_UNAVAILABLE');
+    if (state.isOpen) state.close();
+  };
   signal.addEventListener('abort',shutdown,{once:true});
   function currentCredential(workerKey) {
     const registered = lookup.get(engineId,engineEpoch,workerKey);
     return registered && nativeKey.get(workerKey)?.hash === registered.hash ? registered : null;
+  }
+
+  async function checkCodex(workerKey, selection) {
+    if (signal.aborted || !client.connected || !currentCredential(workerKey)) return 'CODEX_CHECK_UNAVAILABLE';
+    const requestId = randomUUID();
+    const expiresAt = new Date(Date.now()+100000).toISOString();
+    return new Promise(resolve=>{
+      const finish = result => {
+        clearTimeout(timer);
+        checks.delete(requestId);
+        resolve(result);
+      };
+      const timer = setTimeout(()=>finish('CODEX_CHECK_UNAVAILABLE'),100000);
+      checks.set(requestId,{workerKey,finish});
+      publishPacket(client,workerTopics(engineId,workerKey).down,{schemaVersion:1,
+        type:'CODEX_MODEL_CHECK',requestId,expiresAt,model:selection.model,effort:selection.effort},100)
+        .catch(()=>finish('CODEX_CHECK_UNAVAILABLE'));
+    });
   }
 
   async function register(message) {
@@ -115,6 +138,13 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
     const workerKey = topic.slice(topicBase.length,-'/up/runtime'.length);
     if (signal.aborted || !WORKER_KEY.test(workerKey)) return true;
     const data = decoded(packet,bytes);
+    if (data?.type === 'CODEX_MODEL_CHECK_RESULT') {
+      const pending = checks.get(data.requestId);
+      if (pending?.workerKey === workerKey && currentCredential(workerKey) && codexCheckResults.has(data.result)) {
+        pending.finish(data.result);
+      }
+      return true;
+    }
     if (!data || data.type !== 'WORKER_RPC' || typeof data.path !== 'string') return true;
     const query = runtimeQuery(data.method,data.path);
     const remaining = Date.parse(data.expiresAt)-Date.now();
@@ -149,5 +179,5 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
     }).catch(error=>log('Worker MQTT 回包失败 '+(error.code || error.name)));
     return true;
   }
-  return {subscription,register,message};
+  return {subscription,register,message,checkCodex};
 }

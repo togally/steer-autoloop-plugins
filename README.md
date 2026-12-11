@@ -16,6 +16,8 @@ curl -fsSL https://raw.githubusercontent.com/togally/steer-autoloop-plugins/deve
 | [邮箱分诊示例](examples/mail-triage-rule.json) | 邮件由 Steer Java 插件采集，Autoloop 匹配规则、调度 Agent，返回待办和回复草稿。 |
 | [历史来源](steer-mq-source/)和[历史通道](steer-mq-channel/) | 保留既有版本使用的适配器，当前安装流程使用 MQTT。 |
 
+发布 Codex Agent 前，默认引擎插件会要求目标 Worker 用当前登录身份试跑所选模型和推理级别。CLI 明确要求升级时，Worker 从官方 npm 仓库安装独立候选版本，只有模型试跑和沙箱检查都通过才启用候选。运行中的任务继续使用启动时的版本，接入身份沿用。账号不支持、Worker 未响应或升级失败时，Agent 配置不会写入引擎。引擎和 Worker 都需要安装支持这项检查的插件版本。
+
 ## MiniMax Code
 
 用 MiniMax API Key 安装和配置独立 Worker、更新 CLI，并通过 Steer 邮件规则调用模型。详见 [MiniMax Code 操作手册](节点操作指南.md#minimax-code-worker)。

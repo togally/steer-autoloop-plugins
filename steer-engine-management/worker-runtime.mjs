@@ -76,11 +76,66 @@ export function launchSettings(home) {
   for (const field of requiredPaths) {
     if (typeof runtime[field] !== 'string' || !isAbsolute(runtime[field])) throw new Error('Steer Worker 启动配置无效');
   }
+  if (runtime.codex) {
+    const root = join(home,'steer-tools/codex-versions');
+    try {
+      const candidate = realpathSync(readFileSync(join(root,'current'),'utf8').trim());
+      if (candidate.startsWith(realpathSync(root) + sep)) {
+        accessSync(candidate,constants.X_OK);
+        runtime.codex = candidate;
+      }
+    } catch {
+      // 升级目录尚未安装或已失效，继续使用原始执行器。
+    }
+  }
   return runtime;
 }
 
 export function permissionArg(cwd) {
   return `permissions.${PROFILE}={filesystem={":minimal"="read",${JSON.stringify(cwd)}="write"},network={enabled=false}}`;
+}
+
+const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
+const SESSION = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+const EFFORT = new Set(['none','minimal','low','medium','high','xhigh','max','ultra']);
+const TIER = new Set(['default','auto','flex','priority']);
+
+function projectTrust(cwd) {
+  const projects = [];
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    projects.push(`${JSON.stringify(dir)}={trust_level="untrusted"}`);
+    if (dir === dirname(dir)) break;
+  }
+  return `projects={${projects.join(',')}}`;
+}
+
+export function codexArgs(turn, cwd, env, {ephemeral = false} = {}) {
+  const {resume,model,effort,tier} = turn;
+  if ((resume && !SESSION.test(resume)) || (model && !MODEL.test(model)) ||
+      (effort && !EFFORT.has(effort)) || (tier && !TIER.has(tier))) {
+    throw new Error('Codex 任务的模型、强度或续办编号无效');
+  }
+  return ['exec','--strict-config','--ignore-user-config','--ignore-rules','--json','--skip-git-repo-check',
+    ...(ephemeral ? ['--ephemeral'] : []),
+    '-C',cwd,
+    '-c','approval_policy="never"',
+    '-c','default_permissions="steer-job"',
+    '-c',permissionArg(cwd),
+    '-c',projectTrust(cwd),
+    '-c','mcp_servers={}',
+    '-c','web_search="disabled"',
+    '-c','allow_login_shell=false',
+    '-c','shell_environment_policy.inherit="none"',
+    '-c',`shell_environment_policy.set={PATH=${JSON.stringify(env.PATH)}}`,
+    ...['hooks','apps','plugins','remote_plugin','browser_use','computer_use','skill_mcp_dependency_install',
+      'shell_snapshot'].flatMap(feature => ['--disable',feature]),
+    ...(resume ? ['resume'] : []),
+    ...(model ? ['-m',model] : []),
+    ...(effort ? ['-c',`model_reasoning_effort=${JSON.stringify(effort)}`] : []),
+    ...(tier ? ['-c',`service_tier=${JSON.stringify(tier)}`] : []),
+    ...(resume ? [resume] : []),
+    '-',
+  ];
 }
 
 // 仅从节点进程读取认证，不把引擎或 Broker 凭据交给 Codex。
