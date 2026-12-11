@@ -166,11 +166,17 @@ if [[ "$role" != engine ]]; then
     export STEER_WORKER_RUNTIME
   fi
   case "${STEER_WORKER_RUNTIME:-codex}" in
-    minimax) bash "$base/steer.sh" minimax install ;;
+    minimax) ;;
     glm) ;;
     codex) ensure_codex ;;
     *) die 'Worker 执行环境应为 codex、minimax 或 glm。' ;;
   esac
+  if ! bash "$base/steer.sh" minimax install; then
+    if [[ "${STEER_WORKER_RUNTIME:-codex}" == minimax && ! -x "$active/steer-tools/minimax/current/bin/mcode" ]]; then
+      die 'MiniMax Code 尚未安装成功，请检查 npm 网络后重新运行安装脚本。'
+    fi
+    printf '%s\n' 'MiniMax Code 暂未更新，Worker 启动后会自动重试。' >&2
+  fi
 fi
 node "$base/scripts/init-autoloop.mjs" "$role"
 

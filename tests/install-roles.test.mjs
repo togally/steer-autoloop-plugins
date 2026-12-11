@@ -92,7 +92,7 @@ test('菜单升级进入当前实例，不要求重新选择角色',t=>{
   assert.ok(result.stdout.includes('升级实例 '+realpathSync(active)));
 });
 
-test('升级 Worker 保留身份和规则，MiniMax 升级失败时保留原服务',t=>{
+test('升级 Worker 自动补齐 MiniMax，更新失败仍保留身份和规则',t=>{
   const dir = scratch(t);
   const home = join(dir,'instance');
   const tools = join(dir,'scripts');
@@ -100,8 +100,6 @@ test('升级 Worker 保留身份和规则，MiniMax 升级失败时保留原服�
   mkdirSync(tools);
   mkdirSync(plugin,{recursive:true});
   mkdirSync(join(home,'app','bin'),{recursive:true});
-  mkdirSync(join(home,'steer-tools','minimax','current','bin'),{recursive:true});
-  writeFileSync(join(home,'steer-tools','minimax','current','bin','mcode'),'# fixture',{mode:0o700});
   writeFileSync(join(home,'app','bin','agent-autoloop.ts'),'');
   const config = '{"worker":{"name":"fixture"},"steerMqtt":{"engineId":"1"}}';
   const rules = '{"rules":[{"name":"mail-fixture"}]}';
@@ -119,8 +117,9 @@ if [[ "$1" == minimax && "\${FAIL_UPGRADE:-}" == yes ]]; then exit 2; fi
   const env={...process.env,PATH:join(process.execPath,'..')+':'+process.env.PATH,AGENT_AUTOLOOP_HOME:home,TRACE:log};
   const upgrade = extra => spawnSync('bash',[join(tools,'upgrade-node.sh')],{encoding:'utf8',env:{...env,...extra}});
   const failed = upgrade({FAIL_UPGRADE:'yes'});
-  assert.equal(failed.status,2);
-  assert.equal(readFileSync(log,'utf8'),'minimax upgrade\n');
+  assert.equal(failed.status,0,failed.stderr);
+  assert.match(failed.stderr,/启动后会自动重试/);
+  assert.equal(readFileSync(log,'utf8'),'minimax upgrade\ninstall\nruntime\nrestart\nheartbeat\n');
   assert.equal(existsSync(join(home,'steer-node','upgrade.lock')),false);
   writeFileSync(log,'');
   const result = upgrade({});
