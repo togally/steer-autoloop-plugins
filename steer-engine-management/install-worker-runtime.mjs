@@ -23,6 +23,14 @@ const cwdHook = `    const steerCodex = agent.use === "codex" && existsSync(path
     if (steerCodex && !adapter.launchCwd) throw new Error("Steer Codex 隔离运行器未加载");
     const ruleCwd = rule.cwd.replace(/^~(?=[/\\\\])/, homedir());
     const cwd = adapter.launchCwd?.() ?? ruleCwd;`;
+const basicCwd = '    const cwd = adapter.launchCwd?.() ?? ruleCwd;';
+const minimaxCwd = `    const steerMinimax = agent.use === "command" && agent.command?.[3] === "steer-minimax";
+    const cwd = steerMinimax ? HOME : adapter.launchCwd?.() ?? ruleCwd;`;
+// 已发布的 MiniMax 接线也曾以两行条件写入，旧实例升级时按同一逻辑识别。
+const wrappedMinimaxCwd = minimaxCwd.replace('steerMinimax = agent.use', 'steerMinimax =\n      agent.use');
+const managedCwd = `    const steerManagedCommand =
+      agent.use === "command" && ["steer-minimax","steer-glm"].includes(agent.command?.[3] ?? "");
+    const cwd = steerManagedCommand ? HOME : adapter.launchCwd?.() ?? ruleCwd;`;
 const shellAnchor = '    const login = [process.env.SHELL ?? "/bin/sh", "-lc", \'exec /bin/sh "$AGENT_AUTOLOOP_COMMAND"\'];';
 const shellHook = `    const login = steerCodex
       ? ["/bin/sh", command]
@@ -133,11 +141,8 @@ if (settings.worker) {
     '  command(turn: Turn): string[];\n  launchCwd?(): string;',
   ]);
   patch('worker/worker.ts',
-    [[cwdAnchor,cwdHook,cwdHook.replace('    const cwd = adapter.launchCwd?.() ?? ruleCwd;', `    const steerMinimax = agent.use === "command" && agent.command?.[3] === "steer-minimax";
-    const cwd = steerMinimax ? HOME : adapter.launchCwd?.() ?? ruleCwd;`)],
-      cwdHook.replace('    const cwd = adapter.launchCwd?.() ?? ruleCwd;', `    const steerManagedCommand =
-      agent.use === "command" && ["steer-minimax","steer-glm"].includes(agent.command?.[3] ?? "");
-    const cwd = steerManagedCommand ? HOME : adapter.launchCwd?.() ?? ruleCwd;`)],
+    [[cwdAnchor,cwdHook,cwdHook.replace(basicCwd,minimaxCwd),cwdHook.replace(basicCwd,wrappedMinimaxCwd)],
+      cwdHook.replace(basicCwd,managedCwd)],
     [['      cwd,\n      model: agent.model,','      cwd: adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,',
       '      cwd: steerMinimax || adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,'],
       '      cwd: steerManagedCommand || adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,'],
