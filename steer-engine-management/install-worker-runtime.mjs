@@ -46,8 +46,10 @@ const mqttWorkerLaunch = `    const mqttSettings = (config as typeof config & { 
 
 function replace(content, anchor, replacement, file) {
   if (content.includes(replacement)) return content;
-  if (content.split(anchor).length !== 2) throw new Error('Autoloop 版本的接线位置不匹配：' + file);
-  return content.replace(anchor,replacement);
+  const candidates = Array.isArray(anchor) ? anchor : [anchor];
+  const matching = candidates.filter(candidate => content.split(candidate).length === 2);
+  if (matching.length !== 1) throw new Error('Autoloop 版本的接线位置不匹配：' + file);
+  return content.replace(matching[0],replacement);
 }
 
 function write(file, content, mode=0o600) {
@@ -105,17 +107,24 @@ let runtime;
 const adapter = join(home,'plugins/codex/agent.ts');
 const adapterSource = readFileSync(join(import.meta.dirname,'runtime-codex-agent.ts'),'utf8');
 if (settings.worker) {
-  const codexPath = process.env.STEER_CODEX_BIN || previous.codex ||
-    execFileSync('/bin/sh',['-c','command -v codex'],{encoding:'utf8'}).trim();
-  if (!isAbsolute(codexPath)) throw new Error('STEER_CODEX_BIN 必须指向 Codex 的绝对路径');
-  const codex = realpathSync(codexPath);
-  const codexHome = resolve(process.env.STEER_CODEX_HOME || previous.codexHome || process.env.CODEX_HOME || join(homedir(),'.codex'));
-  execFileSync(codex,['--version'],{stdio:['ignore','inherit','inherit']});
-  runtime = {appHome:app,codex,codexHome};
-  if (existsSync(adapter) && readFileSync(adapter,'utf8') !== adapterSource) {
-    const installed = readFileSync(adapter,'utf8');
-    if (!installed.startsWith('// Installed as plugins/codex/agent.ts.')) {
-      throw new Error('现有 Codex 本机 adapter 已被定制，须人工合并再安装');
+  runtime = {appHome:app};
+  const minimaxOnly = process.env.STEER_WORKER_RUNTIME === 'minimax' ||
+    (!process.env.STEER_WORKER_RUNTIME && previous.minimaxOnly === true);
+  if (minimaxOnly) {
+    runtime.minimaxOnly = true;
+  } else {
+    const codexPath = process.env.STEER_CODEX_BIN || previous.codex ||
+      execFileSync('/bin/sh',['-c','command -v codex'],{encoding:'utf8'}).trim();
+    if (!isAbsolute(codexPath)) throw new Error('STEER_CODEX_BIN 必须指向 Codex 的绝对路径');
+    const codex = realpathSync(codexPath);
+    const codexHome = resolve(process.env.STEER_CODEX_HOME || previous.codexHome || process.env.CODEX_HOME || join(homedir(),'.codex'));
+    execFileSync(codex,['--version'],{stdio:['ignore','inherit','inherit']});
+    Object.assign(runtime,{codex,codexHome});
+    if (existsSync(adapter) && readFileSync(adapter,'utf8') !== adapterSource) {
+      const installed = readFileSync(adapter,'utf8');
+      if (!installed.startsWith('// Installed as plugins/codex/agent.ts.')) {
+        throw new Error('现有 Codex 本机 adapter 已被定制，须人工合并再安装');
+      }
     }
   }
   patch('worker/agents.ts',[
@@ -123,20 +132,23 @@ if (settings.worker) {
     '  command(turn: Turn): string[];\n  launchCwd?(): string;',
   ]);
   patch('worker/worker.ts',
-    [cwdAnchor,cwdHook],
-    ['      cwd,\n      model: agent.model,','      cwd: adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,'],
+    [[cwdAnchor,cwdHook], cwdHook.replace('    const cwd = adapter.launchCwd?.() ?? ruleCwd;', `    const steerMinimax =
+      agent.use === "command" && agent.command?.[3] === "steer-minimax";
+    const cwd = steerMinimax ? HOME : adapter.launchCwd?.() ?? ruleCwd;`)],
+    [['      cwd,\n      model: agent.model,','      cwd: adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,'],
+      '      cwd: steerMinimax || adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,'],
     ['    const argv = adapter.command(turn);', `    const argv = adapter.command(turn);
     if (steerCodex) log("Codex 派单 " + JSON.stringify({
       run: entry.job.run, turn: entry.turn, agentId: agent.id, model: turn.model ?? null, effort: turn.effort ?? null
     }));`],
-    [shellAnchor,shellHook]);
+    [[shellAnchor,shellHook],shellHook.replace('steerCodex','steerCodex || steerMinimax')]);
   patch('host/up.ts',[
     'import path from "node:path";','import path from "node:path";\nimport { pathToFileURL } from "node:url";',
   ],[watchAnchor,watchHook],[originalWorkerLaunch,mqttWorkerLaunch]);
 }
 if (!settings.hub && !settings.worker) throw new Error('Autoloop 实例没有引擎或 Worker');
 
-for (const name of ['worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','directory-operations.mjs','workers.mjs',
+for (const name of ['worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','minimax-cli.mjs','directory-operations.mjs','workers.mjs',
   'worker-mqtt-bridge.mjs','worker-mqtt-transport.mjs']) {
   const source = join(import.meta.dirname,name);
   const dest = join(home,'plugins','steer-engine-management',name);
@@ -154,7 +166,7 @@ if (runtime) {
   if (process.platform === 'linux') {
     write(join(home,'steer-node/runtime-bin/bwrap'),readFileSync(join(import.meta.dirname,'worker-bwrap.sh')),0o700);
   }
-  write(adapter,adapterSource);
+  if (runtime.codex) write(adapter,adapterSource);
   write(localFile,JSON.stringify(runtime,null,2) + '\n');
   chmodSync(localFile,0o600);
 }

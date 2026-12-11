@@ -36,7 +36,11 @@ export function amendAgent(original, patch, policies = {}) {
     }
   }
   if (implementation === 'command' && (commandRef || !existing)) {
-    const command = Object.hasOwn(policies, commandRef) ? policies[commandRef] : null;
+    const minimax = /^policy:minimax(?:\/([A-Za-z0-9][A-Za-z0-9._:-]{0,159}))?$/.exec(commandRef ?? '');
+    const command = minimax
+      ? ['/bin/sh','-c','exec node "$AGENT_AUTOLOOP_HOME/plugins/steer-engine-management/minimax-cli.mjs" run "$@"',
+        'steer-minimax',minimax[1] ?? '-', '{cwd}', '{prompt}']
+      : Object.hasOwn(policies, commandRef) ? policies[commandRef] : null;
     if (!Array.isArray(command) || command.length === 0 ||
         command.some(part => typeof part !== 'string' || !part.length || part.includes('\0'))) {
       throw new Error('AGENT_POLICY_UNAVAILABLE');

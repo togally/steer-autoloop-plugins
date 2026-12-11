@@ -55,7 +55,7 @@ function actualDir(path) {
 
 export function workerRoot(value, {home, appHome, codex, codexHome, userHome = homedir()}) {
   const root = absolute(value, userHome);
-  if (includes(root, userHome) || [home,appHome,dirname(codex),codexHome].some(path =>
+  if (includes(root, userHome) || [home,appHome,...(codex ? [dirname(codex),codexHome] : [])].some(path =>
     includes(path,root) || includes(root,path))) throw new RuntimeError('DENIED');
   return actualDir(root);
 }
@@ -72,8 +72,9 @@ export function ruleDirectory(root, requested, userHome = homedir()) {
 export function launchSettings(home) {
   const local = JSON.parse(readFileSync(join(home,APP_CONFIG),'utf8'));
   const runtime = {home, ...local};
-  for (const field of ['appHome','codex','codexHome']) {
-    if (!isAbsolute(runtime[field])) throw new Error('Steer Worker 启动配置无效');
+  const requiredPaths = runtime.minimaxOnly === true ? ['appHome'] : ['appHome','codex','codexHome'];
+  for (const field of requiredPaths) {
+    if (typeof runtime[field] !== 'string' || !isAbsolute(runtime[field])) throw new Error('Steer Worker 启动配置无效');
   }
   return runtime;
 }
@@ -96,7 +97,7 @@ export function codexEnvironment(runtime) {
 }
 
 export function verifyIsolation(runtime, cwd) {
-  if (!['linux','darwin'].includes(process.platform)) throw new RuntimeError('ISOLATION_UNAVAILABLE');
+  if (!runtime.codex || !['linux','darwin'].includes(process.platform)) throw new RuntimeError('ISOLATION_UNAVAILABLE');
   let outside, inside, adjacent;
   try {
     outside = mkdtempSync(join(runtime.home,'steer-node/.sandbox-check-'));
@@ -167,7 +168,7 @@ async function synchronize(runtime, snapshot) {
   let root;
   try {
     root = workerRoot(snapshot.workingRoot,runtime);
-    if (workingRootStatus === 'PENDING') verifyIsolation(runtime,root);
+    if (workingRootStatus === 'PENDING' && runtime.codex) verifyIsolation(runtime,root);
   } catch (error) {
     if (workingRootStatus !== 'FAILED') await request(runtime.home,'POST',{revision,confirmationTraceId,
       status:'FAILED',reasonCode:error.code || 'DENIED'});
@@ -217,12 +218,12 @@ export async function watchRuntimeConfig(home, signal, log) {
   }
 }
 
-export async function prepareJob(runtime, requested) {
+export async function prepareJob(runtime, requested, {codexIsolation = true} = {}) {
   const snapshot = await getSnapshot(runtime.home);
   const root = await synchronize(runtime,snapshot);
   if (snapshot.workingRootStatus !== 'CONFIRMED') throw new Error('Steer Worker 最新工作目录尚待确认');
   const cwd = ruleDirectory(root,requested);
-  verifyIsolation(runtime,cwd);
+  if (codexIsolation) verifyIsolation(runtime,cwd);
   const latest = await getSnapshot(runtime.home);
   if (latest.revision !== snapshot.revision || latest.workingRoot !== snapshot.workingRoot ||
       latest.workingRootStatus !== 'CONFIRMED') throw new Error('Steer Worker 配置已变更，请重试任务');
