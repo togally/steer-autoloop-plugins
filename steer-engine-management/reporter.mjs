@@ -154,7 +154,10 @@ export async function runReporter({options, signal, log}) {
     const {parseRules}=await import(pathToFileURL(resolve(dirname(upstream),'../protocol/rules.ts')).href);
     const send=async(type,operationId,payload,traceId)=>{
         const now=Date.now();
-        if ((type.startsWith('WORKER_RUNTIME_CONFIG_') || type === 'WORKER_GLM_RESULT') && !client.connected) throw new Error('配置通道未连接');
+        if ((type.startsWith('WORKER_RUNTIME_CONFIG_') ||
+          ['WORKER_GLM_RESULT','WORKER_MODEL_PROVIDER_RESULT'].includes(type)) && !client.connected) {
+          throw new Error('配置通道未连接');
+        }
         await client.publishAsync(base+'up/receipt',JSON.stringify({schemaVersion:1,messageId:randomUUID(),
           type,tenant:'steer',engineId:settings.engineId,engineEpoch:settings.engineEpoch,operationId,traceId,
           createdAt:new Date(now).toISOString(),expiresAt:new Date(now+180000).toISOString(),payload}),

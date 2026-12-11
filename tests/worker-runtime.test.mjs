@@ -111,4 +111,17 @@ test('GLM 密文只应答申请该配置的 Worker，回执绑定修订和追踪
   const plain = fetchFrom('worker-b');
   live.snapshot({...snapshot,traceId:calls[2][3],payload:{...payload,workerKey:'worker-b'}});
   assert.equal(Object.hasOwn(await (await plain).json(),'glm'),false);
+
+  const model = fetchFrom('worker-a',{kind:'modelProviderFetch',provider:'minimax',publicKey:key});
+  await new Promise(resolve=>setImmediate(resolve));
+
+  const miniMaxTrace = calls[3][3];
+  const modelProvider = {revision:'2',sealedKey:'a'.repeat(512),iv:'b'.repeat(16),ciphertext:'c'.repeat(24)};
+  live.snapshot({...snapshot,traceId:miniMaxTrace,payload:{...payload,modelProvider}});
+  assert.deepEqual(await (await model).json(),{modelProvider:{...modelProvider,traceId:miniMaxTrace}});
+  const modelResult = {kind:'modelProviderResult',provider:'minimax',revision:'2',traceId:miniMaxTrace,status:'READY'};
+  assert.equal((await fetchFrom('worker-a',{...modelResult,provider:'glm'})).status,400);
+  assert.equal((await fetchFrom('worker-a',modelResult)).status,200);
+  assert.deepEqual(calls[4],['WORKER_MODEL_PROVIDER_RESULT','2',
+    {clientId:settings.clientId,workerKey:'worker-a',revision:'2',status:'READY',provider:'minimax'},miniMaxTrace]);
 });

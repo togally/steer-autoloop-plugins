@@ -5,8 +5,9 @@ export const RUNTIME_PATH = '/v1/steer/worker-runtime';
 const REVISION = /^[1-9]\d{0,18}$/;
 const TRACE = /^[a-f0-9-]{36}$/;
 const REASONS = new Set(['MISSING','DENIED','UNSUPPORTED','INVALID_PATH','ISOLATION_UNAVAILABLE']);
-const GLM_STATES = new Set(['READY','INVALID_KEY','CHECK_FAILED']);
+const MODEL_STATES = new Set(['READY','INVALID_KEY','CHECK_FAILED']);
 const PUBLIC_KEY = /^[A-Za-z0-9+/=]{1,640}$/;
+const PROVIDERS = new Set(['glm','minimax']);
 const SEALED_KEY = /^[A-Za-z0-9+/=]{512}$/;
 const DIRECTORY_RESULTS = new Set(['MISSING','DENIED','CREATED','AVAILABLE']);
 const reply = (body, status=200) => Response.json(body, {status, headers:{'cache-control':'no-store'}});
@@ -24,7 +25,7 @@ export function bindWorkerRuntime({settings, send, signal}) {
     return [...directories.values()].filter(command => command.payload.workerKey === workerKey).slice(0,8);
   }
   const connection = {
-    snapshot(workerKey, requestSignal, glmRequest) {
+    snapshot(workerKey, requestSignal, modelRequest) {
       if (signal.aborted || requestSignal.aborted || pending.size >= 256) return Promise.resolve(null);
       const traceId = randomUUID();
       return new Promise(resolve => {
@@ -37,8 +38,8 @@ export function bindWorkerRuntime({settings, send, signal}) {
         const abort = () => finish(null);
         const timer = setTimeout(abort, 8000);
         requestSignal.addEventListener('abort', abort, {once:true});
-        pending.set(traceId, {workerKey, finish, glmRequest});
-        send('WORKER_RUNTIME_CONFIG_REQUEST',null,{...identity(workerKey),...glmRequest},traceId).catch(abort);
+        pending.set(traceId, {workerKey, finish, modelRequest});
+        send('WORKER_RUNTIME_CONFIG_REQUEST',null,{...identity(workerKey),...modelRequest},traceId).catch(abort);
       });
     },
     async confirm(workerKey, result) {
@@ -51,11 +52,15 @@ export function bindWorkerRuntime({settings, send, signal}) {
         ...(reasonCode && {reasonCode})}, confirmationTraceId);
       return true;
     },
-    async glmResult(workerKey, result) {
+    async modelResult(workerKey, result) {
       const {revision,traceId,status} = result;
-      const glm = issued.get(workerKey)?.glm;
-      if (!glm || glm.revision !== revision || glm.traceId !== traceId || !GLM_STATES.has(status)) return false;
-      await send('WORKER_GLM_RESULT', revision,{...identity(workerKey),revision,status},traceId);
+      const legacy = result.kind === 'glmResult';
+      const provider = result.provider;
+      if (!legacy && !PROVIDERS.has(provider)) return false;
+      const delivered = issued.get(workerKey)?.models?.[legacy ? 'legacyGlm' : provider];
+      if (!delivered || delivered.revision !== revision || delivered.traceId !== traceId || !MODEL_STATES.has(status)) return false;
+      const type = legacy ? 'WORKER_GLM_RESULT' : 'WORKER_MODEL_PROVIDER_RESULT';
+      await send(type, revision,{...identity(workerKey),revision,status,...(!legacy && {provider})},traceId);
       return true;
     },
     async directoryResult(workerKey, result) {
@@ -86,16 +91,22 @@ export function bindWorkerRuntime({settings, send, signal}) {
     if (workerKey !== request.workerKey || typeof revision !== 'string' || !REVISION.test(revision) || revision !== message.operationId ||
         typeof workingRoot !== 'string' || !workingRoot.length || workingRoot.length > 1024 ||
         !['PENDING','CONFIRMED','FAILED'].includes(workingRootStatus) || !TRACE.test(confirmationTraceId)) return;
-    const advertised = message.payload.glm;
-    const glm = request.glmRequest && typeof advertised?.revision === 'string' &&
-      REVISION.test(advertised.revision) &&
-      (advertised.sealedKey === undefined || SEALED_KEY.test(advertised.sealedKey))
+    const provider = request.modelRequest?.modelProvider;
+    const field = provider ? 'modelProvider' : 'glm';
+    const advertised = message.payload[field];
+    const validEnvelope = advertised?.sealedKey === undefined || (SEALED_KEY.test(advertised.sealedKey) &&
+      (!provider || (/^[A-Za-z0-9+/]{16}$/.test(advertised.iv) &&
+        typeof advertised.ciphertext === 'string' && /^[A-Za-z0-9+/=]{24,5484}$/.test(advertised.ciphertext))));
+    const model = request.modelRequest && typeof advertised?.revision === 'string' &&
+      REVISION.test(advertised.revision) && validEnvelope
       ? {revision:advertised.revision,traceId:message.traceId,
-        ...(advertised.sealedKey && {sealedKey:advertised.sealedKey})} : undefined;
-    issued.set(workerKey,{...issued.get(workerKey),revision,confirmationTraceId,
-      ...(glm && {glm:{revision:glm.revision,traceId:glm.traceId}})});
+        ...(advertised.sealedKey && {sealedKey:advertised.sealedKey}),
+        ...(provider && advertised.sealedKey && {iv:advertised.iv,ciphertext:advertised.ciphertext})} : undefined;
+    const models = {...issued.get(workerKey)?.models};
+    if (model) models[provider || 'legacyGlm'] = {revision:model.revision,traceId:model.traceId};
+    issued.set(workerKey,{revision,confirmationTraceId,models});
     request.finish({workerKey, revision, workingRoot, workingRootStatus, confirmationTraceId,
-      directoryCommands:directoryRequests(workerKey),...(glm && {glm})});
+      directoryCommands:directoryRequests(workerKey),...(model && {[field]:model})});
   }
   function directory(message) {
     const {payload,operationId,traceId} = message;
@@ -143,18 +154,21 @@ export async function serveWorkerRuntime(request, whose) {
   try {
     if (request.method === 'POST') {
       const result = await smallJson(request);
-      if (result?.kind === 'glmFetch') {
-        const {publicKey,knownRevision} = result;
-        if (typeof publicKey !== 'string' || !PUBLIC_KEY.test(publicKey) ||
+      if (['glmFetch','modelProviderFetch'].includes(result?.kind)) {
+        const {publicKey,knownRevision,provider} = result;
+        const legacy = result.kind === 'glmFetch';
+        if ((!legacy && !PROVIDERS.has(provider)) || typeof publicKey !== 'string' || !PUBLIC_KEY.test(publicKey) ||
             (knownRevision !== undefined && (typeof knownRevision !== 'string' || !REVISION.test(knownRevision)))) {
-          return reply({error:'GLM 配置请求无效'},400);
+          return reply({error:'模型配置请求无效'},400);
         }
-        const snapshot = await relay.snapshot(workerKey,request.signal,{glmPublicKey:publicKey,
-          ...(knownRevision && {glmKnownRevision:knownRevision})});
-        return snapshot ? reply({glm:snapshot.glm}) : reply({error:'未取得 GLM 配置'},503);
+        const fields = legacy ? {glmPublicKey:publicKey, ...(knownRevision && {glmKnownRevision:knownRevision})}
+          : {modelProvider:provider,modelPublicKey:publicKey,...(knownRevision && {modelKnownRevision:knownRevision})};
+        const snapshot = await relay.snapshot(workerKey,request.signal,fields);
+        const field = legacy ? 'glm' : 'modelProvider';
+        return snapshot ? reply({[field]:snapshot[field]}) : reply({error:'未取得模型配置'},503);
       }
       const reported = result?.kind === 'directory' ? await relay.directoryResult(workerKey,result)
-        : result?.kind === 'glmResult' ? await relay.glmResult(workerKey,result) : await relay.confirm(workerKey,result);
+        : ['glmResult','modelProviderResult'].includes(result?.kind) ? await relay.modelResult(workerKey,result) : await relay.confirm(workerKey,result);
       if (!reported) return reply({error:'Worker 回执无效'}, 400);
       return reply({ok:true});
     }
