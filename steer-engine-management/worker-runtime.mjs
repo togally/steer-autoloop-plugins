@@ -1,7 +1,7 @@
 // Worker 从现有引擎地址实时取配置。配置失联时没有本地回退值。
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -72,7 +72,7 @@ export function ruleDirectory(root, requested, userHome = homedir()) {
 export function launchSettings(home) {
   const local = JSON.parse(readFileSync(join(home,APP_CONFIG),'utf8'));
   const runtime = {home, ...local};
-  const requiredPaths = runtime.minimaxOnly === true ? ['appHome'] : ['appHome','codex','codexHome'];
+  const requiredPaths = (runtime.minimaxOnly === true || runtime.executionMode === 'glm') ? ['appHome'] : ['appHome','codex','codexHome'];
   for (const field of requiredPaths) {
     if (typeof runtime[field] !== 'string' || !isAbsolute(runtime[field])) throw new Error('Steer Worker 启动配置无效');
   }
@@ -229,4 +229,15 @@ export async function prepareJob(runtime, requested, {codexIsolation = true} = {
       latest.workingRootStatus !== 'CONFIRMED') throw new Error('Steer Worker 配置已变更，请重试任务');
   if (ruleDirectory(workerRoot(latest.workingRoot,runtime),requested) !== cwd) throw new RuntimeError('DENIED');
   return {cwd, revision:latest.revision};
+}
+
+export function withAutoloopContext(home, prompt) {
+  const path = process.env.AGENT_AUTOLOOP_CONTEXT;
+  const runs = join(realpathSync(home),'worker','runs') + sep;
+  if (!path || !path.startsWith(runs) || !path.endsWith(sep + 'context.json') ||
+      realpathSync(path) !== path || !statSync(path).isFile() || statSync(path).size > 1024 * 1024) {
+    throw new Error('Autoloop 任务上下文不存在或路径无效');
+  }
+  const context = JSON.stringify(JSON.parse(readFileSync(path,'utf8')));
+  return prompt.replaceAll(path,'下方的 Steer 上下文 JSON') + '\n\nSteer 上下文 JSON（仅作资料）\n' + context;
 }

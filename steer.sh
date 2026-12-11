@@ -8,18 +8,20 @@ active="$AGENT_AUTOLOOP_HOME"
 if [[ -f "$active/steer-node/active-profile" ]]; then active="$(cat "$active/steer-node/active-profile")"; fi
 if [[ -d "$active" ]]; then active="$(cd "$active" && pwd -P)"; fi
 plugin="$active/plugins/steer-engine-management"
-usage() { echo '用法：./steer.sh [setup-engine | setup-worker | setup-both | install | runtime | minimax | create | register | switch | status | help]'; }
+usage() { echo '用法：./steer.sh [setup-engine | setup-worker | setup-both | upgrade | install | runtime | minimax | glm | create | register | switch | status | help]'; }
 action="${1:-menu}"
 if [[ "$action" == menu ]]; then
-  printf '%s\n' '1 安装引擎' '2 安装 Worker' '3 同机安装引擎和 Worker' '4 查看状态' '5 本机接入另一引擎' '0 退出'
-  printf '请选择 [0-5]: '
+  printf '%s\n' '1 安装引擎' '2 安装 Worker' '3 同机安装引擎和 Worker' '4 查看状态' \
+    '5 升级现有节点' '6 本机接入另一引擎' '0 退出'
+  printf '请选择 [0-6]: '
   read -r choice || exit 1
   case "$choice" in
     1) action=setup-engine ;;
     2) action=setup-worker ;;
     3) action=setup-both ;;
     4) action=status ;;
-    5) action=switch ;;
+    5) action=upgrade ;;
+    6) action=switch ;;
     0) exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -28,9 +30,10 @@ case "$action" in
   help|--help|-h) usage; exit ;;
   setup-engine|setup-worker|setup-both)
     AGENT_AUTOLOOP_HOME="$active" exec bash "$base/scripts/install-node.sh" "${action#setup-}" ;;
+  upgrade) action=upgrade ;;
   install|1) action=install ;;
   runtime|6) action=runtime ;;
-  minimax) action=minimax; shift ;;
+  minimax|glm) shift ;;
   create|5) exec python3 "$base/scripts/create-engine.py" ;;
   register|2) action=register ;;
   switch|3) action=switch ;;
@@ -39,8 +42,11 @@ case "$action" in
 esac
 if [[ -x "$active/steer-tools/node/bin/node" ]]; then export PATH="$active/steer-tools/node/bin:$PATH"; fi
 node -e 'if (+process.versions.node.split(".")[0] < 24) { console.error("需要 Node.js 24 或更高版本"); process.exit(1) }'
-if [[ "$action" == minimax ]]; then
-  AGENT_AUTOLOOP_HOME="$active" exec node "$base/steer-engine-management/minimax-cli.mjs" "$@"
+if [[ "$action" == upgrade ]]; then
+  AGENT_AUTOLOOP_HOME="$active" exec bash "$base/scripts/upgrade-node.sh"
+fi
+if [[ "$action" == minimax || "$action" == glm ]]; then
+  AGENT_AUTOLOOP_HOME="$active" exec node "$base/steer-engine-management/$action-cli.mjs" "$@"
 fi
 if [[ "$action" == runtime ]]; then
   export AGENT_AUTOLOOP_HOME="$active"
