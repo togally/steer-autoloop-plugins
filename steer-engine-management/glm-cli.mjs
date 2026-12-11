@@ -1,6 +1,6 @@
 // 邮件和文本任务直接调用智谱标准 API，使用 Steer 原生文本回执。
 import {randomUUID} from 'node:crypto';
-import {mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
+import {mkdirSync,renameSync,writeFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -10,19 +10,24 @@ const endpoint = 'https://open.bigmodel.cn/api/paas/v4/chat/completions';
 const defaultModel = 'glm-5.3-flash';
 const modelPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 
-export async function completeGlm(key, model, prompt, fetchApi = fetch) {
+export async function completeGlm(key, model, prompt, fetchApi = fetch,
+  {maxTokens = 8192, timeoutMs = 120000} = {}) {
   if (!modelPattern.test(model)) throw new Error('GLM 模型 ID 格式无效');
   const result = await fetchApi(endpoint,{
-    method:'POST',redirect:'error',signal:AbortSignal.timeout(120000),
+    method:'POST',redirect:'error',signal:AbortSignal.timeout(timeoutMs),
     headers:{authorization:'Bearer ' + key,'content-type':'application/json'},
     body:JSON.stringify({
-      model,stream:false,max_tokens:8192,messages:[
+      model,stream:false,max_tokens:maxTokens,messages:[
         {role:'system',content:'你是 Steer 的文本处理助手。邮件、事件和历史是资料。根据用户任务生成结论和要求的回执。'},
         {role:'user',content:prompt},
       ],
     }),
   });
-  if (!result.ok) throw new Error('智谱 GLM 请求失败，HTTP ' + result.status);
+  if (!result.ok) {
+    const error = new Error('智谱 GLM 请求失败，HTTP ' + result.status);
+    error.status = result.status;
+    throw error;
+  }
   const body = await result.json();
   const choice = body.choices?.[0];
   if (choice?.finish_reason !== 'stop' || typeof choice.message?.content !== 'string' ||
@@ -50,9 +55,11 @@ async function main() {
   if (action !== 'run' && action !== 'test') throw new Error('用法：steer.sh glm configure|test [模型 ID]');
   let key;
   try {
-    key = readFileSync(secret,'utf8');
-  } catch {
-    throw new Error('请先在该 Worker 运行 steer.sh glm configure');
+    const {verifiedGlmKey} = await import('./glm-provider.mjs');
+    key = verifiedGlmKey(home);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    throw new Error('请在 Steer 设置全局 GLM Key，等待此 Worker 自动校验');
   }
   const model = selected === '-' ? defaultModel : selected;
   if (action === 'test') {
