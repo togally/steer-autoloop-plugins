@@ -11,8 +11,9 @@ plugin="$active/plugins/steer-engine-management"
 usage() { echo '用法：./steer.sh [setup-engine | setup-worker | setup-both | upgrade | install | runtime | minimax | glm | create | register | switch | status | help]'; }
 action="${1:-menu}"
 if [[ "$action" == menu ]]; then
-  printf '%s\n' '1 安装引擎' '2 安装 Worker' '3 同机安装引擎和 Worker' '4 查看状态' '5 升级现有节点' '0 退出'
-  printf '请选择 [0-5]: '
+  printf '%s\n' '1 安装引擎' '2 安装 Worker' '3 同机安装引擎和 Worker' '4 查看状态' \
+    '5 升级现有节点' '6 本机接入另一引擎' '0 退出'
+  printf '请选择 [0-6]: '
   read -r choice || exit 1
   case "$choice" in
     1) action=setup-engine ;;
@@ -20,6 +21,7 @@ if [[ "$action" == menu ]]; then
     3) action=setup-both ;;
     4) action=status ;;
     5) action=upgrade ;;
+    6) action=switch ;;
     0) exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -67,7 +69,7 @@ if [[ "$action" == install ]]; then
     if [[ -d "$staging/previous" ]]; then mv "$staging/previous" "$plugin"; fi
     exit 1
   fi
-  echo '插件已安装。运行 register 完成接入，已有身份将沿用。'
+  echo '插件已安装。首次接入使用 register，本机改接另一引擎使用 switch。'
 elif [[ "$action" == status ]]; then
   if [[ -f "$plugin/worker-enroll.mjs" && -f "$active/config.json" ]] &&
      node -e 'process.exit(require(process.argv[1]).steerMqtt ? 0 : 1)' "$active/config.json"; then

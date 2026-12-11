@@ -209,6 +209,19 @@ if [[ "$role" == worker ]]; then
   fi
   node "$plugin/worker-enroll.mjs" --wait 75
 else
+  # 已登记的交互安装须明确选择。切换通过同一实例的事务入口保留失败回退能力。
+  switch_engine=false
+  if [[ -f "$active/steer-node/identity.json" && -t 0 ]]; then
+    printf '%s\n' '本机已接入引擎。请选择如何继续。' '1 保留当前引擎' '2 使用新接入码切换到另一引擎' '0 取消'
+    printf '请选择 [0-2]: '
+    read -r engine_choice || exit 1
+    case "$engine_choice" in
+      1) ;;
+      2) switch_engine=true ;;
+      0) exit 0 ;;
+      *) die '请选择 0、1 或 2。' ;;
+    esac
+  fi
   mail_ready=false
   if [[ -f "$active/steer-mail-credentials.json" && -f "$active/steer-node/activation.json" ]] && node -e '
     const config=require(process.argv[1]), receipt=require(process.argv[2]);
@@ -217,8 +230,11 @@ else
     "$active/config.json" "$active/steer-node/activation.json"; then
     mail_ready=true
   fi
-  # 重跑补齐邮箱能力。已有身份会复用，版本相同且原生配置已确认时沿用进程。
-  if [[ "$unchanged" != true || "$mail_ready" != true || "$runtime_matches" != true || ! -f "$active/steer-node/identity.json" ]] || ! native_running; then
+  # 保留当前引擎时补齐运行能力。切换命令负责停止原服务、接入、确认和失败恢复。
+  if [[ "$switch_engine" == true ]]; then
+    bash "$base/steer.sh" runtime
+    bash "$base/steer.sh" switch
+  elif [[ "$unchanged" != true || "$mail_ready" != true || "$runtime_matches" != true || ! -f "$active/steer-node/identity.json" ]] || ! native_running; then
     bash "$base/steer.sh" runtime
     bash "$base/steer.sh" register
   fi

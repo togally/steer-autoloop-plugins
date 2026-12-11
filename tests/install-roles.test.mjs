@@ -24,6 +24,21 @@ test('无参数菜单直接进入三种安装角色，并保持同一个实例�
   }
 });
 
+test('安装菜单可以直接进入同实例的引擎切换入口',t=>{
+  const dir = scratch(t);
+  const home = join(dir,'instance');
+  const plugin = join(home,'plugins','steer-engine-management');
+  mkdirSync(plugin,{recursive:true});
+  mkdirSync(join(home,'app','bin'),{recursive:true});
+  copyFileSync(new URL('../steer.sh',import.meta.url),join(dir,'steer.sh'));
+  writeFileSync(join(home,'app','bin','agent-autoloop.ts'),'');
+  writeFileSync(join(plugin,'configure.sh'),'printf "动作 %s，实例 %s\n" "$1" "$AGENT_AUTOLOOP_HOME"\n');
+  const output=execFileSync('bash',['steer.sh'],{cwd:dir,encoding:'utf8',input:'6\n',
+    env:{...process.env,AGENT_AUTOLOOP_HOME:home}});
+  assert.match(output,/本机接入另一引擎/);
+  assert.ok(output.includes(`动作 switch，实例 ${home}`));
+});
+
 test('角色初始化保留已存在的配置，纯 Worker 只等 MQTT 登记',t=>{
   const dir = scratch(t);
   const script = new URL('../scripts/init-autoloop.mjs',import.meta.url);
