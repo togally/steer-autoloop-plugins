@@ -203,8 +203,8 @@ async function processDirectoryCommands(runtime, snapshot, root) {
 
 export async function watchRuntimeConfig(home, signal, log) {
   let previous;
-  let syncGlm;
-  let lastGlmError;
+  let providers;
+  const modelErrors = new Map();
   while (!signal.aborted) {
     try {
       const runtime = launchSettings(home);
@@ -212,16 +212,25 @@ export async function watchRuntimeConfig(home, signal, log) {
       const root = await synchronize(runtime,snapshot);
       await processDirectoryCommands(runtime,snapshot,root);
       previous = undefined;
-      try {
-        if (!syncGlm) {
-          const {createGlmSynchronizer} = await import('./glm-provider.mjs');
-          syncGlm = createGlmSynchronizer(home, payload => request(home,'POST',payload));
+      if (!providers) {
+        const {createGlmSynchronizer,createModelSynchronizer} = await import('./model-provider.mjs');
+        const {hasMiniMaxRuntime,verifyMiniMaxKey} = await import('./minimax-cli.mjs');
+        const fetchConfig = payload => request(home,'POST',payload);
+        providers = [
+          {name:'智谱 GLM', available:() => true, sync:createGlmSynchronizer(home,fetchConfig)},
+          {name:'MiniMax Code', available:() => hasMiniMaxRuntime(home),
+            sync:createModelSynchronizer(home,fetchConfig,'minimax',(key,revision) => verifyMiniMaxKey(home,key,revision))},
+        ];
+      }
+      for (const {name,available,sync} of providers) {
+        if (!available()) continue;
+        try {
+          await sync();
+          modelErrors.delete(name);
+        } catch (error) {
+          if (modelErrors.get(name) !== error.message) log(name + ' 自动校验暂不可用：' + error.message);
+          modelErrors.set(name,error.message);
         }
-        await syncGlm();
-        lastGlmError = undefined;
-      } catch (error) {
-        if (lastGlmError !== error.message) log('GLM 自动校验暂不可用：' + error.message);
-        lastGlmError = error.message;
       }
     } catch (error) {
       if (error.message !== previous) log(error.message);
