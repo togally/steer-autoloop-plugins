@@ -12,7 +12,7 @@ usage() { echo '用法：./steer.sh [setup-engine | setup-worker | setup-both | 
 action="${1:-menu}"
 if [[ "$action" == menu ]]; then
   printf '%s\n' '1 安装引擎' '2 安装 Worker' '3 同机安装引擎和 Worker' '4 查看状态' \
-    '5 升级现有节点' '6 本机接入另一引擎' '0 退出'
+    '5 升级现有节点' '6 本机接入另一引擎（仅限已注册的引擎节点）' '0 退出'
   printf '请选择 [0-6]: '
   read -r choice || exit 1
   case "$choice" in
