@@ -69,3 +69,39 @@ test('已有原生身份的 Worker 登记时不能用新 ID 覆盖',async t=>{
   await assert.rejects(enrollWorker({home,code,name:'mac-local'}),/现有 Worker 身份无效或请求改名/);
   assert.equal(readFileSync(path,'utf8'),config);
 });
+
+test('Worker 改接沿用同一实例，在线确认失败时恢复原配置',async t=>{
+  const home=isolatedHome(t);
+  const file=join(home,'config.json');
+  const original={worker:{name:'mac-worker',key:'a'.repeat(43),capacity:2},
+    steerMqtt:{workerKey:'mac-worker',engineId:'42',clientId:'old'},customSetting:'keep'};
+  const raw=JSON.stringify(original);
+  writeFileSync(file,raw);
+  const connect=()=>({
+    stop(){},
+    async request(message){
+      if(message.type==='DISCOVER') return {type:'DISCOVERY',status:'READY',engines:[{engineId:'43'}]};
+      assert.equal(message.engineId,'43');
+      return {type:'ENROLLMENT',status:'COMPLETED',connection:{
+        clientId:'new-worker',username:'steer-managed-new-worker',engineId:'43',workerKey:'mac-worker',
+      }};
+    },
+  });
+  const options={home,code,replace:true,connect,choose:()=> '43'};
+  let restored=false;
+  await assert.rejects(enrollWorker({...options,activate:async()=>{throw new Error('测试在线确认超时');},
+    restart:async()=>{assert.equal(readFileSync(file,'utf8'),raw);restored=true;}
+  }),/已恢复原配置和服务/);
+  assert.equal(restored,true);
+  const done=await enrollWorker({...options,activate:async(dir,mqtt)=>{
+    assert.equal(dir,home);
+    assert.equal(mqtt.engineId,'43');
+    assert.equal(JSON.parse(readFileSync(file)).steerMqtt.engineId,'43');
+  }});
+  assert.equal(done.engineId,'43');
+  const saved=JSON.parse(readFileSync(file));
+  assert.equal(saved.worker.name,original.worker.name);
+  assert.equal(saved.worker.capacity,2);
+  assert.notEqual(saved.worker.key,original.worker.key);
+  assert.equal(saved.customSetting,'keep');
+});

@@ -195,18 +195,35 @@ fi
 if [[ "$role" == worker ]]; then
   [[ -f "$plugin/worker-enroll.mjs" ]] || die '当前安装包没有 Worker MQTT 接入入口。'
   enrolled=false
+  rejoin=false
   if [[ -f "$active/config.json" ]] && node -e 'process.exit(require(process.argv[1]).steerMqtt ? 0 : 1)' "$active/config.json"; then
     enrolled=true
+    if [[ -t 0 ]]; then
+      node "$plugin/worker-enroll.mjs" --status
+      printf '%s\n' '1 保留当前 Worker 登记' '2 用新 Worker 接入码切换引擎' '0 取消'
+      printf '请选择 [0-2]: '
+      read -r worker_choice || exit 1
+      case "$worker_choice" in
+        1) ;;
+        2) rejoin=true ;;
+        0) exit 0 ;;
+        *) die '请选择 0、1 或 2。' ;;
+      esac
+    fi
   else
     node "$plugin/worker-enroll.mjs"
     [[ -f "$active/config.json" ]] &&
       node -e 'process.exit(require(process.argv[1]).steerMqtt ? 0 : 1)' "$active/config.json" ||
       die 'Worker MQTT 接入未保存正式配置，Autoloop 服务尚未启动。'
   fi
-  if [[ "$unchanged" != true || "$enrolled" != true || "$runtime_matches" != true ]] || ! native_running; then
+  if [[ "$rejoin" == true ]]; then
+    bash "$base/steer.sh" runtime
+    node "$plugin/worker-enroll.mjs" --replace
+  elif [[ "$unchanged" != true || "$enrolled" != true || "$runtime_matches" != true ]] || ! native_running; then
     bash "$base/steer.sh" runtime
     node "$plugin/start-service.mjs"
   fi
+  echo '正在等待引擎确认 Worker 在线（最多 75 秒）…'
   node "$plugin/worker-enroll.mjs" --wait 75
 else
   # 已登记的交互安装须明确选择。切换通过同一实例的事务入口保留失败回退能力。
