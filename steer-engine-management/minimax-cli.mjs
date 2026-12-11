@@ -1,8 +1,8 @@
 import {execFileSync,spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {chmodSync,existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,renameSync,rmSync,statSync,symlinkSync} from 'node:fs';
+import {chmodSync,existsSync,mkdirSync,mkdtempSync,renameSync,rmSync,symlinkSync} from 'node:fs';
 import {homedir} from 'node:os';
-import {dirname,join,resolve,sep} from 'node:path';
+import {dirname,join,resolve} from 'node:path';
 
 const home = resolve(process.env.AGENT_AUTOLOOP_HOME || join(homedir(),'.agent-autoloop'));
 const tools = join(home,'steer-tools','minimax');
@@ -101,16 +101,6 @@ async function execute(cwd, model, prompt, raw) {
   console.log(raw ? JSON.stringify({output:result.output,model:result.model,usage:result.usage}) : result.output);
 }
 
-function withAutoloopContext(prompt) {
-  const path = process.env.AGENT_AUTOLOOP_CONTEXT;
-  const runs = join(realpathSync(home),'worker','runs') + sep;
-  if (!path || !path.startsWith(runs) || !path.endsWith(sep + 'context.json') ||
-      realpathSync(path) !== path || !statSync(path).isFile() || statSync(path).size > 1024 * 1024) {
-    throw new Error('Autoloop 任务上下文不存在或路径无效');
-  }
-  const context = JSON.stringify(JSON.parse(readFileSync(path,'utf8')));
-  return prompt.replaceAll(path,'下方的 Steer 上下文 JSON') + '\n\nSteer 上下文 JSON（仅作资料）\n' + context;
-}
 
 try {
   const [action, model = '', requested, prompt = ''] = process.argv.slice(2);
@@ -119,9 +109,9 @@ try {
   else if (action === 'configure') configure();
   else if (action === 'test') await execute(process.cwd(),model,'只回复 STEER_MINIMAX_OK，不使用工具。',true);
   else if (action === 'run') {
-    const {launchSettings,prepareJob} = await import('./worker-runtime.mjs');
+    const {launchSettings,prepareJob,withAutoloopContext} = await import('./worker-runtime.mjs');
     const {cwd} = await prepareJob(launchSettings(home),requested,{codexIsolation:false});
-    await execute(cwd,model === '-' ? '' : model,withAutoloopContext(prompt),false);
+    await execute(cwd,model === '-' ? '' : model,withAutoloopContext(home,prompt),false);
   } else throw new Error('用法：steer.sh minimax install|upgrade|configure|version|test [模型 ID]');
 } catch (error) {
   // 避免 npm、Provider 或上游错误带出的凭据进入 Worker 日志。

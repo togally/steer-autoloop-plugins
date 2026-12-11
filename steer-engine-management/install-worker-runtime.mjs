@@ -108,10 +108,11 @@ const adapter = join(home,'plugins/codex/agent.ts');
 const adapterSource = readFileSync(join(import.meta.dirname,'runtime-codex-agent.ts'),'utf8');
 if (settings.worker) {
   runtime = {appHome:app};
-  const minimaxOnly = process.env.STEER_WORKER_RUNTIME === 'minimax' ||
-    (!process.env.STEER_WORKER_RUNTIME && previous.minimaxOnly === true);
-  if (minimaxOnly) {
-    runtime.minimaxOnly = true;
+  const mode = process.env.STEER_WORKER_RUNTIME || previous.executionMode ||
+    (previous.minimaxOnly === true ? 'minimax' : 'codex');
+  if (mode === 'minimax' || mode === 'glm') {
+    runtime.executionMode = mode;
+    if (mode === 'minimax') runtime.minimaxOnly = true;
   } else {
     const codexPath = process.env.STEER_CODEX_BIN || previous.codex ||
       execFileSync('/bin/sh',['-c','command -v codex'],{encoding:'utf8'}).trim();
@@ -132,23 +133,27 @@ if (settings.worker) {
     '  command(turn: Turn): string[];\n  launchCwd?(): string;',
   ]);
   patch('worker/worker.ts',
-    [[cwdAnchor,cwdHook], cwdHook.replace('    const cwd = adapter.launchCwd?.() ?? ruleCwd;', `    const steerMinimax =
-      agent.use === "command" && agent.command?.[3] === "steer-minimax";
+    [[cwdAnchor,cwdHook,cwdHook.replace('    const cwd = adapter.launchCwd?.() ?? ruleCwd;', `    const steerMinimax = agent.use === "command" && agent.command?.[3] === "steer-minimax";
     const cwd = steerMinimax ? HOME : adapter.launchCwd?.() ?? ruleCwd;`)],
-    [['      cwd,\n      model: agent.model,','      cwd: adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,'],
+      cwdHook.replace('    const cwd = adapter.launchCwd?.() ?? ruleCwd;', `    const steerManagedCommand =
+      agent.use === "command" && ["steer-minimax","steer-glm"].includes(agent.command?.[3] ?? "");
+    const cwd = steerManagedCommand ? HOME : adapter.launchCwd?.() ?? ruleCwd;`)],
+    [['      cwd,\n      model: agent.model,','      cwd: adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,',
       '      cwd: steerMinimax || adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,'],
+      '      cwd: steerManagedCommand || adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,'],
     ['    const argv = adapter.command(turn);', `    const argv = adapter.command(turn);
     if (steerCodex) log("Codex 派单 " + JSON.stringify({
       run: entry.job.run, turn: entry.turn, agentId: agent.id, model: turn.model ?? null, effort: turn.effort ?? null
     }));`],
-    [[shellAnchor,shellHook],shellHook.replace('steerCodex','steerCodex || steerMinimax')]);
+    [[shellAnchor,shellHook,shellHook.replace('steerCodex','steerCodex || steerMinimax')],
+      shellHook.replace('steerCodex','steerCodex || steerManagedCommand')]);
   patch('host/up.ts',[
     'import path from "node:path";','import path from "node:path";\nimport { pathToFileURL } from "node:url";',
   ],[watchAnchor,watchHook],[originalWorkerLaunch,mqttWorkerLaunch]);
 }
 if (!settings.hub && !settings.worker) throw new Error('Autoloop 实例没有引擎或 Worker');
 
-for (const name of ['worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','minimax-cli.mjs','directory-operations.mjs','workers.mjs',
+for (const name of ['worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','minimax-cli.mjs','glm-cli.mjs','directory-operations.mjs','workers.mjs',
   'worker-mqtt-bridge.mjs','worker-mqtt-transport.mjs']) {
   const source = join(import.meta.dirname,name);
   const dest = join(home,'plugins','steer-engine-management',name);

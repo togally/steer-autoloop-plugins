@@ -160,15 +160,17 @@ ensure_node
 ensure_autoloop
 if [[ "$role" != engine ]]; then
   previous_runtime="$active/steer-node/worker-runtime.json"
-  if [[ -z "${STEER_WORKER_RUNTIME:-}" && -f "$previous_runtime" ]] &&
-     node -e 'process.exit(require(process.argv[1]).minimaxOnly === true ? 0 : 1)' "$previous_runtime"; then
-    export STEER_WORKER_RUNTIME=minimax
+  if [[ -z "${STEER_WORKER_RUNTIME:-}" && -f "$previous_runtime" ]]; then
+    STEER_WORKER_RUNTIME=$(node -p 'const runtime=require(process.argv[1]);
+      runtime.executionMode ?? (runtime.minimaxOnly === true ? "minimax" : "codex")' "$previous_runtime")
+    export STEER_WORKER_RUNTIME
   fi
-  if [[ "${STEER_WORKER_RUNTIME:-codex}" == minimax ]]; then
-    bash "$base/steer.sh" minimax install
-  else
-    ensure_codex
-  fi
+  case "${STEER_WORKER_RUNTIME:-codex}" in
+    minimax) bash "$base/steer.sh" minimax install ;;
+    glm) ;;
+    codex) ensure_codex ;;
+    *) die 'Worker 执行环境应为 codex、minimax 或 glm。' ;;
+  esac
 fi
 node "$base/scripts/init-autoloop.mjs" "$role"
 
@@ -184,7 +186,8 @@ runtime_matches=true
 if [[ "$role" != engine ]]; then
   runtime_matches=false
   if [[ -f "$previous_runtime" ]] && node -e '
-    const installed=require(process.argv[1]).minimaxOnly === true ? "minimax" : "codex";
+    const runtime=require(process.argv[1]);
+    const installed=runtime.executionMode ?? (runtime.minimaxOnly === true ? "minimax" : "codex");
     process.exit(installed === process.argv[2] ? 0 : 1)' "$previous_runtime" "${STEER_WORKER_RUNTIME:-codex}"; then
     runtime_matches=true
   fi

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync,spawnSync} from 'node:child_process';
-import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
@@ -58,4 +58,59 @@ test('角色初始化保留已存在的配置，纯 Worker 只等 MQTT 登记',t
     assert.equal(init('worker').status,1);
     assert.equal(readFileSync(file,'utf8'),initial);
   }
+});
+
+test('菜单升级进入当前实例，不要求重新选择角色',t=>{
+  const dir = scratch(t);
+  const active = join(dir,'active');
+  mkdirSync(join(dir,'scripts'));
+  mkdirSync(join(dir,'default','steer-node'),{recursive:true});
+  mkdirSync(active);
+  writeFileSync(join(dir,'default','steer-node','active-profile'),active);
+  copyFileSync(new URL('../steer.sh',import.meta.url),join(dir,'steer.sh'));
+  writeFileSync(join(dir,'scripts','upgrade-node.sh'),'printf "升级实例 %s\\n" "$AGENT_AUTOLOOP_HOME"\n');
+  const result = spawnSync('bash',['steer.sh'],{cwd:dir,encoding:'utf8',input:'5\n',
+    env:{...process.env,PATH:join(process.execPath,'..')+':'+process.env.PATH,
+      AGENT_AUTOLOOP_HOME:join(dir,'default')}});
+  assert.equal(result.status,0,result.stderr);
+  assert.match(result.stdout,/5 升级现有节点/);
+  assert.ok(result.stdout.includes('升级实例 '+realpathSync(active)));
+});
+
+test('升级 Worker 保留身份和规则，MiniMax 升级失败时保留原服务',t=>{
+  const dir = scratch(t);
+  const home = join(dir,'instance');
+  const tools = join(dir,'scripts');
+  const plugin = join(home,'plugins','steer-engine-management');
+  mkdirSync(tools);
+  mkdirSync(plugin,{recursive:true});
+  mkdirSync(join(home,'app','bin'),{recursive:true});
+  mkdirSync(join(home,'steer-tools','minimax','current','bin'),{recursive:true});
+  writeFileSync(join(home,'steer-tools','minimax','current','bin','mcode'),'# fixture',{mode:0o700});
+  writeFileSync(join(home,'app','bin','agent-autoloop.ts'),'');
+  const config = '{"worker":{"name":"fixture"},"steerMqtt":{"engineId":"1"}}';
+  const rules = '{"rules":[{"name":"mail-fixture"}]}';
+  writeFileSync(join(home,'config.json'),config);
+  writeFileSync(join(home,'rules.json'),rules);
+  copyFileSync(new URL('../scripts/upgrade-node.sh',import.meta.url),join(tools,'upgrade-node.sh'));
+  const log = join(dir,'commands');
+  writeFileSync(join(dir,'steer.sh'),`printf '%s\\n' "$*" >> "$TRACE"
+if [[ "$1" == minimax && "\${FAIL_UPGRADE:-}" == yes ]]; then exit 2; fi
+`);
+  for (const [file,message] of [['start-service.mjs','restart'],['worker-enroll.mjs','heartbeat']]) {
+    writeFileSync(join(plugin,file),`import {appendFileSync} from 'node:fs';
+      appendFileSync(process.env.TRACE,${JSON.stringify(message+'\n')});`);
+  }
+  const env={...process.env,PATH:join(process.execPath,'..')+':'+process.env.PATH,AGENT_AUTOLOOP_HOME:home,TRACE:log};
+  const upgrade = extra => spawnSync('bash',[join(tools,'upgrade-node.sh')],{encoding:'utf8',env:{...env,...extra}});
+  const failed = upgrade({FAIL_UPGRADE:'yes'});
+  assert.equal(failed.status,2);
+  assert.equal(readFileSync(log,'utf8'),'minimax upgrade\n');
+  assert.equal(existsSync(join(home,'steer-node','upgrade.lock')),false);
+  writeFileSync(log,'');
+  const result = upgrade({});
+  assert.equal(result.status,0,result.stderr);
+  assert.equal(readFileSync(log,'utf8'),'minimax upgrade\ninstall\nruntime\nrestart\nheartbeat\n');
+  assert.equal(readFileSync(join(home,'config.json'),'utf8'),config);
+  assert.equal(readFileSync(join(home,'rules.json'),'utf8'),rules);
 });

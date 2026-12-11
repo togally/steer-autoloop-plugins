@@ -7,6 +7,7 @@ if ! ( : </dev/tty ) 2>/dev/null; then
   exit 1
 fi
 revision=7deb6809404cd57e32e93723d092efaafb3aba25
+printf '正在获取当前正式发布的 Steer 节点工具 %s\n' "${revision:0:12}"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/steer-tools.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 curl -fsSL --retry 2 "https://codeload.github.com/togally/steer-autoloop-plugins/tar.gz/$revision" -o "$stage/tools.tar.gz"
