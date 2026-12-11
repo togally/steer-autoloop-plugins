@@ -16,6 +16,10 @@ curl -fsSL https://raw.githubusercontent.com/togally/steer-autoloop-plugins/deve
 | [邮箱分诊示例](examples/mail-triage-rule.json) | 邮件由 Steer Java 插件采集，Autoloop 匹配规则、调度 Agent，返回待办和回复草稿。 |
 | [历史来源](steer-mq-source/)和[历史通道](steer-mq-channel/) | 保留既有版本使用的适配器，当前安装流程使用 MQTT。 |
 
+## MiniMax Code
+
+用 MiniMax API Key 安装和配置独立 Worker、更新 CLI，并通过 Steer 邮件规则调用模型。详见 [MiniMax Code 操作手册](节点操作指南.md#minimax-code-worker)。
+
 ## 本地验证
 
 使用 Node.js 24 或更新版本，在仓库根目录运行：
