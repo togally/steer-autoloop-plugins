@@ -158,7 +158,18 @@ export AGENT_AUTOLOOP_HOME="$active"
 ensure_system_tools
 ensure_node
 ensure_autoloop
-if [[ "$role" != engine ]]; then ensure_codex; fi
+if [[ "$role" != engine ]]; then
+  previous_runtime="$active/steer-node/worker-runtime.json"
+  if [[ -z "${STEER_WORKER_RUNTIME:-}" && -f "$previous_runtime" ]] &&
+     node -e 'process.exit(require(process.argv[1]).minimaxOnly === true ? 0 : 1)' "$previous_runtime"; then
+    export STEER_WORKER_RUNTIME=minimax
+  fi
+  if [[ "${STEER_WORKER_RUNTIME:-codex}" == minimax ]]; then
+    bash "$base/steer.sh" minimax install
+  else
+    ensure_codex
+  fi
+fi
 node "$base/scripts/init-autoloop.mjs" "$role"
 
 plugin="$active/plugins/steer-engine-management"
@@ -169,6 +180,15 @@ if [[ -d "$plugin/node_modules" && -f "$configured" && "$(cat "$configured")" ==
   unchanged=true
 fi
 bash "$base/steer.sh" install
+runtime_matches=true
+if [[ "$role" != engine ]]; then
+  runtime_matches=false
+  if [[ -f "$previous_runtime" ]] && node -e '
+    const installed=require(process.argv[1]).minimaxOnly === true ? "minimax" : "codex";
+    process.exit(installed === process.argv[2] ? 0 : 1)' "$previous_runtime" "${STEER_WORKER_RUNTIME:-codex}"; then
+    runtime_matches=true
+  fi
+fi
 if [[ "$role" == worker ]]; then
   [[ -f "$plugin/worker-enroll.mjs" ]] || die '当前安装包没有 Worker MQTT 接入入口。'
   enrolled=false
@@ -180,7 +200,7 @@ if [[ "$role" == worker ]]; then
       node -e 'process.exit(require(process.argv[1]).steerMqtt ? 0 : 1)' "$active/config.json" ||
       die 'Worker MQTT 接入未保存正式配置，Autoloop 服务尚未启动。'
   fi
-  if [[ "$unchanged" != true || "$enrolled" != true || ! -f "$active/steer-node/worker-runtime.json" ]] || ! native_running; then
+  if [[ "$unchanged" != true || "$enrolled" != true || "$runtime_matches" != true ]] || ! native_running; then
     bash "$base/steer.sh" runtime
     node "$plugin/start-service.mjs"
   fi
@@ -195,7 +215,7 @@ else
     mail_ready=true
   fi
   # 重跑补齐邮箱能力。已有身份会复用，版本相同且原生配置已确认时沿用进程。
-  if [[ "$unchanged" != true || "$mail_ready" != true || ! -f "$active/steer-node/identity.json" ]] || ! native_running; then
+  if [[ "$unchanged" != true || "$mail_ready" != true || "$runtime_matches" != true || ! -f "$active/steer-node/identity.json" ]] || ! native_running; then
     bash "$base/steer.sh" runtime
     bash "$base/steer.sh" register
   fi
