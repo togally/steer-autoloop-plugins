@@ -203,6 +203,8 @@ async function processDirectoryCommands(runtime, snapshot, root) {
 
 export async function watchRuntimeConfig(home, signal, log) {
   let previous;
+  let syncGlm;
+  let lastGlmError;
   while (!signal.aborted) {
     try {
       const runtime = launchSettings(home);
@@ -210,6 +212,17 @@ export async function watchRuntimeConfig(home, signal, log) {
       const root = await synchronize(runtime,snapshot);
       await processDirectoryCommands(runtime,snapshot,root);
       previous = undefined;
+      try {
+        if (!syncGlm) {
+          const {createGlmSynchronizer} = await import('./glm-provider.mjs');
+          syncGlm = createGlmSynchronizer(home, payload => request(home,'POST',payload));
+        }
+        await syncGlm();
+        lastGlmError = undefined;
+      } catch (error) {
+        if (lastGlmError !== error.message) log('GLM 自动校验暂不可用：' + error.message);
+        lastGlmError = error.message;
+      }
     } catch (error) {
       if (error.message !== previous) log(error.message);
       previous = error.message;

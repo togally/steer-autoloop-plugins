@@ -78,3 +78,37 @@ test('实时配置及目录操作限定在原生密钥认证的 Worker，并核�
   assert.equal(calls[3][0],'WORKER_DIRECTORY_RESULT');
   assert.equal(calls[3][2].workerKey,'worker-b');
 });
+
+test('GLM 密文只应答申请该配置的 Worker，回执绑定修订和追踪号',async t=>{
+  const controller = new AbortController();
+  t.after(()=>controller.abort());
+  const settings = {engineId:'101',engineEpoch:'test-epoch',clientId:'engine-instance'};
+  const calls = [];
+  const live = bindWorkerRuntime({settings,signal:controller.signal,send:async (...args)=>{calls.push(args);}});
+  const fetchFrom = (worker,body) => serveWorkerRuntime(new Request('http://localhost/v1/steer/worker-runtime',{
+    method:body ? 'POST' : 'GET',headers:{authorization:'Bearer '+worker},
+    ...(body && {body:JSON.stringify(body)}),
+  }),(_,key)=>key === 'invalid' ? null : key);
+  const key = 'fixturePublicKey';
+  assert.equal((await fetchFrom('invalid',{kind:'glmFetch',publicKey:key})).status,401);
+  const pending = fetchFrom('worker-a',{kind:'glmFetch',publicKey:key});
+  await new Promise(resolve=>setImmediate(resolve));
+  const [type,,identity,traceId] = calls[0];
+  assert.equal(type,'WORKER_RUNTIME_CONFIG_REQUEST');
+  assert.deepEqual(identity,{clientId:settings.clientId,workerKey:'worker-a',glmPublicKey:key});
+  const payload = {workerKey:'worker-a',revision:'9',workingRoot:'~/steer-work',
+    workingRootStatus:'CONFIRMED',confirmationTraceId:traceId,glm:{revision:'2',sealedKey:'x'.repeat(512)}};
+  const snapshot = {type:'WORKER_RUNTIME_CONFIG_SNAPSHOT',schemaVersion:1,tenant:'steer',...settings,
+    operationId:'9',traceId,expiresAt:new Date(Date.now()+10000).toISOString(),payload};
+  live.snapshot(snapshot);
+  assert.deepEqual(await (await pending).json(),{glm:{...payload.glm,traceId}});
+  const result = {kind:'glmResult',revision:'2',traceId,status:'READY'};
+  assert.equal((await fetchFrom('worker-b',result)).status,400);
+  assert.equal((await fetchFrom('worker-a',{...result,revision:'1'})).status,400);
+  assert.equal((await fetchFrom('worker-a',result)).status,200);
+  assert.deepEqual(calls[1],['WORKER_GLM_RESULT','2',
+    {clientId:settings.clientId,workerKey:'worker-a',revision:'2',status:'READY'},traceId]);
+  const plain = fetchFrom('worker-b');
+  live.snapshot({...snapshot,traceId:calls[2][3],payload:{...payload,workerKey:'worker-b'}});
+  assert.equal(Object.hasOwn(await (await plain).json(),'glm'),false);
+});
