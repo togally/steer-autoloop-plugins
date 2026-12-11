@@ -31,9 +31,8 @@ trap 'rmdir "$lock"' EXIT
 # 安装模式由已保存的 Worker 配置决定，终端中留存的安装变量不参与升级。
 unset STEER_WORKER_RUNTIME
 printf '升级 Steer 节点（%s）%s\n' "$role" "$home"
-minimax="$home/steer-tools/minimax/current"
-if [[ "$role" != engine && ( -L "$minimax" || -x "$minimax/bin/mcode" ) ]]; then
-  bash "$base/steer.sh" minimax upgrade
+if [[ "$role" != engine ]] && ! bash "$base/steer.sh" minimax upgrade; then
+  printf '%s\n' 'MiniMax Code 暂未更新，Worker 启动后会自动重试。' >&2
 fi
 bash "$base/steer.sh" install
 bash "$base/steer.sh" runtime

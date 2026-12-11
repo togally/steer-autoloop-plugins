@@ -16,9 +16,14 @@ test('MiniMax 安装和升级先校验 CLI，失败时保留当前版本与 API 
   mkdirSync(bin);
   writeFileSync(join(bin,'npm'),`#!/bin/sh
 set -eu
+if [ "$1" = view ]; then
+  printf '"%s"\n' "$FAKE_VERSION"
+  exit 0
+fi
 shift 2
 test "$1" = --prefix
-mkdir -p "$2/bin"
+mkdir -p "$2/bin" "$2/lib/node_modules/@minimax-ai/code"
+printf '{"name":"@minimax-ai/code","version":"%s"}' "$FAKE_VERSION" > "$2/lib/node_modules/@minimax-ai/code/package.json"
 printf %s "$FAKE_VERSION" > "$2/bin/version"
 cp "${bin}/mcode" "$2/bin/mcode"
 chmod +x "$2/bin/mcode"
@@ -29,7 +34,7 @@ case "$1" in
   --version) cat "$(dirname "$0")/version" ;;
   provider)
     if [ "$2" = list ]; then
-      [ "$(cat "$(dirname "$0")/version")" != broken ]
+      [ "$(cat "$(dirname "$0")/version")" != 1.0.1 ]
       printf '{}'
     else
       [ "$MCODE_PROVIDER_API_KEY" = fixture-key ]
@@ -52,9 +57,11 @@ esac
   assert.equal(call('install',[],{FAKE_VERSION:'1.0.0'}).status,0);
   assert.equal(call('configure',[],{STEER_MINIMAX_API_KEY:'fixture-key'}).status,0);
   const first = realpathSync(installed);
-  assert.notEqual(call('upgrade',[],{FAKE_VERSION:'broken'}).status,0);
+  assert.match(call('install',[],{FAKE_VERSION:'1.0.0'}).stdout,/已是当前版本/);
   assert.equal(realpathSync(installed),first);
-  assert.equal(call('upgrade',[],{FAKE_VERSION:'1.1.0'}).status,0);
+  assert.notEqual(call('upgrade',[],{FAKE_VERSION:'1.0.1'}).status,0);
+  assert.equal(realpathSync(installed),first);
+  assert.equal(call('install',[],{FAKE_VERSION:'1.1.0'}).status,0);
   assert.notEqual(realpathSync(installed),first);
   const run = call('test',['MiniMax-New.1'],{OPENAI_API_KEY:'unrelated',STEER_MINIMAX_API_KEY:'fixture-key'});
   assert.equal(run.status,0,run.stderr);

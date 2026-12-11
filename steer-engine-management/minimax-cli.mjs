@@ -1,9 +1,10 @@
 import {execFileSync,spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {chmodSync,existsSync,mkdirSync,mkdtempSync,renameSync,rmSync,symlinkSync} from 'node:fs';
+import {chmodSync,existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,renameSync,rmdirSync,rmSync,statSync,symlinkSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+import {setTimeout as delay} from 'node:timers/promises';
 import {verifiedMiniMaxDirectory} from './model-provider.mjs';
 
 const home = resolve(process.env.AGENT_AUTOLOOP_HOME || join(homedir(),'.agent-autoloop'));
@@ -16,24 +17,82 @@ const packageName = '@minimax-ai/code';
 const binary = dir => join(dir,'bin','mcode');
 const version = dir => execFileSync(binary(dir),['--version'],{encoding:'utf8',timeout:10000}).trim();
 
-function install(upgrade) {
-  mkdirSync(tools,{recursive:true,mode:0o700});
-  if (!upgrade && existsSync(active)) {
-    console.log('MiniMax Code ' + version(active));
-    return;
+const releaseCheckInterval = 24 * 60 * 60 * 1000;
+const releaseRetryInterval = 10 * 60 * 1000;
+const releaseProbeTimeout = 30000;
+const npmInstallTimeout = 240000;
+
+function distributionVersion(directory) {
+  const manifest = join(directory,'lib','node_modules',packageName,'package.json');
+  const installed = JSON.parse(readFileSync(manifest,'utf8'));
+  if (installed.name !== packageName) throw new Error('MiniMax Code 安装包名称不符');
+  return installed.version;
+}
+
+function latestVersion() {
+  const result = execFileSync('npm',['view',packageName,'dist-tags.latest','--registry',registry,'--json'],{
+    encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:releaseProbeTimeout,
+  });
+  const target = JSON.parse(result);
+  if (typeof target !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(target)) {
+    throw new Error('MiniMax Code 官方版本格式无效');
   }
+  return target;
+}
+
+function useReleaseLock(directory) {
+  const lock = join(directory,'.release-lock');
+  try {
+    mkdirSync(lock);
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    if (Date.now() - statSync(lock).mtimeMs < releaseRetryInterval) {
+      throw new Error('MiniMax Code 已有安装或升级任务在运行');
+    }
+    // 安装与探测设有超时，超过重试周期的空锁可在进程意外退出后收回。
+    rmdirSync(lock);
+    mkdirSync(lock);
+  }
+  return () => rmdirSync(lock);
+}
+
+function install() {
+  mkdirSync(tools,{recursive:true,mode:0o700});
+  const unlock = useReleaseLock(tools);
+  try {
+    const target = latestVersion();
+    if (isCurrent(target)) {
+      console.log('MiniMax Code 已是当前版本 ' + target);
+      return;
+    }
+    activateRelease(target);
+  } finally {
+    unlock();
+  }
+}
+
+function isCurrent(target) {
+  try {
+    return distributionVersion(active) === target && Boolean(version(active));
+  } catch {
+    return false;
+  }
+}
+
+function activateRelease(target) {
   const release = mkdtempSync(join(tools,'release-'));
   const link = join(release,'.current');
   let activated = false;
   try {
     execFileSync('npm',[
       'install','--global','--prefix',release,'--registry',registry,'--ignore-scripts=false','--include=optional',
-      '--allow-scripts=@minimax-ai/code,better-sqlite3',packageName + '@latest',
-    ],{stdio:'inherit',timeout:240000});
+      '--allow-scripts=@minimax-ai/code,better-sqlite3',packageName + '@' + target,
+    ],{stdio:'inherit',timeout:npmInstallTimeout});
     const installed = version(release);
+    if (distributionVersion(release) !== target) throw new Error('MiniMax Code 下载版本不符');
     const probe = join(release,'.probe');
     execFileSync(binary(release),['provider','list','--json'],{
-      env:{...environment(),MINIMAX_DATA_DIR:probe},stdio:'pipe',timeout:30000,
+      env:{...environment(),MINIMAX_DATA_DIR:probe},stdio:'pipe',timeout:releaseProbeTimeout,
     });
     rmSync(probe,{recursive:true,force:true});
     symlinkSync(release,link,'dir');
@@ -42,6 +101,25 @@ function install(upgrade) {
     console.log('MiniMax Code ' + installed);
   } finally {
     if (!activated) rmSync(release,{recursive:true,force:true});
+  }
+}
+
+export async function maintainMiniMaxRuntime(workerHome, signal, log) {
+  while (!signal.aborted) {
+    let wait = releaseCheckInterval;
+    try {
+      const child = spawn(process.execPath,[fileURLToPath(import.meta.url),'install'],{
+        env:{...process.env,AGENT_AUTOLOOP_HOME:workerHome,PATH:[dirname(process.execPath),process.env.PATH].join(':')},
+        stdio:'ignore',signal,
+      });
+      const [code] = await once(child,'close');
+      if (code !== 0) throw new Error('安装检查失败');
+    } catch {
+      if (signal.aborted) return;
+      log('MiniMax Code 自动安装或更新未完成，10 分钟后重试。');
+      wait = releaseRetryInterval;
+    }
+    await delay(wait,undefined,{signal}).catch(() => {});
   }
 }
 
@@ -98,7 +176,7 @@ async function execute(cwd, model, prompt, raw, {
   const args = ['exec','--cwd',cwd,'--permission','smart','--output-format','json','--input','-',
     ...(raw ? ['--mode','lightweight','--timeout','45s'] : []),
     ...(model ? ['--model','minimax/' + model] : [])];
-  const child = spawn(binary(tool),args,{cwd,env:environment(directory),stdio:['pipe','pipe','ignore'],
+  const child = spawn(binary(realpathSync(tool)),args,{cwd,env:environment(directory),stdio:['pipe','pipe','ignore'],
     ...(raw && {timeout:50000})});
   child.stdin.on('error',() => {});
   child.stdin.end(prompt);
@@ -142,7 +220,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
 async function main() {
   try {
     const [action, model = '', requested, prompt = ''] = process.argv.slice(2);
-    if (action === 'install' || action === 'upgrade') install(action === 'upgrade');
+    if (action === 'install' || action === 'upgrade') install();
     else if (action === 'version') console.log(version(active));
     else if (action === 'configure') configure();
     else if (action === 'test') await execute(process.cwd(),model,'只回复 STEER_MINIMAX_OK，不使用工具。',true);

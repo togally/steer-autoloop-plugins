@@ -205,6 +205,8 @@ export async function watchRuntimeConfig(home, signal, log) {
   let previous;
   let providers;
   const modelErrors = new Map();
+  const {hasMiniMaxRuntime,maintainMiniMaxRuntime,verifyMiniMaxKey} = await import('./minimax-cli.mjs');
+  void maintainMiniMaxRuntime(home,signal,log);
   while (!signal.aborted) {
     try {
       const runtime = launchSettings(home);
@@ -214,7 +216,6 @@ export async function watchRuntimeConfig(home, signal, log) {
       previous = undefined;
       if (!providers) {
         const {createGlmSynchronizer,createModelSynchronizer} = await import('./model-provider.mjs');
-        const {hasMiniMaxRuntime,verifyMiniMaxKey} = await import('./minimax-cli.mjs');
         const fetchConfig = payload => request(home,'POST',payload);
         providers = [
           {name:'智谱 GLM', available:() => true, sync:createGlmSynchronizer(home,fetchConfig)},
