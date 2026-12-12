@@ -1,3 +1,4 @@
+import {createRequire} from 'node:module';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -58,9 +59,19 @@ test('旧版 MiniMax 双行接线可以升级，重跑结果一致',t=>{
     env:{...process.env,HOME:home,AGENT_AUTOLOOP_HOME:home,STEER_AUTOLOOP_APP_HOME:join(home,'app')}});
   run();
   const updated=readFileSync(worker,'utf8');
-  assert.match(updated,/steerManagedCommand/);
-  assert.match(updated,/steer-glm/);
-  assert.equal(updated.match(/Codex 派单/g).length,1);
+  assert.doesNotMatch(updated,/codex|steer-glm|steer-minimax/i);
+  assert.equal(updated.match(/if \(policy.logPrefix\)/g).length,1);
+  assert.match(updated,/policy.direct/);
+  const policy = createRequire(import.meta.url)(join(home,'plugins/steer-engine-management/worker-launch.cjs'));
+  assert.throws(()=>policy({use:'codex'}, {}, true),/隔离运行器/);
+  assert.deepEqual(policy({use:'codex'}, {launchCwd:()=>home}, true),
+    {managed:false,direct:true,logPrefix:'Codex 派单 '});
+  for (const name of ['steer-minimax','steer-glm']) {
+    assert.deepEqual(policy({use:'command',command:['a','b','c',name]}, {}, true),
+      {managed:true,direct:true,logPrefix:null});
+  }
+  assert.deepEqual(policy({use:'command',command:['a','b','c','other']}, {}, true),
+    {managed:false,direct:false,logPrefix:null});
   run();
   assert.equal(readFileSync(worker,'utf8'),updated);
 });
