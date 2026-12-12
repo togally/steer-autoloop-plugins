@@ -179,6 +179,24 @@ try {
     assert.deepEqual(JSON.parse(stdout),{workerKey:'worker-a',engineId:settings.engineId,transport:'mqtt',authenticated:true});
   }
   await restartWorker();
+  const codexFixture = join(workerHome,'codex-fixture');
+  writeFileSync(codexFixture,`#!/bin/sh
+case " $* " in
+  *" -m gpt-5.6-luna "*)
+    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"STEER_MODEL_OK"}}' '{"type":"turn.completed"}'
+    ;;
+  *)
+    printf '%s\n' '{"type":"error","message":"model_not_found"}'
+    exit 1
+    ;;
+esac
+`,{mode:0o700});
+  writeFileSync(join(workerHome,'steer-node/worker-runtime.json'),JSON.stringify({
+    appHome:app,codex:codexFixture,codexHome:workerHome,
+  }));
+  assert.equal(await hub.checkCodex('worker-a',{model:'gpt-5.6-luna',effort:'medium'}),'OK');
+  assert.equal(await hub.checkCodex('worker-a',{model:'gpt-6.1-terra',effort:'medium'}),'CODEX_MODEL_UNAVAILABLE');
+  assert.equal(await hub.checkCodex('unknown-worker',{model:'gpt-5.6-luna'}),'CODEX_CHECK_UNAVAILABLE');
   const descriptor = join(workerHome,'steer-node','worker-mqtt-loopback.json');
   const current = JSON.parse(readFileSync(descriptor,'utf8'));
   writeFileSync(descriptor,JSON.stringify({...current,engineId:'992'}));

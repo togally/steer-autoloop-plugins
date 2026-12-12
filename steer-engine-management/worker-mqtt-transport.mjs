@@ -54,7 +54,7 @@ export async function publishPacket(client, topic, message, expiry) {
   await client.publishAsync(topic,json,{qos:1,retain:false,properties:{messageExpiryInterval:expiry}});
 }
 
-export function requestClient(connection, topics, {signal,log = () => {}} = {}) {
+export function requestClient(connection, topics, {signal,log = () => {},onCommand} = {}) {
   const client = mqttClient(connection);
   let ready = false;
   const pending = new Map();
@@ -73,7 +73,17 @@ export function requestClient(connection, topics, {signal,log = () => {}} = {}) 
   client.on('message',(topic,bytes,packet)=>{
     if (topic !== topics.down) return;
     const message = decoded(packet,bytes);
-    if (message) pending.get(message.requestId)?.finish(message);
+    if (!message) return;
+    if (message.type === 'CODEX_MODEL_CHECK' && onCommand && ready) {
+      onCommand(message).then(result => {
+        if (result && Date.parse(message.expiresAt) > Date.now()) {
+          return publishPacket(client,topics.up,{schemaVersion:1,type:'CODEX_MODEL_CHECK_RESULT',
+            requestId:message.requestId,result},15);
+        }
+      }).catch(error => log(error.code || error.name));
+      return;
+    }
+    pending.get(message.requestId)?.finish(message);
   });
   const stop = () => {disconnected(); client.end(true);};
   if (signal?.aborted) stop();

@@ -168,7 +168,7 @@ export function materialize(bytes, bindings, previousNames, parse, agent, polici
   const content = JSON.stringify({ ...original, sources, rules }, null, 2) + '\n';
   return { content, parsed: parse(content), names: [...names] };
 }
-export function releaseHandler({ home, settings, options, parse, engineVersion, send, signal }) {
+export function releaseHandler({ home, settings, options, parse, engineVersion, send, signal, checkCodex }) {
   const database = join(home, 'hub.db'),
     file = resolve(process.env.AGENT_AUTOLOOP_RULES || join(home, 'rules.json')),
     dir = join(home, 'steer-node');
@@ -194,6 +194,9 @@ export function releaseHandler({ home, settings, options, parse, engineVersion, 
   const allowedErrors = new Set([
     'AGENT_MISMATCH',
     'AGENT_POLICY_UNAVAILABLE',
+    'CODEX_MODEL_UNAVAILABLE',
+    'CODEX_UPGRADE_FAILED',
+    'CODEX_CHECK_UNAVAILABLE',
     'AGENT_REFERENCED',
     'NO_CONFIGURATION_CHANGE',
     'BASELINE_MISMATCH',
@@ -298,6 +301,11 @@ export function releaseHandler({ home, settings, options, parse, engineVersion, 
         });
         if (agent) {
           check(!isDeepStrictEqual(JSON.parse(before), JSON.parse(content)), 'NO_CONFIGURATION_CHANGE');
+          if (!agent.retire && agent.implementation === 'codex') {
+            const {model,effort} = JSON.parse(content).agents[agent.agentKey];
+            const result = await checkCodex?.(agent.workerKey,{model,effort}) ?? 'CODEX_CHECK_UNAVAILABLE';
+            check(result === 'OK',result);
+          }
         }
         state.pending = { id, hash: p.candidateHash, before: p.baseHash, content, names, bindings,
           managedAgentKey:agent?.agentKey, retireAgent:agent?.retire === true };
