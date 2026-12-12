@@ -11,6 +11,16 @@ const LOCAL_STATE = 'steer-node/worker-mqtt-loopback.json';
 const reply = (res,status,body) => res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'})
   .end(JSON.stringify(body));
 
+// 引擎按调度组提供 open，里面可能有别的邮件甚至未送达的提醒。
+// 单封新信独立分诊，续办、定时和混合任务仍使用引擎的完整上下文。
+export function isolateMailTriage(context) {
+  if (context?.events?.length !== 1 || context.answers?.length || context.timers?.length) return;
+  const [event] = context.events;
+  if (event.source === 'steer-mail' && event.type === 'mail.received') {
+    context.open = [];
+  }
+}
+
 export function currentWorkerBridge(home, workerKey, engineId) {
   try {
     const {origin,key,engineId:target,pid} = JSON.parse(readFileSync(join(home,LOCAL_STATE),'utf8'));
@@ -96,7 +106,10 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     if (cancel.signal.aborted) return;
     if (answer?.type !== 'WORKER_RPC_RESULT' || !Number.isInteger(answer.status) ||
         answer.status < 200 || answer.status > 599) return reply(res,503,{error:'Worker MQTT 通道未就绪'});
-    if (kind === 'work' && answer.status === 200) authenticated();
+    if (kind === 'work' && answer.status === 200) {
+      authenticated();
+      isolateMailTriage(answer.payload?.job?.context);
+    }
     reply(res,answer.status,answer.payload);
   });
   const stop = () => {
