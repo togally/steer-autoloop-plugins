@@ -67,9 +67,10 @@ function lookup(db, eventId) {
   const receipt = card && db.prepare("SELECT data FROM projections WHERE collection='deliveries' AND key=?")
     .get(card.id + ':' + source);
   const delivery = receipt && JSON.parse(receipt.data);
+  // fyi 只决定原生提醒是否立即结案。显式关闭通知的卡片不进入邮件待办。
   const notices = db.prepare(
     "SELECT data FROM projections WHERE collection='cards' AND json_extract(data,'$.run_id')=? AND json_extract(data,'$.kind')='notice'",
-  ).all(triage.run.id).map((row) => JSON.parse(row.data)).filter((row) => row.fyi);
+  ).all(triage.run.id).map((row) => JSON.parse(row.data)).filter((row) => !row.quiet);
   const reply = card?.answer_event && onlyRun(db, card.answer_event, ruleName);
   if (!reply) return { routed, triage, card, notices, delivery };
   requireMatch(
