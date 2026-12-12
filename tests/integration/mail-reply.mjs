@@ -127,6 +127,7 @@ try {
   await call('/v1/runs/' + first.run + '/result', first.token, {
     outcome: 'done',
     summary: '需要回复',
+    notice: [{title: '收到交付邮件', text: '本次来信还需要确认是否起草回复。'}],
     ask: [
       {
         title: '交付安排',
@@ -267,10 +268,14 @@ try {
   writeFileSync(rulesPath,JSON.stringify({...prepared,rules:[notificationRule]}));
   assert.deepEqual(runtime.reloadRules(),{});
   const notifications = [];
-  for (const title of ['验收归档','物流更新']) {
+  for (const [title, flags] of [
+    ['验收归档', { fyi: true }],
+    ['物流更新', { fyi: true }],
+    ['确认活动时间地点', {}],
+  ]) {
     const notice = await receive(title,'虚构通知内容');
     await call('/v1/runs/' + notice.job.run + '/result', notice.job.token, {
-      outcome:'done',summary:'仅通知',notice:[{title,text:'虚构通知内容',fyi:true}],
+      outcome:'done',summary:title,notice:[{title,text:'虚构通知内容',...flags}],
     });
     notifications.push(notice);
   }
@@ -289,6 +294,17 @@ try {
     assert.deepEqual(messages.at(-1),notification);
   }
   assert.equal(runtime.db.prepare('SELECT count(*) AS count FROM facts').get().count,beforeReplay);
+
+  writeFileSync(rulesPath,JSON.stringify({...prepared,rules:[{...notificationRule,tell:'never'}]}));
+  assert.deepEqual(runtime.reloadRules(),{});
+  const quiet = await receive('静默提醒','虚构通知内容');
+  await call('/v1/runs/' + quiet.job.run + '/result',quiet.job.token,{
+    outcome:'done',notice:[{title:'静默提醒',text:'虚构通知内容'}],
+  });
+  await handle(quiet.event,'down/event');
+  assert.equal(messages.at(-1).type,'MAIL_IGNORED');
+  writeFileSync(rulesPath,JSON.stringify({...prepared,rules:[notificationRule]}));
+  assert.deepEqual(runtime.reloadRules(),{});
 
   const needsChannel = await receive('待办通道缺失','虚构待办内容');
   await call('/v1/runs/' + needsChannel.job.run + '/result',needsChannel.job.token,{
