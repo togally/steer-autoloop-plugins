@@ -4,6 +4,7 @@ import {mkdtempSync,mkdirSync,realpathSync,rmSync,symlinkSync} from 'node:fs';
 import {homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {bindWorkerRuntime,serveWorkerRuntime} from '../steer-engine-management/worker-runtime-relay.mjs';
+import {isolateMailTriage} from '../steer-engine-management/worker-mqtt-bridge.mjs';
 import {ruleDirectory,workerRoot} from '../steer-engine-management/worker-runtime.mjs';
 
 test('规则使用当次根目录，历史绝对路径保持原义，目录越界和软链接被拒绝',t=>{
@@ -124,4 +125,21 @@ test('GLM 密文只应答申请该配置的 Worker，回执绑定修订和追踪
   assert.equal((await fetchFrom('worker-a',modelResult)).status,200);
   assert.deepEqual(calls[4],['WORKER_MODEL_PROVIDER_RESULT','2',
     {clientId:settings.clientId,workerKey:'worker-a',revision:'2',status:'READY',provider:'minimax'},miniMaxTrace]);
+});
+
+test('单封邮件分诊隔离其他未结卡片，续办和其他来源保留原上下文',()=>{
+  const mail = {source:'steer-mail',type:'mail.received'};
+  const open = [{card:4,title:'另一封信的提醒'}];
+  const context = {events:[mail],open,answers:[],timers:[]};
+  isolateMailTriage(context);
+  assert.deepEqual(context.open,[]);
+  assert.deepEqual(context.events,[mail]);
+  for (const fields of [
+    {events:[mail,mail]}, {answers:[{card:4}]}, {timers:[{key:'due'}]},
+    {events:[{...mail,source:'other'}]}, {events:[{...mail,type:'mail.reply.drafted'}]},
+  ]) {
+    const job = {...context,open,...fields};
+    isolateMailTriage(job);
+    assert.equal(job.open,open);
+  }
 });
