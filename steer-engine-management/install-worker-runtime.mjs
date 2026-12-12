@@ -140,25 +140,37 @@ if (settings.worker) {
     '  command(turn: Turn): string[];',
     '  command(turn: Turn): string[];\n  launchCwd?(): string;',
   ]);
-  patch('worker/worker.ts',
-    [[cwdAnchor,cwdHook,cwdHook.replace(basicCwd,minimaxCwd),cwdHook.replace(basicCwd,wrappedMinimaxCwd)],
-      cwdHook.replace(basicCwd,managedCwd)],
-    [['      cwd,\n      model: agent.model,','      cwd: adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,',
-      '      cwd: steerMinimax || adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,'],
-      '      cwd: steerManagedCommand || adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,'],
-    ['    const argv = adapter.command(turn);', `    const argv = adapter.command(turn);
+  // Accept both stock workers and previously installed versions without removing isolation checks.
+  const priorDispatch = `    const argv = adapter.command(turn);
     if (steerCodex) log("Codex 派单 " + JSON.stringify({
       run: entry.job.run, turn: entry.turn, agentId: agent.id, model: turn.model ?? null, effort: turn.effort ?? null
-    }));`],
-    [[shellAnchor,shellHook,shellHook.replace('steerCodex','steerCodex || steerMinimax')],
-      shellHook.replace('steerCodex','steerCodex || steerManagedCommand')]);
+    }));`;
+  const policyCwd = `    const loadPolicy = process.getBuiltinModule("module").createRequire(import.meta.url);
+    const policyFile = path.join(HOME, "plugins/steer-engine-management/worker-launch.cjs");
+    const installed = existsSync(path.join(HOME, "steer-node/worker-runtime.json"));
+    const policy = installed || existsSync(policyFile)
+      ? loadPolicy(policyFile)(agent, adapter, installed)
+      : { managed: false, direct: false, logPrefix: null };
+    const ruleCwd = rule.cwd.replace(/^~(?=[/\\\\])/, homedir());
+    const cwd = policy.managed ? HOME : adapter.launchCwd?.() ?? ruleCwd;`;
+  const originalDispatch = '    const argv = adapter.command(turn);';
+  const workerText = readFileSync(join(app,'worker/worker.ts'),'utf8');
+  patch('worker/worker.ts',
+    [[cwdAnchor,cwdHook,...[minimaxCwd,wrappedMinimaxCwd,managedCwd].map(v=>cwdHook.replace(basicCwd,v))],policyCwd],
+    [['      cwd,\n      model: agent.model,','      cwd: adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,',
+      '      cwd: steerMinimax || adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,',
+      '      cwd: steerManagedCommand || adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,'],
+      '      cwd: policy.managed || adapter.launchCwd ? rule.cwd : cwd,\n      model: agent.model,'],
+    [workerText.includes(priorDispatch) ? priorDispatch : originalDispatch,priorDispatch.replace('if (steerCodex) log("Codex 派单 "', 'if (policy.logPrefix) log(policy.logPrefix')],
+    [[shellAnchor,shellHook,shellHook.replace('steerCodex','steerCodex || steerMinimax'),
+      shellHook.replace('steerCodex','steerCodex || steerManagedCommand')],shellHook.replace('steerCodex','policy.direct')]);
   patch('host/up.ts',[
     'import path from "node:path";','import path from "node:path";\nimport { pathToFileURL } from "node:url";',
   ],[watchAnchor,watchHook],[originalWorkerLaunch,mqttWorkerLaunch]);
 }
 if (!settings.hub && !settings.worker) throw new Error('Autoloop 实例没有引擎或 Worker');
 
-for (const name of ['worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','minimax-cli.mjs','glm-cli.mjs','glm-provider.mjs','model-provider.mjs','directory-operations.mjs','workers.mjs',
+for (const name of ['worker-launch.cjs','worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','minimax-cli.mjs','glm-cli.mjs','glm-provider.mjs','model-provider.mjs','directory-operations.mjs','workers.mjs',
   'worker-mqtt-bridge.mjs','worker-mqtt-transport.mjs']) {
   const source = join(import.meta.dirname,name);
   const dest = join(home,'plugins','steer-engine-management',name);
