@@ -266,6 +266,7 @@ try {
   native.execute('ingest',[developmentSource,{id:'steer-883',type:next.type,subject:next.subject,summary:'复核',detail:'steer-rd/1'}]);
   const req=runtimeEnvelope('GET',workPath.replace('worker-a-stable','worker-b-verify'));
   req.packet.developmentVersion=1;
+  req.packet.agentDefaultsVersion=1;
   const claimB=await b.request(req.packet);
   const checkJob=claimB.payload.job;
   assert.equal(checkJob.development.task,task);
