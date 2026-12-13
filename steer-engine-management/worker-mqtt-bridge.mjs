@@ -1,6 +1,7 @@
+import {DeliveryError} from './development-github.mjs';
 import {upload,download} from './development-bundle.mjs';
 // 本机原生 Autoloop Worker 仍用原生协议。跨机请求只能由本 Worker MQTT 连接发出。
-import {prepareDevelopment,prove} from './development-work.mjs';
+import {prepareDevelopment,prove,deliver} from './development-work.mjs';
 import {createServer} from 'node:http';
 import {randomUUID,timingSafeEqual} from 'node:crypto';
 import {once} from 'node:events';
@@ -105,17 +106,27 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     const cancel = new AbortController();
     res.once('close',()=>cancel.abort());
     const {packet,timeout} = runtimeEnvelope(req.method,req.url,{payload,...(kind === 'run' && {token})});
-    if(kind==='work')packet.developmentVersion=1;
+    if(kind==='work'){packet.developmentVersion=1;packet.githubVersion=1;}
     const run=Number(req.url.split('/')[3]);
     if(kind==='run'&&req.url.endsWith('/result')&&scopes.has(run)&&payload?.outcome==='done'){
       try{
-        const proof=prove(scopes.get(run),payload.summary);
+        const scope=scopes.get(run);
+        if (scope.token!==token) return reply(res,401,{error:'运行凭证不匹配'});
+        const proof=scope.input.githubDelivery ?
+          await (scope.delivery??=deliver(scope,payload.summary,
+            transfer=>upload(rpc,{run,token},cancel.signal,transfer),cancel.signal)) : prove(scope,payload.summary);
         if(proof?.transfer){
           await upload(rpc,{run,token},cancel.signal,proof.transfer);
           delete proof.transfer;
         }
         packet.proof=proof;
-      }catch{/* 无可核验产物时保留原生摘要 */}
+      }catch(error){
+        if(scopes.get(run)?.input.githubDelivery) {
+          packet.payload={outcome:'failed',error:error instanceof DeliveryError ?
+            error.message.slice(0,480):'GitHub 交付校验失败，请核对成果清单、分支和权限'};
+        }
+      }
+      packet.expiresAt=new Date(Date.now()+timeout).toISOString();
     }
     const answer = await rpc.request(packet,{timeout,signal:cancel.signal});
     if (cancel.signal.aborted) return;
@@ -128,10 +139,10 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
       if(job?.development){
         try{
           await download(rpc,job,cancel.signal);
-          scopes.set(job.run,await prepareDevelopment(home,job));
-        }catch{
+          scopes.set(job.run,{...await prepareDevelopment(home,job),token:job.token});
+        }catch(error){
           const failure=runtimeEnvelope('POST','/v1/runs/'+job.run+'/result',
-            {token:job.token,payload:{outcome:'failed',error:'核对已确认工作目录、基准分支与 Skill 安装后重试'}});
+            {token:job.token,payload:{outcome:'failed',error:error instanceof DeliveryError?error.message:'核对已确认工作目录、基准分支与 Skill 安装后重试'}});
           await rpc.request(failure.packet,{timeout:failure.timeout,signal:cancel.signal});
           answer.payload.job=null;
         }

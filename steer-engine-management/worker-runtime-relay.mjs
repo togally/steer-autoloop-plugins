@@ -106,7 +106,8 @@ export function bindWorkerRuntime({settings, send, signal}) {
     if (model) models[provider || 'legacyGlm'] = {revision:model.revision,traceId:model.traceId};
     issued.set(workerKey,{revision,confirmationTraceId,models});
     request.finish({workerKey, revision, workingRoot, workingRootStatus, confirmationTraceId,
-      directoryCommands:directoryRequests(workerKey),...(model && {[field]:model})});
+      directoryCommands:directoryRequests(workerKey),
+      ...(request.modelRequest?.skillProbe && message.payload.skillScope && {skillScope:message.payload.skillScope}),...(model && {[field]:model})});
   }
   function directory(message) {
     const {payload,operationId,traceId} = message;
@@ -130,7 +131,7 @@ async function smallJson(request) {
   const chunks = [];
   let size = 0;
   try {
-    while (size <= 4096) {
+    while (size <= 192 * 1024) {
       const {done,value} = await stream.read();
       if (done) return JSON.parse(Buffer.concat(chunks).toString('utf8'));
       size += value.byteLength;
@@ -154,6 +155,12 @@ export async function serveWorkerRuntime(request, whose) {
   try {
     if (request.method === 'POST') {
       const result = await smallJson(request);
+      if (result?.kind === 'skillProbe') {
+        const snapshot = await relay.snapshot(workerKey,request.signal,
+          {skillProbe:true, ...(result.inventory && {skillInventory:result.inventory})});
+        return snapshot ? reply({revision:snapshot.revision,trace:snapshot.confirmationTraceId,
+          scope:snapshot.skillScope}) : reply({error:'未取得 Skill 目录'},503);
+      }
       if (['glmFetch','modelProviderFetch'].includes(result?.kind)) {
         const {publicKey,knownRevision,provider} = result;
         const legacy = result.kind === 'glmFetch';

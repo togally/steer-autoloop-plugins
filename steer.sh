@@ -8,7 +8,7 @@ active="$AGENT_AUTOLOOP_HOME"
 if [[ -f "$active/steer-node/active-profile" ]]; then active="$(cat "$active/steer-node/active-profile")"; fi
 if [[ -d "$active" ]]; then active="$(cd "$active" && pwd -P)"; fi
 plugin="$active/plugins/steer-engine-management"
-usage() { echo '用法：./steer.sh [setup-engine | setup-worker | setup-both | upgrade | install | runtime | minimax | glm | create | register | switch | status | help]'; }
+usage() { echo '用法：./steer.sh [setup-engine | setup-worker | setup-both | upgrade | install | runtime | github | minimax | glm | create | register | switch | status | help]'; }
 action="${1:-menu}"
 if [[ "$action" == menu ]]; then
   printf '%s\n' '1 安装引擎' '2 安装 Worker' '3 同机安装引擎和 Worker' '4 查看状态' \
@@ -28,6 +28,20 @@ if [[ "$action" == menu ]]; then
 fi
 case "$action" in
   help|--help|-h) usage; exit ;;
+  github)
+    [[ -d "$active/steer-node" ]] || { echo '请先安装 Worker。' >&2; exit 1; }
+    unset GH_TOKEN GITHUB_TOKEN
+    case "${2:-gh}" in
+      gh)
+        command -v gh >/dev/null || { echo '请安装 GitHub CLI 或选择 github ssh。' >&2; exit 1; }
+        if ! gh api --hostname github.com user --jq .login >/dev/null 2>&1; then
+          gh auth login --hostname github.com --web --git-protocol https
+        fi ;;
+      ssh) ;;
+      status) exec node "$base/steer-engine-management/github-account.mjs" "$active" ;;
+      *) echo '用法 ./steer.sh github [gh | ssh | status]' >&2; exit 2 ;;
+    esac
+    exec node "$base/steer-engine-management/github-account.mjs" "$active" "${2:-gh}" ;;
   setup-engine|setup-worker|setup-both)
     AGENT_AUTOLOOP_HOME="$active" exec bash "$base/scripts/install-node.sh" "${action#setup-}" ;;
   upgrade) action=upgrade ;;

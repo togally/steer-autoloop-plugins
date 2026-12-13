@@ -6,7 +6,7 @@ import {codexEnvironment,launchSettings,permissionArg,prepareJob} from './worker
 
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
 const SESSION = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
-const EFFORT = new Set(['none','minimal','low','medium','high','xhigh','max','ultra']);
+const EFFORT = new Set(['none','minimal','low','medium','high','xhigh','max','ultra','persistent']);
 const TIER = new Set(['default','auto','flex','priority']);
 const START_PROMPT = [
   '你是 Steer 调度的 Codex Worker。以本轮工作目录为业务文件边界，只在其中读写。系统默认只读文件仅供运行环境使用。',

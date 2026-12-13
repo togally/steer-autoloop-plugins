@@ -1,3 +1,4 @@
+import {checkout, instructions, planPush, publish, DeliveryError} from './development-github.mjs';
 import {writeLedger} from './development-ledger.mjs';
 import {pack} from './development-bundle.mjs';
 // 研发任务只可使用已确认的规则目录，任务输入不能直接指定本机绝对路径。
@@ -21,7 +22,7 @@ function directory(base,key){
   return path;
 }
 
-// 仅本地仓库可作为已授权代码基准。不得根据任务文字下载仓库或改动共享规则。
+// 只有平台冻结的显式授权才进入多仓交付。任务文字不能指定 Git 目标。
 export function isolate(base,job){
   const input=job.development;
   if(!safeId.test(input.task)||!Number.isSafeInteger(input.step)||input.step<0||!Number.isSafeInteger(input.attempt)
@@ -30,13 +31,19 @@ export function isolate(base,job){
   const skill=input.config.skill;
   let skillHash='';
   if(skill){
-    if(!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$/.test(skill))throw Error('Skill 标识不正确');
+    if(!/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$/.test(skill))throw Error('Skill 标识不正确');
     const path=join(base,'.agents','skills',skill,'SKILL.md');
-    skillHash=hash(file(path,512000));
+    try {
+      const entry=file(path,512000);
+      if (!entry.trim()) throw Error('空入口');
+      skillHash=hash(entry);
+    } catch {
+      throw new DeliveryError('目标规则目录缺少可读的 Skill 入口 '+skill+'，请在 Skill 管理核对');
+    }
   }
   let cwd=task,commit;
   const repo=join(base,'.git');
-  if(existsSync(repo)){
+  if(!input.githubDelivery && existsSync(repo)){
     cwd=join(task,'checkout');
     if(!existsSync(cwd)){
       const branch=input.branch;
@@ -48,7 +55,7 @@ export function isolate(base,job){
     }
     if(realpathSync(cwd)!==cwd)throw Error('任务工作区无效');
     commit=execFileSync('git',['-C',cwd,'rev-parse','HEAD'],{encoding:'utf8',timeout:5000}).trim();
-  }else if(input.config.type==='rd.develop'&&input.repo){
+  }else if(!input.githubDelivery && input.config.type==='rd.develop'&&input.repo){
     throw Error('规则目录不是已登记的代码仓库');
   }
   // 跨 Worker 只接收前一步明确打包、经过摘要复核的文件。落盘为独立只读副本，原项目文件不被覆盖。
@@ -94,15 +101,15 @@ export function isolate(base,job){
 }
 
 // 独立重读每份成果。校验失败只失去自动交接资格，保留原生回执供本人核对。
-const permitted=name=>typeof name==='string'&&/^[\p{L}\p{N}_-][\p{L}\p{N}._ /-]*\.(?:md|txt|json|html|css|java|ts|jsx|js|mjs|tsx|sql|xml|png|jpg|jpeg|webp|svg|woff2)$/u.test(name)&&
+const permitted=name=>typeof name==='string'&&/^[\p{L}\p{N}_-][\p{L}\p{N}._ /-]*\.(?:md|txt|json|html|css|java|ts|jsx|js|mjs|tsx|sql|xml|go|py|rs|swift|kt|kts|vue|scss|sh|rb|c|cpp|h|yml|yaml|toml|properties|gradle|png|jpg|jpeg|webp|svg|woff2)$/u.test(name)&&
   !name.includes('..')&&!name.includes('/.')&&!name.includes('//');
-export function prove(scope,summary){
+const sensitive=/(?:Bearer\s+|PRIVATE KEY|(?:password|secret|api[_-]?key)\s*[=:]|\/Users\/|\/home\/|sk-[a-zA-Z0-9]{10})/i;
+function snapshot(scope,summary){
   const manifest=JSON.parse(file(join(scope.cwd,scope.name),65536));
   if(manifest.event!==scope.event||manifest.task!==scope.task||typeof manifest.evidence!=='string'||
       manifest.evidence.trim().length<8||!Array.isArray(manifest.files)||!manifest.files.length||manifest.files.length>160)return;
   const files=[],names=new Set();
   let size=0;
-  const sensitive=/(?:Bearer\s+|PRIVATE KEY|(?:password|secret|api[_-]?key)\s*[=:]|\/Users\/|\/home\/|sk-[a-zA-Z0-9]{10})/i;
   for(const entry of manifest.files){
     if(!permitted(entry.name)||entry.name===scope.name||names.has(entry.name))return;
     names.add(entry.name);
@@ -122,20 +129,54 @@ export function prove(scope,summary){
     if(hash(file(dest,12*1024*1024,true))!==entry.sha256)throw Error('送审快照已变化');
   }
   const ledgerHash=writeLedger(scope,files);
-  const result={summary,evidence:manifest.evidence,files,skillHash:scope.skillHash,base:scope.base,ledgerHash};
+  return {summary,githubLogin:scope.githubLogin,evidence:manifest.evidence,files,skillHash:scope.skillHash,base:scope.base,ledgerHash};
+}
+
+export function prove(scope,summary){
+  const data=snapshot(scope,summary);
+  return data && receipt(scope,data);
+}
+
+function receipt(scope,data,github){
+  const {summary,files}=data;
+  const result={...data,github};
   let output=JSON.stringify(result),transfer;
   if(output.length>6000||Buffer.byteLength(output)>13000||files.some(f=>f.binary)){
     transfer=pack(files);
     result.bundle={id:transfer.id,parts:transfer.parts,event:scope.event,count:files.length};
-    result.files=files.slice(0,16).map(({name,sha256})=>({name,sha256}));
+    result.files=files.slice(0,github?4:16).map(({name,sha256})=>({name,sha256}));
     output=JSON.stringify(result);
   }
   if(output.length>7000||Buffer.byteLength(output)>15000||sensitive.test(output))return;
   return {event:scope.event,summary,hash:hash(output),output,transfer};
 }
 
+export async function prepareGithub(scope,job) {
+  if (!scope.input.githubDelivery) return scope;
+  await checkout(scope);
+  job.rule.cwd=scope.cwd;
+  job.rule.prompt+='\n'+instructions(scope);
+  return scope;
+}
+
+export async function deliver(scope,summary,uploadFiles,signal) {
+  // 先归档并检验全部字节，再生成仓库回执。重复上报同一轮不得创建额外提交。
+  const initial=snapshot(scope,summary);
+  if (!initial) throw new DeliveryError('交付清单或摘要无效，没有执行 GitHub 推送');
+  const github=await planPush(scope,initial.files);
+  const proof=receipt(scope,initial,github);
+  if (!proof) throw new DeliveryError('交付回执过长，请缩短摘要或拆分任务');
+  if (proof.transfer) {
+    await uploadFiles(proof.transfer);
+    delete proof.transfer;
+  }
+  signal?.throwIfAborted();
+  await publish(scope,signal);
+  return proof;
+}
+
 export async function prepareDevelopment(home,job){
   const {launchSettings,prepareJob}=await import('./worker-runtime.mjs');
   const {cwd}=await prepareJob(launchSettings(home),job.rule.cwd,{codexIsolation:false});
-  return isolate(cwd,job);
+  return prepareGithub({...isolate(cwd,job),home},job);
 }

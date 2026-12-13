@@ -113,6 +113,9 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
       const {run, token} = payload.job;
       if (!Number.isSafeInteger(run) || run < 1 || !RUN_TOKEN.test(token ?? '')) return workerReply(500,'原生任务凭证格式无效');
       attachInput(home,workerKey,payload.job);
+      if(payload.job.development?.githubDelivery && message.githubVersion!==1){
+        return workerReply(409,'请先更新 Worker 以支持 GitHub 分仓交付');
+      }
       if(payload.job.development&&message.developmentVersion!==1){
         return workerReply(409,'请先更新 Worker 以支持独立研发工作区');
       }
