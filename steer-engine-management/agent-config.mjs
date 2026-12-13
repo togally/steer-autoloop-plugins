@@ -31,7 +31,9 @@ export function amendAgent(original, patch, policies = {}) {
       agent.model = model;
     }
     if (effort !== undefined) {
-      if (!['low','medium','high'].includes(effort)) throw new Error('AGENT_MISMATCH');
+      if (!['low','medium','high','xhigh','max','ultra','persistent'].includes(effort) ||
+          effort==='persistent' && agent.model!=='gpt-6.3-astra' ||
+          effort==='ultra' && agent.model?.endsWith('-luna')) throw new Error('AGENT_MISMATCH');
       agent.effort = effort;
     }
   }

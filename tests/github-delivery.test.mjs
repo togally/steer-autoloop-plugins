@@ -1,0 +1,114 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash,randomUUID} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
+import {mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
+import {join,dirname} from 'node:path';
+import {tmpdir} from 'node:os';
+import {isolate,prepareGithub,deliver} from '../steer-engine-management/development-work.mjs';
+import {amendAgent} from '../steer-engine-management/agent-config.mjs';
+
+test('Astra 新推理档位与旧模型隔离',()=>{
+  const patch={model:'gpt-6.3-astra',effort:'persistent',name:'test',agentKey:'steer-1',workerKey:'w',
+    implementation:'codex',maxActive:1,createIfMissing:true};
+  assert.equal(amendAgent({agents:{}},patch).agents['steer-1'].effort,'persistent');
+  assert.throws(()=>amendAgent({agents:{}},{...patch,model:'gpt-6.2-sol'}));
+});
+
+test('真实 Git 分仓交付、换机接续、空变更、冲突、未声明修改与失败恢复',async t=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'steer-git-')));
+  const path=process.env.PATH, real=execFileSync('which',['git'],{encoding:'utf8'}).trim();
+  t.after(()=>{process.env.PATH=path;rmSync(root,{recursive:true,force:true})});
+  const git=(cwd,...args)=>execFileSync(real,['-C',cwd,'-c','user.name=Test','-c','user.email=test@example.org',...args],
+    {encoding:'utf8',stdio:'pipe'}).trim();
+  // 测试专用传输适配器。生产模块始终生成固定的 github.com HTTPS URL。
+  writeFileSync(join(root,'git'),`#!/bin/sh
+export GIT_ALLOW_PROTOCOL=file
+exec "${real}" -c "url.file://${root}/.insteadOf=https://github.com/" "$@"
+`,{mode:0o700});
+  writeFileSync(join(root,'gh'),`#!/bin/sh
+case "$4" in
+  repos/team/denied) exit 1 ;;
+  repos/*) printf '%s\\ttrue\\ttrue\\tfalse\\n' "\${4#repos/}" ;;
+  user) echo test ;;
+  *) exit 1 ;;
+esac
+`,{mode:0o700});
+  process.env.PATH=root+':'+path;
+  const task=randomUUID();
+  const repositories=[{kind:'code',path:'team/api',branch:'develop'},
+    {kind:'code',path:'team/web',branch:'release/check'},{kind:'docs',path:'team/spec',branch:'main'}];
+  for(const r of repositories){
+    const dest=join(root,r.path+'.git'), temp=mkdtempSync(join(root,'seed-'));
+    git(temp,'init','-b',r.branch);
+    writeFileSync(join(temp,'base.txt'),r.path);
+    writeFileSync(join(temp,'.gitignore'),'private.txt\n');
+    git(temp,'add','.');git(temp,'commit','-m','seed');
+    mkdirSync(dirname(dest),{recursive:true});
+    git(temp,'clone','--bare',temp,dest);
+  }
+  const open=async (event,previous=[],repos=repositories)=>{
+    const job={rule:{},context:{events:[{id:'steer-'+event}]},development:{task,step:previous.length,attempt:1,
+      config:{instruction:'验收',type:'rd.develop'},previous,githubDelivery:true,repositories:repos}};
+    return prepareGithub(isolate(mkdtempSync(join(root,'worker-')),job),job);
+  };
+  const finish=(scope,changes)=>{
+    const files=Object.entries(changes).map(([name,text])=>{
+      writeFileSync(join(scope.cwd,name),text);
+      return {name,sha256:createHash('sha256').update(text).digest('hex')};
+    });
+    writeFileSync(join(scope.cwd,scope.name),JSON.stringify({files,evidence:'检查改动和分支的实际结果',task,event:scope.event}));
+    return deliver(scope,'交付完成',async()=>{});
+  };
+  await assert.rejects(open('100',[],[{...repositories[0],path:'team/../bad'}]),/清单|无效/);
+  await assert.rejects(open('100',[],[{...repositories[0],path:'team/denied'}]),/权限/);
+  const first=await open('101');
+  const changes={'code/team/api/api.js':'api','code/team/web/web.js':'web','docs/team/spec/spec.md':'spec'};
+  const proof=await finish(first,changes);
+  const states=JSON.parse(proof.output).github;
+  for(const [i,r] of repositories.entries()){
+    const repo=join(root,r.path+'.git'), ref='steer/'+task+'/'+r.kind;
+    assert.equal(git(repo,'rev-parse',r.branch),states[i][0]);
+    assert.equal(git(repo,'rev-parse',ref),states[i][1]);
+    assert.equal(git(repo,'diff','--name-only',r.branch,ref),Object.values(changes)[i]+(i===2?'.md':'.js'));
+  }
+  const second=await open('102',[proof]);
+  assert.equal(readFileSync(join(second.cwd,'docs/team/spec/spec.md'),'utf8'),'spec');
+  const noop=await finish(second,{'check.txt':'verified'});
+  assert.ok(JSON.parse(noop.output).github.every(([a,b])=>a===b));
+  const wrong=await open('103',[proof]);
+  await assert.rejects(finish(wrong,{'docs/team/spec/app.java':'code'}),/不匹配/);
+  const dirty=await open('104',[proof]);
+  writeFileSync(join(dirty.cwd,'code/team/api/extra.js'),'not listed');
+  await assert.rejects(finish(dirty,{'check.txt':'ok'}),/未列入/);
+  const ignored=await open('105',[proof]);
+  await assert.rejects(finish(ignored,{'code/team/api/private.txt':'ignored'}),/忽略/);
+  const race=await open('106',[proof]);
+  const moved=await open('107',[proof]);
+  await finish(moved,{'docs/team/spec/spec.md':'next'});
+  await assert.rejects(finish(race,{'code/team/api/api.js':'next','docs/team/spec/spec.md':'late'}),/已推送.*远端/);
+  const retry=await open('108',[proof]);
+  const retried=await finish(retry,{'code/team/api/api.js':'next','docs/team/spec/spec.md':'late'});
+  const [[a,b],,[c,d]]=JSON.parse(retried.output).github;
+  assert.equal(a,b);assert.notEqual(c,d);
+});
+
+test('Skill 核验只返回指定目录和登记项的摘要，拒绝软链接和越界',async t=>{
+  const {inspectSkills}=await import('../steer-engine-management/worker-runtime.mjs');
+  const {symlinkSync}=await import('node:fs');
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'steer-skills-')));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const path=join(root,'rd','.agents','skills');
+  mkdirSync(join(path,'local'),{recursive:true});
+  writeFileSync(join(path,'local','SKILL.md'),'private manual');
+  symlinkSync(join(path,'local'),join(path,'alias'));
+  const directory='~/steer-work/.steer-worker-root/rd';
+  const scope={directories:[directory,'/etc'],keys:['local','missing','alias','../local']};
+  const result=inspectSkills(root,scope);
+  assert.equal(result.length,1);
+  assert.equal(result[0].skills.local,createHash('sha256').update('private manual').digest('hex'));
+  assert.equal(result[0].skills.alias,'');
+  assert.equal(result[0].skills.missing,'');
+  assert.equal(JSON.stringify(result).includes('private manual'),false);
+  assert.equal(Object.keys(result[0].skills).length,3);
+});

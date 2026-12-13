@@ -1,6 +1,7 @@
+import {githubAccount} from './github-account.mjs';
 // Worker 从现有引擎地址实时取配置。配置失联时没有本地回退值。
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -201,9 +202,42 @@ async function processDirectoryCommands(runtime, snapshot, root) {
   }
 }
 
+// 仅在当前确认的规则目录内按登记键读取入口。不会列举、上传 Worker 的其他私人文件。
+export function inspectSkills(root, scope) {
+  if (!Array.isArray(scope?.directories) || !Array.isArray(scope.keys)) return [];
+  const rows=[];
+  for (const directory of scope.directories.slice(0,12)) {
+    let base;
+    try { base=ruleDirectory(root,directory); } catch { continue; }
+    const skills=Object.create(null);
+    for (const key of scope.keys.slice(0,100)) {
+      if (typeof key!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$/.test(key)) continue;
+      const path=join(base,'.agents','skills',key,'SKILL.md');
+      skills[key]='';
+      try {
+        const stat=lstatSync(path);
+        if (stat.isFile()&&stat.nlink===1&&stat.size>0&&stat.size<=512000&&realpathSync(path)===path) {
+          skills[key]=createHash('sha256').update(readFileSync(path)).digest('hex');
+        }
+      } catch { /* 缺失和不可读均不可执行。 */ }
+    }
+    rows.push({directory,skills});
+  }
+  return rows;
+}
+
+async function reportSkills(home,snapshot,root) {
+  const probe=await request(home,'POST',{kind:'skillProbe'});
+  if (!probe.scope || probe.revision!==snapshot.revision || probe.trace!==snapshot.confirmationTraceId) return;
+  const rows=inspectSkills(root,probe.scope);
+  const inventory={revision:probe.revision,trace:probe.trace,rows,github:await githubAccount(home)};
+  await request(home,'POST',{kind:'skillProbe',inventory});
+}
+
 export async function watchRuntimeConfig(home, signal, log) {
   let previous;
   let providers;
+  let lastSkillCheck=0;
   const modelErrors = new Map();
   const {hasMiniMaxRuntime,maintainMiniMaxRuntime,verifyMiniMaxKey} = await import('./minimax-cli.mjs');
   void maintainMiniMaxRuntime(home,signal,log);
@@ -213,6 +247,10 @@ export async function watchRuntimeConfig(home, signal, log) {
       const snapshot = await getSnapshot(home);
       const root = await synchronize(runtime,snapshot);
       await processDirectoryCommands(runtime,snapshot,root);
+      if (snapshot.workingRootStatus==='CONFIRMED' && Date.now()-lastSkillCheck>55000) {
+        lastSkillCheck=Date.now();
+        await reportSkills(home,snapshot,root).catch(()=>log('Skill 目录核验暂不可用'));
+      }
       previous = undefined;
       if (!providers) {
         const {createGlmSynchronizer,createModelSynchronizer} = await import('./model-provider.mjs');
