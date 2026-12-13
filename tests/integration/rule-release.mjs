@@ -222,6 +222,29 @@ try {
   assert.equal((await claim('raised-first')).job?.context.events[0].subject,'fixture-three');
   assert.equal((await claim('raised-second')).job?.context.events[0].subject,'fixture-four');
 
+  // 同一受管身份双向切换，核对引擎真正加载的配置。
+  for (const gen of [5,6]) {
+    const agent = {...newAgent,revision:String(gen)};
+    if (gen === 5) {
+      delete agent.model;
+      delete agent.effort;
+      Object.assign(agent,{implementation:'command',commandRef:'policy:minimax/test'});
+    }
+    const content = Buffer.from(JSON.stringify({...raised,agent}));
+    const id = String(100+gen);
+    await client.handle({...base,type:'APPLY_CONFIG',operationId:id,
+      payload:{releaseId:id,kind:'AGENT',generation:String(gen),baseGeneration:String(gen-1),
+        baseHash:messages.at(-1).payload.fileHash,candidateHash:digest(content),
+        contentBase64:content.toString('base64')}},'down/command');
+    assert.equal(messages.at(-1).type,'CONFIG_LOADED',JSON.stringify(messages.at(-1)));
+    const proof = runtime.db.prepare("SELECT data FROM projections WHERE collection='config' AND key='rules'").get();
+    const live = JSON.parse(proof.data).value.agents['steer-99'];
+    assert.equal(live.use,agent.implementation);
+    assert.equal(Boolean(live.command),gen===5);
+    assert.equal(live.model,agent.model);
+    assert.equal(live.effort,agent.effort);
+  }
+
   // 原生进程已加载外部追加的本机规则，重认仅更新审计基线，不写 rules.json。
   const {fileHash:oldHash,generation} = messages.at(-1).payload;
   const currentConfig = JSON.parse(readFileSync(process.env.AGENT_AUTOLOOP_RULES,'utf8'));
