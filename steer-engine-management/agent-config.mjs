@@ -18,11 +18,13 @@ export function amendAgent(original, patch, policies = {}) {
   }
   const existing = Object.hasOwn(original.agents, agentKey) ? original.agents[agentKey] : undefined;
   if ((!existing && (!createIfMissing || !/^steer-[1-9]\d{0,18}$/.test(agentKey))) ||
-      (existing && existing.use !== implementation)) {
+      (existing && existing.use !== implementation &&
+        (!createIfMissing || !/^steer-[1-9]\d{0,18}$/.test(agentKey) || !['command','codex'].includes(existing.use)))) {
     throw new Error('AGENT_MISMATCH');
   }
   const agent = {...existing, name, worker:workerKey, use:implementation, maxActive};
   if (implementation === 'codex') {
+    delete agent.command;
     const { model, effort } = patch;
     if (model !== undefined) {
       if (typeof model !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/.test(model)) {
@@ -37,7 +39,12 @@ export function amendAgent(original, patch, policies = {}) {
       agent.effort = effort;
     }
   }
-  if (implementation === 'command' && (commandRef || !existing)) {
+  if (implementation === 'command') {
+    delete agent.model;
+    delete agent.effort;
+  }
+  if (implementation === 'command' && (commandRef || existing?.use !== 'command')) {
+    if (!commandRef) throw new Error('AGENT_POLICY_UNAVAILABLE');
     const managed = /^policy:(minimax|glm)(?:\/([A-Za-z0-9][A-Za-z0-9._:-]{0,159}))?$/.exec(commandRef ?? '');
     const command = managed
       ? ['/bin/sh','-c','exec node "$AGENT_AUTOLOOP_HOME/plugins/steer-engine-management/' +
