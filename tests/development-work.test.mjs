@@ -21,6 +21,10 @@ test('跨工作区交接只接收复核过的文本，输入和摘要变化时�
   save();
   const receipt=prove(scope,'核验完成');
   assert.equal(receipt.hash,digest(receipt.output));
+  const ledger=readFileSync(join(scope.doc,'progress.xml'),'utf8');
+  assert.equal(JSON.parse(receipt.output).ledgerHash,digest(ledger));
+  assert.match(ledger,/state="awaiting_review"/);
+  assert.equal(readFileSync(join(scope.doc,'23',name),'utf8'),content);
   const recipient=job();
   recipient.development.previous=[receipt];
   const target=isolate(b,recipient);

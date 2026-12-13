@@ -1,3 +1,4 @@
+import {upload,download} from './development-bundle.mjs';
 // 本机原生 Autoloop Worker 仍用原生协议。跨机请求只能由本 Worker MQTT 连接发出。
 import {prepareDevelopment,prove} from './development-work.mjs';
 import {createServer} from 'node:http';
@@ -91,7 +92,7 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
   }
   const server = createServer(async(req,res)=>{
     const kind = runtimeQuery(req.method,req.url);
-    if (!kind) return reply(res,404,{error:'Worker MQTT 桥没有此操作'});
+    if (!kind||req.url.endsWith('/bundle')) return reply(res,404,{error:'Worker MQTT 桥没有此操作'});
     const token = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1];
     if (!token || !TOKEN.test(token) ||
         (kind !== 'run' && !timingSafeEqual(Buffer.from(worker.key),Buffer.from(token)))) {
@@ -107,7 +108,14 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     if(kind==='work')packet.developmentVersion=1;
     const run=Number(req.url.split('/')[3]);
     if(kind==='run'&&req.url.endsWith('/result')&&scopes.has(run)&&payload?.outcome==='done'){
-      try{packet.proof=prove(scopes.get(run),payload.summary)}catch{/* 无可核验产物时保留原生摘要 */}
+      try{
+        const proof=prove(scopes.get(run),payload.summary);
+        if(proof?.transfer){
+          await upload(rpc,{run,token},cancel.signal,proof.transfer);
+          delete proof.transfer;
+        }
+        packet.proof=proof;
+      }catch{/* 无可核验产物时保留原生摘要 */}
     }
     const answer = await rpc.request(packet,{timeout,signal:cancel.signal});
     if (cancel.signal.aborted) return;
@@ -119,6 +127,7 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
       const job=answer.payload?.job;
       if(job?.development){
         try{
+          await download(rpc,job,cancel.signal);
           scopes.set(job.run,await prepareDevelopment(home,job));
         }catch{
           const failure=runtimeEnvelope('POST','/v1/runs/'+job.run+'/result',

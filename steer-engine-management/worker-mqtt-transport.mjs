@@ -103,7 +103,7 @@ export function requestClient(connection, topics, {signal,log = () => {}} = {}) 
 
 export function runtimeQuery(method, path) {
   if (method === 'GET' && /^\/v1\/work\?(?:[^\x00-\x20#]{1,8192})$/.test(path)) return 'work';
-  if (method === 'POST' && /^\/v1\/runs\/[1-9][0-9]{0,15}\/(started|result)$/.test(path)) return 'run';
+  if (method === 'POST' && /^\/v1\/runs\/[1-9][0-9]{0,15}\/(started|result|bundle)$/.test(path)) return 'run';
   if ((method === 'GET' || method === 'POST') && path === '/v1/steer/worker-runtime') return 'directory';
   return null;
 }

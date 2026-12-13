@@ -132,6 +132,27 @@ export async function submitBusinessEvent(home,settings,m,send,signal) {
           signal:AbortSignal.any([signal,AbortSignal.timeout(5000)])});
         return;
       }
+      if(progress.verifiedSha256){
+        const proof=JSON.parse(progress.output);
+        if(proof.bundle){
+          const {id:hash,event,parts}=proof.bundle;
+          if(event!==id||!Number.isInteger(parts)||parts<1||parts>128)return;
+          const db=new DatabaseSync(join(home,'steer-node','worker-mqtt.db'),{readOnly:true});
+          let rows;
+          try{
+            rows=db.prepare('SELECT part,data FROM rd_blocks WHERE task=? AND event=? AND hash=? ORDER BY part')
+              .all(p.development.task,id,hash);
+          }finally{db.close()}
+          if(rows.length!==parts)return;
+          const content=rows.map(r=>r.data).join('');
+          if(createHash('sha256').update(content).digest('hex')!==hash)return;
+          const size=42000,total=Math.ceil(content.length/size);
+          for(let part=0;part<total;part++){
+            await send('PLUGIN_ARTIFACT',id,{pluginKey:p.pluginKey,clientId:settings.clientId,
+              nativeEvent:p.nativeEvent,runId:progress.runId,hash,part,total,data:content.slice(part*size,(part+1)*size)},id);
+          }
+        }
+      }
       return send('PLUGIN_PROGRESS',id,{pluginKey:p.pluginKey,clientId:settings.clientId,...progress},id);
     }
   }
