@@ -27,4 +27,5 @@ jobs:
       - run: node --test tests/*.test.mjs
       - run: node tests/integration/unassigned-worker.mjs "$PWD/upstream"
       - run: node tests/integration/rule-release.mjs "$PWD/upstream"
+      - run: node tests/integration/builtin-binding.mjs "$PWD/upstream"
       - run: node tests/integration/mail-reply.mjs "$PWD/upstream"

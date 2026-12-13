@@ -3,9 +3,15 @@ import {join} from 'node:path';
 import {createHash,timingSafeEqual} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {hasMailObjects} from './mail-preparation.mjs';
+import {developmentSource, developmentSecret, prepareDevelopment} from './builtin-source.mjs';
 
 const pluginKey=/^(?:steer-mail|steer-ext-[1-9][0-9]{0,18})$/;
 const uuid=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+async function sourceSecret(home, key) {
+  if (key === developmentSource) return developmentSecret(home) ?? externalSourceSecret(key);
+  return externalSourceSecret(key);
+}
 
 async function externalSourceSecret(key) {
   const mapping=process.env.STEER_EXTERNAL_SOURCE_KEYS_FILE;
@@ -42,9 +48,20 @@ export function mailBindingFailure(home,mail) {
   }
 }
 
-async function bindingFailure(home,key,mail) {
+async function bindingFailure(home,key,mail,prepare) {
+  // 仅在身份、代次和绑定意图通过检查后调用准备逻辑。解绑和事件投递不产生授权。
+  if (key === 'steer-mail' && prepare?.mail) mail = await prepare.mail();
+  if (key === developmentSource && prepare?.runtime) {
+    try {
+      const runtime = await prepare.runtime();
+      const legacy = await externalSourceSecret(key);
+      prepareDevelopment(home, runtime, legacy);
+    } catch {
+      return 'EXTERNAL_SOURCE_UNAVAILABLE';
+    }
+  }
   if (key === 'steer-mail') return mailBindingFailure(home,mail);
-  const secret = await externalSourceSecret(key);
+  const secret = await sourceSecret(home,key);
   if (!secret) return 'EXTERNAL_SOURCE_UNAVAILABLE';
   const db = new DatabaseSync(join(home,'hub.db'),{readOnly:true});
   try {
@@ -55,12 +72,12 @@ async function bindingFailure(home,key,mail) {
 }
 
 // 节点按引擎代次保存配置。重发可再次确认，迟到的旧申请不能覆盖新设置。
-export async function applyBusinessBinding(home,settings,m,send,mail) {
+export async function applyBusinessBinding(home,settings,m,send,mail,prepare) {
   const p=m?.payload;
   const start=Date.parse(m.createdAt),end=Date.parse(m.expiresAt),now=Date.now();
   if(m.tenant!=='steer'||m.schemaVersion!==1||m.engineId!==settings.engineId||m.engineEpoch!==settings.engineEpoch||
-      !uuid.test(m.operationId)||m.traceId!==m.operationId||!pluginKey.test(p?.pluginKey)||
-      !/^[1-9][0-9]{0,18}$/.test(p.generation)||typeof p.bound!=='boolean'||
+      !uuid.test(m.operationId)||m.traceId!==m.operationId||typeof p?.pluginKey!=='string'||!pluginKey.test(p.pluginKey)||
+      typeof p.generation!=='string'||!/^[1-9][0-9]{0,18}$/.test(p.generation)||typeof p.bound!=='boolean'||
       !Number.isFinite(start)||!Number.isFinite(end)||start>now+30000||end<=now||end<=start||end-start>301000)return;
   const dir=join(home,'steer-node');await mkdir(dir,{recursive:true,mode:0o700});
   const file=join(dir,'business-bindings.json');
@@ -72,14 +89,14 @@ export async function applyBusinessBinding(home,settings,m,send,mail) {
      old.generation===p.generation && ((old.requestedBound ?? old.bound)!==p.bound||old.operationId!==m.operationId)))return;
   let outcome=old;
   if(old?.generation!==p.generation) {
-    const reason=p.bound ? await bindingFailure(home,p.pluginKey,mail) : undefined;
+    const reason=p.bound ? await bindingFailure(home,p.pluginKey,mail,prepare) : undefined;
     outcome={generation:p.generation,bound:reason ? old?.bound===true : p.bound,operationId:m.operationId};
     if(reason)Object.assign(outcome,{reason,requestedBound:p.bound});
     state.bindings[p.pluginKey]=outcome;
     await writeFile(file+'.tmp',JSON.stringify(state),{mode:0o600});
     await rename(file+'.tmp',file);
   }
-  const receipt={...p,clientId:settings.clientId};
+  const receipt={pluginKey:p.pluginKey,generation:p.generation,bound:p.bound,clientId:settings.clientId};
   if(outcome.reason) {
     await send('PLUGIN_BINDING_REJECTED',m.operationId,{...receipt,reason:outcome.reason,previouslyBound:outcome.bound},m.traceId);
   } else {
@@ -95,7 +112,7 @@ export async function submitBusinessEvent(home,settings,m,send,signal) {
     !Number.isFinite(start)||!Number.isFinite(end)||start>now+30000||end<=now||end<=start||end-start>301000)return;
   const state=JSON.parse(await readFile(join(home,'steer-node','business-bindings.json'),'utf8'));
   if(state.engineEpoch!==m.engineEpoch||state.bindings[p.pluginKey]?.bound!==true)return;
-  const secret=await externalSourceSecret(p.pluginKey);
+  const secret=await sourceSecret(home,p.pluginKey);
   if(!secret)throw Error('目标外部来源缺少专用授权');
   const origin=new URL(JSON.parse(await readFile(join(home,'config.json'),'utf8')).url);
   if(!['127.0.0.1','localhost','[::1]'].includes(origin.hostname))throw Error('外部事件仅投递本机引擎');
