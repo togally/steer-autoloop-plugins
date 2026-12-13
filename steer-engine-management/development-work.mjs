@@ -1,4 +1,4 @@
-import {checkout, instructions, planPush, publish, DeliveryError} from './development-github.mjs';
+import {prepareMigration, checkout, instructions, planPush, publish, DeliveryError} from './development-github.mjs';
 import {writeLedger} from './development-ledger.mjs';
 import {pack} from './development-bundle.mjs';
 // 研发任务只可使用已确认的规则目录，任务输入不能直接指定本机绝对路径。
@@ -30,7 +30,8 @@ export function isolate(base,job){
   const task=directory(directory(base,'.steer-tasks'),input.task);
   // null 表示继承，空字符串表示用户明确选择了「不使用 Skill」。
   const skill=input.config.skill ?? job.rule.skill;
-  const prompt=input.config.instruction?.trim() || job.rule.prompt || '';
+  const prompt=[input.config.instruction?.trim() || job.rule.prompt || '',input.rolePrompt,input.skillAdvice]
+    .filter(Boolean).join('\n');
   let skillHash='';
   if(skill){
     if(!/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$/.test(skill))throw Error('Skill 标识不正确');
@@ -45,7 +46,7 @@ export function isolate(base,job){
   }
   let cwd=task,commit;
   const repo=join(base,'.git');
-  if(!input.githubDelivery && existsSync(repo)){
+  if(!input.migration && !input.analysis && !input.githubDelivery && existsSync(repo)){
     cwd=join(task,'checkout');
     if(!existsSync(cwd)){
       const branch=input.branch;
@@ -57,7 +58,7 @@ export function isolate(base,job){
     }
     if(realpathSync(cwd)!==cwd)throw Error('任务工作区无效');
     commit=execFileSync('git',['-C',cwd,'rev-parse','HEAD'],{encoding:'utf8',timeout:5000}).trim();
-  }else if(!input.githubDelivery && input.config.type==='rd.develop'&&input.repo){
+  }else if(!input.migration && !input.analysis && !input.githubDelivery && input.config.type==='rd.develop'&&input.repo){
     throw Error('规则目录不是已登记的代码仓库');
   }
   // 跨 Worker 只接收前一步明确打包、经过摘要复核的文件。落盘为独立只读副本，原项目文件不被覆盖。
@@ -87,7 +88,7 @@ export function isolate(base,job){
   const name='steer-result-'+input.step+'-'+input.attempt+'.json';
   const event=job.context.events[0].id.slice(6);
   const doc=directory(directory(task,'record'),'doc');
-  const scope={cwd,name,event,task:input.task,skillHash,skillPath:skill?join(base,'.agents','skills',skill):null,base:commit,input,doc,started:new Date().toISOString()};
+  const scope={baseDir:base,cwd,name,event,task:input.task,skillHash,skillPath:skill?join(base,'.agents','skills',skill):null,base:commit,input,doc,started:new Date().toISOString()};
   writeLedger(scope);
   job.rule.cwd=cwd;
   job.rule.skill=skill||null;
@@ -140,7 +141,7 @@ export function prove(scope,summary){
 
 function receipt(scope,data,github){
   const {summary,files}=data;
-  const result={...data,github};
+  const result={...data,github,migration:scope.migration};
   let output=JSON.stringify(result),transfer;
   if(output.length>6000||Buffer.byteLength(output)>13000||files.some(f=>f.binary)){
     transfer=pack(files);
@@ -153,6 +154,7 @@ function receipt(scope,data,github){
 }
 
 export async function prepareGithub(scope,job) {
+  await prepareMigration(scope,job);
   await checkout(scope);
   job.rule.cwd=scope.cwd;
   if (job.rule.skill) {
@@ -170,12 +172,22 @@ export async function prepareGithub(scope,job) {
           const bytes=file(path,16*1024*1024,true);
           budget-=bytes.length;
           if (budget<0) throw new DeliveryError('Skill 包过大');
-          writeFileSync(join(dest,key),bytes,{flag:'wx',mode:0o400});
+          // 只扩展本轮隔离副本，不改写全局 Skill 或其他项目的配置。
+          let content=bytes;
+          if (depth===0 && key==='SKILL.md' && scope.input.skillAdvice) {
+            const advice=scope.input.skillAdvice;
+            if (typeof advice!=='string'||advice.length>2000||hash(bytes)!==scope.skillHash) {
+              throw new DeliveryError('经验版本或 Skill 来源无效');
+            }
+            content=Buffer.concat([bytes,Buffer.from('\n\n## 项目经验\n'+advice+'\n')]);
+            scope.skillHash=hash(content);
+          }
+          writeFileSync(join(dest,key),content,{flag:'wx',mode:0o400});
         }
       }
     }
     copy(scope.skillPath,local,0);
-    if (hash(file(join(local,'SKILL.md'),512000))!==scope.skillHash) throw new DeliveryError('Skill 入口已变化');
+    if (hash(file(join(local,'SKILL.md'),521000))!==scope.skillHash) throw new DeliveryError('Skill 入口已变化');
     job.rule.prompt+='\n本轮只从以下入口加载指定 Skill 和所需子文档，不要将其列入交付：'+join(local,'SKILL.md');
   }
   if (scope.repos) job.rule.prompt+='\n'+instructions(scope);

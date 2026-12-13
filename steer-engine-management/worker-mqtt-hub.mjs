@@ -116,6 +116,9 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
       if(payload.job.development && message.agentDefaultsVersion!==1){
         return workerReply(409,'请先更新 Worker 以正确使用 Agent 默认提示词和 Skill');
       }
+      if(payload.job.development?.migration && message.migrationVersion!==1){
+        return workerReply(409,'请先更新 Worker 以支持仓库迁移');
+      }
       if(payload.job.development?.githubDelivery && message.githubVersion!==1){
         return workerReply(409,'请先更新 Worker 以支持 GitHub 分仓交付');
       }

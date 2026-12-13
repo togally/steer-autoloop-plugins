@@ -106,7 +106,7 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     const cancel = new AbortController();
     res.once('close',()=>cancel.abort());
     const {packet,timeout} = runtimeEnvelope(req.method,req.url,{payload,...(kind === 'run' && {token})});
-    if(kind==='work'){packet.developmentVersion=1;packet.agentDefaultsVersion=1;packet.githubVersion=1;}
+    if(kind==='work'){packet.developmentVersion=1;packet.agentDefaultsVersion=1;packet.githubVersion=1;packet.migrationVersion=1;}
     const run=Number(req.url.split('/')[3]);
     if(kind==='run'&&req.url.endsWith('/result')&&scopes.has(run)&&payload?.outcome==='done'){
       try{

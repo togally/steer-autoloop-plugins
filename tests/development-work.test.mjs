@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,writeFileSync,readFileSync,realpathSync,rmSync,symlinkSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,writeFileSync,readFileSync,realpathSync,rmSync,symlinkSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
@@ -69,5 +69,24 @@ test('Agent 的提示词和 Skill 独立继承，关闭定制不污染下一步�
       assert.equal(readFileSync(path,'utf8'),wantSkill);
       assert.equal(readFileSync(join(path,'..','ref.md'),'utf8'),'ref-'+wantSkill);
     } else assert.equal(scope.skillHash,'');
+  }
+});
+
+test('批准的经验仅叠加到当前 Skill 副本，保留引擎默认提示词和原始文件',async t=>{
+  const {prepareGithub}=await import('../steer-engine-management/development-work.mjs');
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'steer-lesson-')));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const dir=join(root,'.agents','skills','test');
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'SKILL.md'),'原始约定');
+  for (const skillAdvice of ['核对边界','']) {
+    const job={rule:{prompt:'默认提示',skill:'test'},context:{events:[{id:'steer-32'}]},
+      development:{task:randomUUID(),step:0,attempt:1,config:{},skillAdvice,rolePrompt:'测试工程师'}};
+    const scope=await prepareGithub(isolate(root,job),job);
+    assert.match(job.rule.prompt,/默认提示\n测试工程师/);
+    const local=readFileSync(job.rule.prompt.split('列入交付：').at(-1),'utf8');
+    assert.equal(local.includes('核对边界'),!!skillAdvice);
+    assert.equal(scope.skillHash,createHash('sha256').update(local).digest('hex'));
+    assert.equal(readFileSync(join(dir,'SKILL.md'),'utf8'),'原始约定');
   }
 });
