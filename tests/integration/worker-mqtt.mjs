@@ -16,6 +16,10 @@ import {startWorkerMqttBridge} from '../../steer-engine-management/worker-mqtt-b
 import {bindWorkerRuntime} from '../../steer-engine-management/worker-runtime-relay.mjs';
 import {requestClient,runtimeEnvelope,workerTopics} from '../../steer-engine-management/worker-mqtt-transport.mjs';
 
+import {freezeInput,readProgress} from '../../steer-engine-management/development-run.mjs';
+import {developmentSource} from '../../steer-engine-management/builtin-source.mjs';
+import {realpathSync} from 'node:fs';
+
 const mqtt = createRequire(new URL('../../steer-engine-management/package.json',import.meta.url))('mqtt');
 const [source,broker] = process.argv.slice(2);
 if (!source || !broker) throw new Error('请传入 Autoloop 源码目录和隔离 MQTT 5 Broker 地址');
@@ -48,17 +52,21 @@ async function connect(username,password) {
 
 try {
   cpSync(resolve(source),app,{recursive:true,filter:path=>!['/.git','/node_modules'].some(part=>path.endsWith(part))});
+  const workspace=join(realpathSync(temp),'workspace');
+  mkdirSync(workspace);
   mkdirSync(home);
   mkdirSync(workerHome);
   mkdirSync(join(workerHome,'steer-node'));
+  writeFileSync(join(workerHome,'steer-node','worker-runtime.json'),JSON.stringify({appHome:app,minimaxOnly:true}));
   process.env.AGENT_AUTOLOOP_HOME = home;
   process.env.AGENT_AUTOLOOP_RULES = join(home,'rules.json');
   writeFileSync(join(home,'config.json'),JSON.stringify({url:'http://127.0.0.1',hub:{listen:'127.0.0.1:29999'}}));
   writeFileSync(join(workerHome,'config.json'),JSON.stringify({url:'https://legacy.invalid',worker:{name:'worker-a',key:keyA}}));
   writeFileSync(process.env.AGENT_AUTOLOOP_RULES,JSON.stringify({
     agents:{agent:{name:'测试',worker:'worker-a',use:'command',command:['fixture']}},
-    sources:{fixture:{name:'测试'}},channels:{},
-    rules:[{name:'worker-mqtt-qa',to:'agent',cwd:home,when:{source:'fixture',types:['fixture.test']},prompt:'测试'}],
+    sources:{fixture:{name:'测试'},[developmentSource]:{name:'研发'}},channels:{},
+    rules:[{name:'worker-mqtt-qa',to:'agent',cwd:home,when:{source:'fixture',types:['fixture.test']},prompt:'测试'},
+      {name:'rd-test',to:'agent',cwd:workspace,when:{source:developmentSource,types:['rd.plan']},prompt:'测试'}],
   }));
   const installer = new URL('../../steer-engine-management/install-worker-runtime.mjs',import.meta.url);
   const env = {...process.env,STEER_AUTOLOOP_APP_HOME:app};
@@ -78,7 +86,7 @@ try {
     if (type === 'WORKER_RUNTIME_CONFIG_REQUEST') {
       boundRuntime.snapshot({schemaVersion:1,tenant:'steer',...settings,type:'WORKER_RUNTIME_CONFIG_SNAPSHOT',
         operationId:'9',traceId,expiresAt:new Date(Date.now()+10000).toISOString(),
-        payload:{workerKey:payload.workerKey,revision:'9',workingRoot:'~/steer-work',
+        payload:{workerKey:payload.workerKey,revision:'9',workingRoot:workspace,
           workingRootStatus:'CONFIRMED',confirmationTraceId:randomUUID()}});
     }
   };
@@ -221,6 +229,30 @@ try {
   await restartWorker();
   assert.deepEqual(await request(path,{method:'POST',token,payload:done}),{...completed,duplicate:true});
   assert.equal(native.db.prepare('SELECT state FROM runs WHERE id=?').get(run).state,'done');
+  // 在同一真实 MQTT 桥领取研发任务。测试执行器提供一份可复读文件，再核对回传摘要。
+  const task=randomUUID(),subject=randomUUID()+'/'+task+'/0';
+  const development={task,step:0,attempt:1,target:'agent / worker-a',
+    config:{type:'rd.plan',instruction:'校验本地交付路径',skill:''}};
+  const rd={subject,type:'rd.plan',development};
+  freezeInput(home,'881',rd);
+  assert.throws(()=>freezeInput(home,'881',{...rd,development:{...development,attempt:2}}));
+  native.execute('ingest',[developmentSource,{id:'steer-881',type:'rd.plan',subject,summary:'校验',detail:'steer-rd/1'}]);
+  const claim=await request(workPath.replace('stable','rd'));
+  assert.ok(claim.job?.rule.prompt.includes('校验本地交付路径'));
+  const dir=claim.job.rule.cwd;
+  assert.equal(dir,join(workspace,'.steer-tasks',task));
+  writeFileSync(join(dir,'result.md'),'本轮输出');
+  writeFileSync(join(dir,'steer-result-0-1.json'),JSON.stringify({event:'881',task,
+    evidence:'本机测试已复核文件和任务对应关系',files:[{name:'result.md',sha256:hash('本轮输出')}]}));
+  const job=claim.job;
+  await request('/v1/runs/'+job.run+'/started',{method:'POST',token:job.token,payload:{}});
+  await request('/v1/runs/'+job.run+'/result',{method:'POST',token:job.token,payload:done});
+  const number=native.db.prepare('SELECT event_id FROM run_events WHERE run_id=?').get(job.run).event_id;
+  const proof=readProgress(home,'881',{...rd,nativeEvent:String(number)});
+  assert.equal(proof.status,'DONE');
+  assert.equal(proof.verifiedSha256,hash(proof.output));
+  assert.equal(readProgress(home,'882',{...rd,nativeEvent:String(number)}),undefined);
+  console.log('研发工作区隔离、MQTT 领取与回传、不可变输入、成果摘要及事件对应关系通过');
   assert.deepEqual(failures,[]);
   console.log('通过：新 Worker 用规范化主机名登记；MQTT 接入保留现有原生密钥；重复领证、接单、结果幂等；跨 Worker 和猜测运行号被拒；实时目录经专属主题到达。');
 } finally {

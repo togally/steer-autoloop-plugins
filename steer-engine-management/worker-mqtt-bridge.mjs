@@ -1,4 +1,5 @@
 // 本机原生 Autoloop Worker 仍用原生协议。跨机请求只能由本 Worker MQTT 连接发出。
+import {prepareDevelopment,prove} from './development-work.mjs';
 import {createServer} from 'node:http';
 import {randomUUID,timingSafeEqual} from 'node:crypto';
 import {once} from 'node:events';
@@ -46,6 +47,7 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
   const connection = config.steerMqtt;
   if (!connection) return;
   const worker = config.worker;
+  const scopes = new Map();
   if (config.url !== 'http://127.0.0.1' || worker?.name !== connection.workerKey ||
       typeof worker.key !== 'string' || !TOKEN.test(worker.key) || !connection.clientId ||
       !connection.password || connection.username !== 'steer-managed-'+connection.clientId) {
@@ -102,6 +104,11 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     const cancel = new AbortController();
     res.once('close',()=>cancel.abort());
     const {packet,timeout} = runtimeEnvelope(req.method,req.url,{payload,...(kind === 'run' && {token})});
+    if(kind==='work')packet.developmentVersion=1;
+    const run=Number(req.url.split('/')[3]);
+    if(kind==='run'&&req.url.endsWith('/result')&&scopes.has(run)&&payload?.outcome==='done'){
+      try{packet.proof=prove(scopes.get(run),payload.summary)}catch{/* 无可核验产物时保留原生摘要 */}
+    }
     const answer = await rpc.request(packet,{timeout,signal:cancel.signal});
     if (cancel.signal.aborted) return;
     if (answer?.type !== 'WORKER_RPC_RESULT' || !Number.isInteger(answer.status) ||
@@ -109,6 +116,19 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     if (kind === 'work' && answer.status === 200) {
       authenticated();
       isolateMailTriage(answer.payload?.job?.context);
+      const job=answer.payload?.job;
+      if(job?.development){
+        try{
+          scopes.set(job.run,await prepareDevelopment(home,job));
+        }catch{
+          const failure=runtimeEnvelope('POST','/v1/runs/'+job.run+'/result',
+            {token:job.token,payload:{outcome:'failed',error:'核对已确认工作目录、基准分支与 Skill 安装后重试'}});
+          await rpc.request(failure.packet,{timeout:failure.timeout,signal:cancel.signal});
+          answer.payload.job=null;
+        }
+      }
+    }else if(kind==='run'&&req.url.endsWith('/result')&&answer.status===200){
+      scopes.delete(run);
     }
     reply(res,answer.status,answer.payload);
   });
