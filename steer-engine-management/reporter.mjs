@@ -219,7 +219,7 @@ export async function runReporter({options, signal, log}) {
           if(!await remote.command(message)) return directory(message);
           return;
         }
-        if(message.type==='PLUGIN_EVENT' && topic===base+'down/event') return submitBusinessEvent(home,settings,message,send,signal);
+        if(['PLUGIN_EVENT','DEVELOPMENT_EVENT'].includes(message.type) && topic===base+'down/event') return submitBusinessEvent(home,settings,message,send,signal);
         if(message.type==='SELF_CHECK' && topic===base+'down/command') return selfCheck(message);
         if(message.type==='PLUGIN_BINDING' && topic===base+'down/command') {
           return applyBusinessBinding(home,settings,message,send,mailAccess,{runtime:loadRuntime,mail:ensureMail});

@@ -1,10 +1,12 @@
+import {bundleStore} from './development-bundle.mjs';
 // 已登记 Worker 的 Broker ACL 各自只允许发布自己的上行主题。
 // 引擎按主题取身份，再由 Autoloop 原生 key 投影复核该身份。
 import {createHash} from 'node:crypto';
-import {chmodSync,mkdirSync} from 'node:fs';
+import {chmodSync,mkdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {decoded,publishPacket,runtimeQuery,UUID,WORKER_KEY,workerTopics} from './worker-mqtt-transport.mjs';
+import {attachInput} from './development-run.mjs';
 import {serveWorkerRuntime} from './worker-runtime-relay.mjs';
 
 const HASH = /^[a-f0-9]{64}$/;
@@ -31,6 +33,7 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
       engine_id TEXT NOT NULL, engine_epoch TEXT NOT NULL, worker_key TEXT NOT NULL, run_id INTEGER NOT NULL,
       token_hash TEXT NOT NULL, expires_at INTEGER NOT NULL,
       PRIMARY KEY(engine_id, engine_epoch, worker_key, run_id, token_hash));`);
+  const bundles=bundleStore(state);
   const lookup = state.prepare('SELECT hash FROM worker_credentials WHERE engine_id=? AND engine_epoch=? AND worker_key=?');
   const record = state.prepare('INSERT OR IGNORE INTO worker_credentials VALUES (?, ?, ?, ?)');
   const rememberRun = state.prepare('INSERT OR REPLACE INTO worker_runs VALUES (?, ?, ?, ?, ?, ?)');
@@ -90,6 +93,11 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
         return workerReply(401,'当前 Worker 没有这轮执行凭证');
       }
     }
+    const identity=digest(JSON.stringify([engineId,engineEpoch,workerKey,message.path.split('/')[3],message.token]));
+    if(query==='run' && message.path.endsWith('/bundle')){
+      const payload=bundles.transfer(identity,message.payload||{});
+      return payload?{status:200,payload}:workerReply(409,'研发文件不在该运行范围');
+    }
     const timeout = Math.max(1,Date.parse(message.expiresAt)-Date.now());
     const request = new Request('http://127.0.0.1' + message.path,{
       method:message.method,
@@ -104,8 +112,24 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
     if (query === 'work' && response.ok && payload.job) {
       const {run, token} = payload.job;
       if (!Number.isSafeInteger(run) || run < 1 || !RUN_TOKEN.test(token ?? '')) return workerReply(500,'原生任务凭证格式无效');
+      attachInput(home,workerKey,payload.job);
+      if(payload.job.development&&message.developmentVersion!==1){
+        return workerReply(409,'请先更新 Worker 以支持独立研发工作区');
+      }
+      if(payload.job.development)bundles.bind(digest(JSON.stringify([engineId,engineEpoch,workerKey,String(run),token])),payload.job);
       purgeRuns.run(Date.now());
       rememberRun.run(engineId,engineEpoch,workerKey,run,digest(token),Date.now()+SEVEN_DAYS);
+    }
+    if(query==='run'&&message.path.endsWith('/result')&&response.ok&&message.proof&&message.payload?.outcome==='done'){
+      const run=Number(message.path.split('/')[3]);
+      const {event,summary,hash,output}=message.proof;
+      if(typeof output==='string'&&output.length<=7000&&digest(output)===hash&&/^[1-9][0-9]{0,18}$/.test(event)
+          &&typeof summary==='string'&&message.payload.summary===summary&&bundles.verify(identity,message.proof)){
+        try{
+          writeFileSync(join(dir,'development','proof-'+run+'.json'),JSON.stringify({worker:workerKey,event,summary,hash,output}),
+            {flag:'wx',mode:0o600});
+        }catch{/* 重发不覆盖已核验记录 */}
+      }
     }
     return {status:response.status,payload};
   }

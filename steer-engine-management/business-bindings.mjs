@@ -5,6 +5,8 @@ import {DatabaseSync} from 'node:sqlite';
 import {hasMailObjects} from './mail-preparation.mjs';
 import {developmentSource, developmentSecret, prepareDevelopment} from './builtin-source.mjs';
 
+import {freezeInput,readProgress} from './development-run.mjs';
+
 const pluginKey=/^(?:steer-mail|steer-ext-[1-9][0-9]{0,18})$/;
 const uuid=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
@@ -116,10 +118,48 @@ export async function submitBusinessEvent(home,settings,m,send,signal) {
   if(!secret)throw Error('目标外部来源缺少专用授权');
   const origin=new URL(JSON.parse(await readFile(join(home,'config.json'),'utf8')).url);
   if(!['127.0.0.1','localhost','[::1]'].includes(origin.hostname))throw Error('外部事件仅投递本机引擎');
+  const managed=p.pluginKey===developmentSource&&!!p.development;
+  if(managed){
+    freezeInput(home,id,p);
+    if(p.nativeEvent){
+      const progress=readProgress(home,id,p);
+      if(!progress)return;
+      if(p.stop&&progress.status==='RUNNING'){
+        const {owner}=JSON.parse(await readFile(join(home,'config.json'),'utf8'));
+        if(!owner)throw Error('本机引擎尚未提供停止入口');
+        await fetch(new URL('/v1/runs/'+progress.runId+'/cancel',origin),{method:'POST',redirect:'error',
+          headers:{Authorization:'Bearer '+owner,'Content-Type':'application/json'},body:'{}',
+          signal:AbortSignal.any([signal,AbortSignal.timeout(5000)])});
+        return;
+      }
+      if(progress.verifiedSha256){
+        const proof=JSON.parse(progress.output);
+        if(proof.bundle){
+          const {id:hash,event,parts}=proof.bundle;
+          if(event!==id||!Number.isInteger(parts)||parts<1||parts>128)return;
+          const db=new DatabaseSync(join(home,'steer-node','worker-mqtt.db'),{readOnly:true});
+          let rows;
+          try{
+            rows=db.prepare('SELECT part,data FROM rd_blocks WHERE task=? AND event=? AND hash=? ORDER BY part')
+              .all(p.development.task,id,hash);
+          }finally{db.close()}
+          if(rows.length!==parts)return;
+          const content=rows.map(r=>r.data).join('');
+          if(createHash('sha256').update(content).digest('hex')!==hash)return;
+          const size=42000,total=Math.ceil(content.length/size);
+          for(let part=0;part<total;part++){
+            await send('PLUGIN_ARTIFACT',id,{pluginKey:p.pluginKey,clientId:settings.clientId,
+              nativeEvent:p.nativeEvent,runId:progress.runId,hash,part,total,data:content.slice(part*size,(part+1)*size)},id);
+          }
+        }
+      }
+      return send('PLUGIN_PROGRESS',id,{pluginKey:p.pluginKey,clientId:settings.clientId,...progress},id);
+    }
+  }
   const response=await fetch(new URL('/v1/events',origin),{method:'POST',redirect:'error',
     headers:{Authorization:'Bearer '+secret,'Content-Type':'application/json'},
     signal:AbortSignal.any([signal,AbortSignal.timeout(5000)]),
-    body:JSON.stringify({id:'steer-'+id,type:p.type,subject:p.subject,summary:p.summary})});
+    body:JSON.stringify({id:'steer-'+id,type:p.type,subject:p.subject,summary:p.summary,...(managed?{detail:'steer-rd/1'}:{})})});
   if(!response.ok)throw Error('插件事件投递未确认，HTTP '+response.status);
   const {event}=await response.json();
   if(!Number.isSafeInteger(event)||event<1)throw Error('引擎尚未提供有效的事件编号');

@@ -1,0 +1,77 @@
+// 只以当前节点登记的研发来源、唯一事件及其冻结的规则版本核对执行。
+import {DatabaseSync} from 'node:sqlite';
+import {join} from 'node:path';
+import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
+import {developmentSource} from './builtin-source.mjs';
+
+const pathFor=(home,id)=>{
+  if(!/^[1-9][0-9]{0,18}$/.test(id))throw Error('任务事件编号不正确');
+  return join(home,'steer-node','development',id+'.json');
+};
+
+export function freezeInput(home,id,p){
+  const path=pathFor(home,id);
+  const input=p.development;
+  if(!input?.task||!input.config||!p.subject.endsWith('/'+input.task+'/'+input.step)||
+      input.config.type!==p.type||typeof input.target!=='string'||!input.target.includes(' / ')||
+      !Number.isSafeInteger(input.attempt)||input.attempt<1)throw Error('研发输入不匹配');
+  const value=JSON.stringify({subject:p.subject,type:p.type,input});
+  if(Buffer.byteLength(value)>60000)throw Error('交接资料超过单次限制');
+  mkdirSync(join(home,'steer-node','development'),{recursive:true,mode:0o700});
+  try{writeFileSync(path,value,{mode:0o600,flag:'wx'})}
+  catch(e){
+    if(e.code!=='EEXIST'||readFileSync(path,'utf8')!==value)throw Error('本轮输入已冻结');
+  }
+}
+
+// 平台只允许在已加载的 Agent 和 Worker 上执行。原生事件自身不能提供派工权限。
+export function attachInput(home,worker,job){
+  const events=job?.context?.events||[];
+  const e=events.find(x=>x.source===developmentSource&&x.detail==='steer-rd/1');
+  if(!e)return;
+  if(events.length!==1||!e.id.startsWith('steer-'))throw Error('混合事件不能派发研发任务');
+  const {subject,type,input}=JSON.parse(readFileSync(pathFor(home,e.id.slice(6)),'utf8'));
+  if(subject!==e.subject||type!==e.type||input.target!==job.agent.id+' / '+worker)throw Error('实际目标与本轮指定目标不符');
+  job.development=input;
+  job.session=null;
+  job.context.open=[];
+  job.context.decided=[];
+  job.context.waiting=[];
+}
+
+export function readProgress(home,id,p){
+  const db=new DatabaseSync(join(home,'hub.db'),{readOnly:true});
+  try{
+    const projection=(collection,key)=>{
+      const row=db.prepare('SELECT data FROM projections WHERE collection=? AND key=?').get(collection,String(key));
+      return row&&JSON.parse(row.data);
+    };
+    const event=projection('events',p.nativeEvent);
+    if(!event||event.source!==developmentSource||event.key!=='steer-'+id||
+       event.type!==p.type||event.subject!==p.subject||event.detail!=='steer-rd/1')return;
+    const rows=db.prepare('SELECT run_id FROM run_events WHERE event_id=?').all(event.id);
+    if(rows.length!==1||db.prepare('SELECT count(*) AS n FROM run_events WHERE run_id=?').get(rows[0].run_id).n!==1)return;
+    const run=projection('runs',rows[0].run_id);
+    if(!run)return;
+    const rules=projection('config',run.rules_version)?.value;
+    const rule=rules?.rules.find(r=>r.name===run.rule);
+    const worker=rules?.agents?.[run.agent]?.worker;
+    if(rule?.to!==run.agent||!worker||p.development.target!==run.agent+' / '+worker)return;
+    if(!run.claimed_at&&!run.finished_at&&!p.stop)return;
+    const result={nativeEvent:p.nativeEvent,runId:String(run.id),worker,agent:run.agent,status:'RUNNING'};
+    if(run.finished_at){
+      result.status=run.state==='cancelled'?'STOPPED':run.last_result&&run.state==='done'?'DONE':'FAILED';
+      result.output=String(run.summary||run.error||'').slice(0,500);
+      if(result.status==='DONE'){
+        try{
+          const proof=JSON.parse(readFileSync(join(home,'steer-node','development','proof-'+run.id+'.json'),'utf8'));
+          if(proof.summary===result.output&&proof.worker===worker&&proof.event===id){
+            result.verifiedSha256=proof.hash;
+            result.output=proof.output;
+          }
+        }catch{/* 没有可复核的产物时回到人工确认。 */}
+      }
+    }
+    return result;
+  }finally{db.close()}
+}
