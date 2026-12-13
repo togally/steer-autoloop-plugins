@@ -168,17 +168,23 @@ export async function runReporter({options, signal, log}) {
     const mqttWorker = nativeWorker ? workerMqttHub({home,settings,client,send,signal,log,
       native:await nativeWorker.native(),handle:nativeWorker.handle}) : null;
     let mail;
-    if (options.mailEnabled === true) {
+    const loadRuntime = () => import(pathToFileURL(resolve(dirname(upstream),'runtime.ts')).href);
+    async function ensureMail() {
+      if (options.mailEnabled !== true) return;
       try {
-        const runtime = await import(pathToFileURL(resolve(dirname(upstream),'runtime.ts')).href);
+        if (mailAccess && !mailBindingFailure(home,mailAccess)) return mailAccess;
+        const runtime = await loadRuntime();
         const credentials = prepareMail(home,runtime);
         mail = mailHandler({home,settings,send,signal,...credentials});
+        mailError = undefined;
         mailAccess = {ready:true,...credentials};
+        return mailAccess;
       } catch (error) {
         mailError = error instanceof MailPreparationError ? error.message : '邮箱能力准备失败，请检查本机规则文件和服务账号权限';
         log(mailError);
       }
     }
+    await ensureMail();
     if(options.releaseEnabled===true) releases=releaseHandler({home,settings,options,engineVersion,signal,send,
       parse:text=>parseRules(text,Date.now(),Intl.DateTimeFormat().resolvedOptions().timeZone)});
     const selfCheck=directedHealthChecks({home,settings,send});
@@ -216,7 +222,7 @@ export async function runReporter({options, signal, log}) {
         if(message.type==='PLUGIN_EVENT' && topic===base+'down/event') return submitBusinessEvent(home,settings,message,send,signal);
         if(message.type==='SELF_CHECK' && topic===base+'down/command') return selfCheck(message);
         if(message.type==='PLUGIN_BINDING' && topic===base+'down/command') {
-          return applyBusinessBinding(home,settings,message,send,mailAccess);
+          return applyBusinessBinding(home,settings,message,send,mailAccess,{runtime:loadRuntime,mail:ensureMail});
         }
         if(['MAIL_RECEIVED','MAIL_ANSWER','MAIL_CARD_STORED'].includes(message.type)) return mail && mail(message,topic.slice(base.length));
         return releases?.handle(message,topic.slice(base.length));
