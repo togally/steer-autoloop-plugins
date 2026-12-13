@@ -33,6 +33,9 @@ async function git(r, ...args) {
     GIT_CONFIG_NOSYSTEM:'1', GIT_CONFIG_GLOBAL:'/dev/null', GIT_ALLOW_PROTOCOL:r.localSource?'file':r.method==='ssh'?'ssh':'https',
     GIT_SSH_COMMAND:['ssh',...sshOptions].join(' '),
     GIT_LITERAL_PATHSPECS:['check-ignore','log'].includes(args[0])?'0':'1', GIT_DIR:r.meta, GIT_WORK_TREE:r.dir, LC_ALL:'C'};
+  if (r.commitDate) {
+    env.GIT_AUTHOR_DATE = env.GIT_COMMITTER_DATE = r.commitDate;
+  }
   try {
     const {stdout} = await exec('git', ['-c','core.hooksPath=/dev/null','-c','credential.helper=',
       '-c','credential.helper=!gh auth git-credential','-c','http.followRedirects=false',
@@ -187,7 +190,15 @@ async function refs(r,url) {
   return list ? list.split('\n').sort() : [];
 }
 
-async function stageSource(scope,row,source,root) {
+function parseSource(value) {
+  if (typeof value!=='string') throw new DeliveryError('来源无效');
+  if (!value.startsWith('module:')) return {source:value};
+  const match=/^module:([a-zA-Z0-9_-][a-zA-Z0-9_./-]*)[|]([^|]+)$/.exec(value);
+  if (!match || /[.][.]|[/][.]|[/][/]|[/]$/.test(match[1])) throw new DeliveryError('模块目录无效');
+  return {source:match[2],directory:match[1]};
+}
+
+async function stageSource(scope,row,{source,directory},root) {
   const r={...row,method:'gh',meta:mkdtempSync(join(root,'meta-')),
     dir:mkdtempSync(join(root,'files-')),url:'https://github.com/'+row.path+'.git'};
   await git(r,'init','--quiet','--template=');
@@ -207,8 +218,21 @@ async function stageSource(scope,row,source,root) {
       from='https://github.com/'+source+'.git';
     }
     const reader=source.startsWith('local:')?{...r,localSource:true}:r;
-    await git(reader,'fetch','--no-recurse-submodules','--no-tags',from,
-      'refs/heads/*:refs/heads/*','refs/tags/*:refs/tags/*');
+    if (directory) {
+      // 无父提交，仅目标目录树可达。固定提交时间，重试时不产生新的历史。
+      const ref='refs/heads/'+row.branch;
+      await git(reader,'fetch','--no-recurse-submodules','--no-tags','--depth=1',from,ref);
+      const tree=await git(r,'rev-parse','--verify','FETCH_HEAD:'+directory);
+      if (!oid.test(tree) || await git(r,'cat-file','-t',tree)!=='tree') {
+        throw new DeliveryError('请选择有效的模块目录');
+      }
+      r.commitDate=await git(r,'show','-s','--format=%cI','FETCH_HEAD');
+      const commit=await git(r,'commit-tree',tree,'-m','导入项目模块');
+      await git(r,'update-ref',ref,commit);
+    } else {
+      await git(reader,'fetch','--no-recurse-submodules','--no-tags',from,
+        'refs/heads/*:refs/heads/*','refs/tags/*:refs/tags/*');
+    }
     // 在任何外发之前检查全部分支和标签，疑似密钥、私有配置需人工处理。
     const secret='(BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[a-zA-Z0-9]{20,}|AKIA[A-Z0-9]{16}|(password|secret|api[_-]?key)[[:space:]]*[:=][[:space:]]*[^ $<{]{8,})';
     if (await git(r,'log','--all','-i','-G'+secret,'--format=%H','-1') ||
@@ -237,7 +261,7 @@ export async function prepareMigration(scope,job) {
   validate(rows);
   const destinations=new Set(rows.map(r=>r.path.toLowerCase()));
   if (!Array.isArray(sources) || sources.length!==rows.length || destinations.size!==rows.length ||
-      sources.some(s=>typeof s!=='string'||destinations.has(s.toLowerCase())) ||
+      sources.some(s=>destinations.has(parseSource(s).source.toLowerCase())) ||
       !['code','docs'].every(k=>rows.some(r=>r.kind===k)) || typeof reuse!=='boolean') {
     throw new DeliveryError('迁移源与目标不匹配');
   }
@@ -262,7 +286,7 @@ export async function prepareMigration(scope,job) {
       continue;
     }
     if (protectedStep) await privateTarget(scope,row,false);
-    const r=await stageSource(scope,row,sources[i],root);
+    const r=await stageSource(scope,row,parseSource(sources[i]),root);
     if (!protectedStep) {
       const dir=join(scope.cwd,row.kind,row.path);
       mkdirSync(dir,{recursive:true,mode:0o700});

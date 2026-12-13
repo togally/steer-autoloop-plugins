@@ -123,6 +123,7 @@ test('接入按授权分仓，保留本地和远端 Git 历史，冲突不覆盖
   mkdirSync(base);
   git(base,'init','-b','develop');
   writeFileSync(join(base,'src.txt'),'test');
+  mkdirSync(join(base,'module'));writeFileSync(join(base,'module','file.txt'),'module');
   git(base,'add','.');git(base,'commit','-m','initial');git(base,'tag','v1');
   git(base,'branch','extra');
   const head=git(base,'rev-parse','HEAD');
@@ -150,6 +151,17 @@ esac
   await assert.rejects(open(40,''),/未经确认/);
   await assert.rejects(open(39,'确认','local:../'),/无效/);
   assert.equal(readFileSync(join((await open(39)).cwd,'code/team/app/src.txt'),'utf8'),'test');
+  await assert.rejects(open(39,'确认','module:../bad|local:.'),/目录无效/);
+  await assert.rejects(open(39,'确认','module:module|team/app'),/不匹配/);
+  repositories[0].path='team/split';
+  await open(40);
+  await open(42,'确认','module:module|local:.');
+  await open(42,'确认','module:module|local:.');
+  const split=join(root,'team/split.git');
+  assert.equal(git(split,'ls-tree','--name-only','develop'),'file.txt');
+  assert.equal(git(split,'rev-list','--count','--all'),'1');
+  assert.equal(git(split,'for-each-ref','--format=%(refname)'),'refs/heads/develop');
+  repositories[0].path='team/app';
   await open(40);await open(41);
   const moved=await open(42);
   assert.equal(moved.migration.actions[0].refs,3);
