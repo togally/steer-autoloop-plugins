@@ -112,3 +112,54 @@ test('Skill 核验只返回指定目录和登记项的摘要，拒绝软链接�
   assert.equal(JSON.stringify(result).includes('private manual'),false);
   assert.equal(Object.keys(result[0].skills).length,3);
 });
+
+test('接入按授权分仓，保留本地和远端 Git 历史，冲突不覆盖',async t=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'steer-migration-')));
+  const path=process.env.PATH, real=execFileSync('which',['git'],{encoding:'utf8'}).trim();
+  t.after(()=>{process.env.PATH=path;rmSync(root,{recursive:true,force:true})});
+  const git=(cwd,...args)=>execFileSync(real,['-C',cwd,'-c','user.name=Test','-c','user.email=test@example.org',...args],
+    {encoding:'utf8',stdio:'pipe'}).trim();
+  const base=join(root,'work');
+  mkdirSync(base);
+  git(base,'init','-b','develop');
+  writeFileSync(join(base,'src.txt'),'test');
+  git(base,'add','.');git(base,'commit','-m','initial');git(base,'tag','v1');
+  git(base,'branch','extra');
+  const head=git(base,'rev-parse','HEAD');
+  writeFileSync(join(root,'git'),`#!/bin/sh
+export GIT_ALLOW_PROTOCOL=file
+exec "${real}" -c "url.file://${root}/.insteadOf=https://github.com/" "$@"
+`,{mode:0o700});
+  writeFileSync(join(root,'gh'),`#!/bin/sh
+if [ "$1" = repo ]; then exec "${real}" init --bare "${root}/$3.git"; fi
+case "$4" in
+  repos/*) printf '%s\\ttrue\\ttrue\\tfalse\\n' "\${4#repos/}" ;;
+  user) echo test ;;
+  *) exit 1 ;;
+esac
+`,{mode:0o700});
+  process.env.PATH=root+':'+path;
+  const task=randomUUID();
+  const repositories=[{kind:'code',path:'team/app',branch:'develop'},{kind:'docs',path:'team/spec',branch:'main'}];
+  const open=async (key,authorization='确认',source='local:.')=>{
+    const job={rule:{},context:{events:[{id:'steer-'+key}]},development:{task,step:1,attempt:1,
+      migrationEvent:String(key),config:{key,type:'rd.delivery'},repositories,authorizedAction:true,authorization,
+      migration:{sources:[source,''],reuse:false}}};
+    return prepareGithub(isolate(base,job),job);
+  };
+  await assert.rejects(open(40,''),/未经确认/);
+  await assert.rejects(open(39,'确认','local:../'),/无效/);
+  assert.equal(readFileSync(join((await open(39)).cwd,'code/team/app/src.txt'),'utf8'),'test');
+  await open(40);await open(41);
+  const moved=await open(42);
+  assert.equal(moved.migration.actions[0].refs,3);
+  await open(43);
+  const target=join(root,'team/app.git');
+  for (const ref of ['develop','extra','v1']) assert.equal(git(target,'rev-parse',ref),head);
+  assert.equal(git(join(root,'team/spec.git'),'log','-1','--format=%s','main'),'初始化项目文档');
+  git(base,'commit','--allow-empty','-m','different');
+  await assert.rejects(open(42),/已有不同历史/);
+  assert.equal(git(target,'rev-parse','develop'),head);
+  writeFileSync(join(base,'.env'),'fixture');git(base,'add','.env');git(base,'commit','-m','private');
+  await assert.rejects(open(42),/敏感数据/);
+});

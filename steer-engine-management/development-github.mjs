@@ -30,9 +30,9 @@ function validate(rows) {
 // 不读取业务目录的 Git 配置，不接受替换 URL、子模块、hooks 或交互式密码。
 async function git(r, ...args) {
   const env = {...githubEnvironment(), GIT_TERMINAL_PROMPT:'0',
-    GIT_CONFIG_NOSYSTEM:'1', GIT_CONFIG_GLOBAL:'/dev/null', GIT_ALLOW_PROTOCOL:r.method==='ssh'?'ssh':'https',
+    GIT_CONFIG_NOSYSTEM:'1', GIT_CONFIG_GLOBAL:'/dev/null', GIT_ALLOW_PROTOCOL:r.localSource?'file':r.method==='ssh'?'ssh':'https',
     GIT_SSH_COMMAND:['ssh',...sshOptions].join(' '),
-    GIT_LITERAL_PATHSPECS:args[0]==='check-ignore'?'0':'1', GIT_DIR:r.meta, GIT_WORK_TREE:r.dir, LC_ALL:'C'};
+    GIT_LITERAL_PATHSPECS:['check-ignore','log'].includes(args[0])?'0':'1', GIT_DIR:r.meta, GIT_WORK_TREE:r.dir, LC_ALL:'C'};
   try {
     const {stdout} = await exec('git', ['-c','core.hooksPath=/dev/null','-c','credential.helper=',
       '-c','credential.helper=!gh auth git-credential','-c','http.followRedirects=false',
@@ -164,4 +164,129 @@ export async function publish(scope,signal) {
   } catch (error) {
     throw new DeliveryError((completed.length?'已推送 '+completed.join('、')+'。':'')+error.message);
   }
+}
+
+// 所有凭据和写操作留在 Worker。模型只看到检出的文件和结构化回执。
+async function privateTarget(scope, row, create) {
+  const options={env:githubEnvironment(),cwd:process.env.HOME,timeout:30000,maxBuffer:8192};
+  try {
+    if (create) await exec('gh',['repo','create',row.path,'--private'],options);
+    const {stdout}=await exec('gh',['api','--hostname','github.com','repos/'+row.path,
+      '--jq','[.full_name,.private,.permissions.push,.archived] | @tsv'],options);
+    const [name,hidden,write,archived]=stdout.trim().split('\t');
+    if (name?.toLowerCase()!==row.path.toLowerCase() || hidden!=='true' || write!=='true' || archived!=='false') {
+      throw new Error();
+    }
+  } catch {
+    throw new DeliveryError(row.path+' · 创建或核对私有目标失败，请检查 gh、写权限及是否已存在');
+  }
+}
+
+async function refs(r,url) {
+  const list=await git(r,'ls-remote','--refs',url,'refs/heads/*','refs/tags/*');
+  return list ? list.split('\n').sort() : [];
+}
+
+async function stageSource(scope,row,source,root) {
+  const r={...row,method:'gh',meta:mkdtempSync(join(root,'meta-')),
+    dir:mkdtempSync(join(root,'files-')),url:'https://github.com/'+row.path+'.git'};
+  await git(r,'init','--quiet','--template=');
+  if (source) {
+    let from;
+    if (source.startsWith('local:')) {
+      const relative=source.slice(6);
+      if (!/^(?:[.]|[a-zA-Z0-9_-][a-zA-Z0-9_./-]*)$/.test(relative) || /\.\.|\/\./.test(relative)) {
+        throw new DeliveryError('本地源目录无效');
+      }
+      from=join(scope.baseDir,relative);
+      if (realpathSync(from)!==from || realpathSync(join(from,'.git'))!==join(from,'.git')) {
+        throw new DeliveryError('本地来源必须是已确认目录内的独立 Git 仓库');
+      }
+    } else {
+      if (!repo.test(source) || /\/(?:\.|\.\.)$/.test(source)) throw new DeliveryError('GitHub 来源无效');
+      from='https://github.com/'+source+'.git';
+    }
+    const reader=source.startsWith('local:')?{...r,localSource:true}:r;
+    await git(reader,'fetch','--no-recurse-submodules','--no-tags',from,
+      'refs/heads/*:refs/heads/*','refs/tags/*:refs/tags/*');
+    // 在任何外发之前检查全部分支和标签，疑似密钥、私有配置需人工处理。
+    const secret='(BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[a-zA-Z0-9]{20,}|AKIA[A-Z0-9]{16}|(password|secret|api[_-]?key)[[:space:]]*[:=][[:space:]]*[^ $<{]{8,})';
+    if (await git(r,'log','--all','-i','-G'+secret,'--format=%H','-1') ||
+        await git(r,'log','--all','--format=%H','-1','--',':(glob)**/.env',':(glob)**/*.pem',':(glob)**/id_rsa')) {
+      throw new DeliveryError(row.path+' · 历史可能含敏感数据，停止迁移');
+    }
+  } else {
+    if (row.kind!=='docs') throw new DeliveryError('缺少代码来源');
+    await git(r,'symbolic-ref','HEAD','refs/heads/'+row.branch);
+    await git(r,'commit','--quiet','--allow-empty','-m','初始化项目文档');
+  }
+  const head=await git(r,'rev-parse','--verify','refs/heads/'+row.branch+'^{commit}');
+  const lines=await git(r,'for-each-ref','--format=%(objectname)%09%(refname)','refs/heads','refs/tags');
+  r.expected=lines.split('\n').sort();
+  if (!oid.test(head) || r.expected.some(x=>!/^([a-f0-9]{40})\trefs\/(heads|tags)\//.test(x))) {
+    throw new DeliveryError('分支或标签异常');
+  }
+  r.head=head;
+  return r;
+}
+
+export async function prepareMigration(scope,job) {
+  const {input}=scope;
+  if (!input.migration || input.githubDelivery) return;
+  const {repositories:rows,migration:{sources,reuse},config:{key}}=input;
+  validate(rows);
+  const destinations=new Set(rows.map(r=>r.path.toLowerCase()));
+  if (!Array.isArray(sources) || sources.length!==rows.length || destinations.size!==rows.length ||
+      sources.some(s=>typeof s!=='string'||destinations.has(s.toLowerCase())) ||
+      !['code','docs'].every(k=>rows.some(r=>r.kind===k)) || typeof reuse!=='boolean') {
+    throw new DeliveryError('迁移源与目标不匹配');
+  }
+  const protectedStep=[40,41,42,43].includes(key);
+  if (protectedStep && (input.authorizedAction!==true || !input.authorization?.trim()
+       || input.migrationEvent!==scope.event || !/^[1-9]\d{0,18}$/.test(scope.event))) {
+    throw new DeliveryError('本轮迁移未经确认');
+  }
+  const account=await githubAccount(scope.home);
+  if (!account || account.method!=='gh') throw new DeliveryError('迁移需要在 Worker 配置 GitHub CLI');
+  scope.githubLogin=account.login;
+  const root=mkdtempSync(join(scope.cwd,'migration-'));
+  scope.cwd=join(root,'workspace');
+  mkdirSync(scope.cwd,{mode:0o700});
+  const actions=[];
+  const staged=[];
+  for (const [i,row] of rows.entries()) {
+    if (protectedStep && row.kind!==([40,42].includes(key)?'code':'docs')) continue;
+    if (key===40 || key===41) {
+      await privateTarget(scope,row,!reuse);
+      actions.push({target:row.path,private:true});
+      continue;
+    }
+    if (protectedStep) await privateTarget(scope,row,false);
+    const r=await stageSource(scope,row,sources[i],root);
+    if (!protectedStep) {
+      const dir=join(scope.cwd,row.kind,row.path);
+      mkdirSync(dir,{recursive:true,mode:0o700});
+      await git({...r,dir},'read-tree',r.head);
+      await git({...r,dir},'checkout-index','--all');
+    } else {
+      const existing=await refs(r,r.url);
+      if (existing.length && !(reuse && !sources[i] && existing.some(x=>x.endsWith('\trefs/heads/'+row.branch)))
+          && existing.join('\n')!==r.expected.join('\n')) {
+        throw new DeliveryError(row.path+' · 目标已有不同历史，未覆盖');
+      }
+      if (!existing.length) staged.push(r);
+      else if (!sources[i]) r.expected=existing;
+    }
+    actions.push({target:r.path,refs:r.expected.length,digest:sha(r.expected.join('\n'))});
+  }
+  for (const r of staged) {
+    // 空租约仅允许创建缺失引用。服务端拒绝并发写入时整仓终止，不覆盖任何远端引用。
+    const names=r.expected.map(line=>line.split('\t')[1]);
+    await git(r,'push','--atomic',...names.map(n=>'--force-with-lease='+n+':'),r.url,...names.map(n=>n+':'+n));
+    if ((await refs(r,r.url)).join('\n')!==r.expected.join('\n')) {
+      throw new DeliveryError(r.path+' · 远端引用核对失败');
+    }
+  }
+  scope.migration={key,event:scope.event,repositories:rows,actions};
+  job.rule.prompt+='\nGit 由 Worker 完成，禁止自行操作远端。只核对本步结果并在根目录提交报告。'+JSON.stringify(actions);
 }
