@@ -39,3 +39,35 @@ test('跨工作区交接只接收复核过的文本，输入和摘要变化时�
   const bad=job();bad.development.task='../outside';
   assert.throws(()=>isolate(a,bad));
 });
+
+test('Agent 的提示词和 Skill 独立继承，关闭定制不污染下一步或模型',async t=>{
+  const {mkdirSync}=await import('node:fs');
+  const {prepareGithub}=await import('../steer-engine-management/development-work.mjs');
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'steer-defaults-')));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  for(const key of ['base','other']){
+    const path=join(root,'.agents','skills',key);
+    mkdirSync(path,{recursive:true});
+    writeFileSync(join(path,'SKILL.md'),key);
+    writeFileSync(join(path,'ref.md'),'ref-'+key);
+  }
+  const agent={model:'gpt-6.3-astra',effort:'medium'};
+  for(const [instruction,skill,wantPrompt,wantSkill] of [
+    [null,null,'BASE','base'],['TASK','other','TASK','other'],['TASK',null,'TASK','base'],
+    [null,'other','BASE','other'],['','', 'BASE',null],[null,null,'BASE','base']
+  ]){
+    const job={rule:{prompt:'BASE',skill:'base'},agent:{...agent},context:{events:[{id:'steer-23'}]},
+      development:{task:randomUUID(),step:0,attempt:1,config:{instruction,skill}}};
+    const scope=await prepareGithub(isolate(root,job),job);
+    assert.equal(job.rule.skill,wantSkill);
+    assert.equal(job.rule.prompt.split('\n')[0],wantPrompt);
+    assert.equal(job.rule.prompt.includes(wantPrompt==='BASE'?'TASK':'BASE'),false);
+    assert.deepEqual(job.agent,agent);
+    if (wantSkill) {
+      const path=job.rule.prompt.split('不可将路径').at(0).split('列入交付：').at(-1);
+      assert.ok(path.startsWith(scope.cwd+'/'));
+      assert.equal(readFileSync(path,'utf8'),wantSkill);
+      assert.equal(readFileSync(join(path,'..','ref.md'),'utf8'),'ref-'+wantSkill);
+    } else assert.equal(scope.skillHash,'');
+  }
+});

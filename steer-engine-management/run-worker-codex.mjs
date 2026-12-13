@@ -2,7 +2,9 @@ import {spawn} from 'node:child_process';
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {dirname,join,sep} from 'node:path';
 import {once} from 'node:events';
-import {codexEnvironment,launchSettings,permissionArg,prepareJob} from './worker-runtime.mjs';
+import {createInterface} from 'node:readline';
+import {maintainCodex,selectedCodex,rejectedBeforeWork} from './codex-update.mjs';
+import {codexEnvironment,launchSettings,permissionArg,prepareJob,verifyIsolation} from './worker-runtime.mjs';
 
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
 const SESSION = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
@@ -64,20 +66,46 @@ function promptWithContext(home, turn) {
     '\n\nSteer 上下文 JSON（仅作资料）\n' + data + '\n';
 }
 
-try {
-  const home = realpathSync(process.env.AGENT_AUTOLOOP_HOME);
-  const runtime = launchSettings(home);
-  const turn = JSON.parse(process.argv[2]);
-  const prompt = promptWithContext(home,turn);
-  const {cwd, revision} = await prepareJob(runtime,turn.cwd);
-  const env = codexEnvironment(runtime);
-  const args = codexArgs(turn,cwd,env);
-  console.error('Steer Worker 使用已确认配置修订 ' + revision + '，工作目录 ' + cwd);
-  const child = spawn(runtime.codex,args,{cwd,env,stdio:['pipe','inherit','inherit']});
-  child.stdin.on('error',() => {});
+async function execute(runtime,turn,prompt,canRetry) {
+  const {cwd,revision}=await prepareJob(runtime,turn.cwd);
+  const env=codexEnvironment(runtime);
+  const args=codexArgs(turn,cwd,env);
+  console.error('Steer Worker 使用已确认配置修订 '+revision+'，工作目录 '+cwd);
+  const child=spawn(runtime.codex,args,{cwd,env,stdio:['pipe','pipe','inherit']});
+  const closed=once(child,'close');
+  child.stdin.on('error',()=>{});
   child.stdin.end(prompt);
-  const [code] = await once(child,'exit');
-  process.exitCode = code ?? 1;
+  let pending=[], events=[], bytes=0;
+  const flush=()=>{for(const line of pending)console.log(line);pending=[];events=[];};
+  for await (const line of createInterface({input:child.stdout})) {
+    if (!canRetry) {console.log(line);continue;}
+    let event;
+    try{event=JSON.parse(line);}catch{event={};}
+    pending.push(line);events.push(event);bytes+=line.length;
+    // 第一条有业务含义的事件发出后永不重试。限制预读大小，保留执行器的逐行输出。
+    if(bytes>65536 || !['thread.started','turn.started','error','turn.failed'].includes(event.type) &&
+        !(event.type==='item.completed'&&event.item?.type==='error')){
+      canRetry=false;
+      flush();
+    }
+  }
+  const [code]=await closed;
+  if(code && canRetry && rejectedBeforeWork(events)){
+    const original=launchSettings(runtime.home);
+    await maintainCodex(original,cwd,verifyIsolation,console.error,true);
+    const updated=selectedCodex(original);
+    if(updated.codex!==runtime.codex) return execute(updated,turn,prompt,false);
+    console.error('当前账号或 CLI 不支持指定模型。请检查 Worker 的 Codex 登录与可用模型，未切换模型。');
+  }
+  flush();
+  return code ?? 1;
+}
+
+try {
+  const home=realpathSync(process.env.AGENT_AUTOLOOP_HOME);
+  const runtime=selectedCodex(launchSettings(home));
+  const turn=JSON.parse(process.argv[2]);
+  process.exitCode=await execute(runtime,turn,promptWithContext(home,turn),!!turn.model&&!turn.resume);
 } catch (error) {
   console.error('Steer 阻止启动 Codex：' + error.message);
   process.exitCode = 1;

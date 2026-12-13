@@ -170,7 +170,7 @@ if (settings.worker) {
 }
 if (!settings.hub && !settings.worker) throw new Error('Autoloop 实例没有引擎或 Worker');
 
-for (const name of ['worker-launch.cjs','worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','minimax-cli.mjs','glm-cli.mjs','glm-provider.mjs','model-provider.mjs','directory-operations.mjs','workers.mjs',
+for (const name of ['worker-launch.cjs','codex-update.mjs','github-account.mjs','worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','minimax-cli.mjs','glm-cli.mjs','glm-provider.mjs','model-provider.mjs','directory-operations.mjs','workers.mjs',
   'worker-mqtt-bridge.mjs','worker-mqtt-transport.mjs']) {
   const source = join(import.meta.dirname,name);
   const dest = join(home,'plugins','steer-engine-management',name);

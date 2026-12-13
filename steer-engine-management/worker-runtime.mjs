@@ -246,6 +246,10 @@ export async function watchRuntimeConfig(home, signal, log) {
       const runtime = launchSettings(home);
       const snapshot = await getSnapshot(home);
       const root = await synchronize(runtime,snapshot);
+      if (runtime.codex && snapshot.workingRootStatus==='CONFIRMED') {
+        const {maintainCodex}=await import('./codex-update.mjs');
+        void maintainCodex(runtime,root,verifyIsolation,log).catch(()=>log('Worker Codex 自动检查未完成'));
+      }
       await processDirectoryCommands(runtime,snapshot,root);
       if (snapshot.workingRootStatus==='CONFIRMED' && Date.now()-lastSkillCheck>55000) {
         lastSkillCheck=Date.now();
