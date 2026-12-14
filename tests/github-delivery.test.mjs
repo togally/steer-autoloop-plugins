@@ -47,21 +47,55 @@ esac
     mkdirSync(dirname(dest),{recursive:true});
     git(temp,'clone','--bare',temp,dest);
   }
-  const open=async (event,previous=[],repos=repositories)=>{
-    const job={rule:{},context:{events:[{id:'steer-'+event}]},development:{task,step:previous.length,attempt:1,
+  const open=async (event,previous=[],repos=repositories,branchPolicy,taskId=task)=>{
+    const job={rule:{},context:{events:[{id:'steer-'+event}]},development:{task:taskId,branchPolicy,step:previous.length,attempt:1,
       config:{instruction:'验收',type:'rd.develop'},previous,githubDelivery:true,repositories:repos}};
-    return prepareGithub(isolate(mkdtempSync(join(root,'worker-')),job),job);
+    return prepareGithub({...isolate(mkdtempSync(join(root,'worker-')),job),home:root},job);
   };
   const finish=(scope,changes)=>{
     const files=Object.entries(changes).map(([name,text])=>{
       writeFileSync(join(scope.cwd,name),text);
       return {name,sha256:createHash('sha256').update(text).digest('hex')};
     });
-    writeFileSync(join(scope.cwd,scope.name),JSON.stringify({files,evidence:'检查改动和分支的实际结果',task,event:scope.event}));
+    writeFileSync(join(scope.cwd,scope.name),JSON.stringify({files,evidence:'检查改动和分支的实际结果',task:scope.task,event:scope.event}));
     return deliver(scope,'交付完成',async()=>{});
   };
   await assert.rejects(open('100',[],[{...repositories[0],path:'team/../bad'}]),/清单|无效/);
   await assert.rejects(open('100',[],[{...repositories[0],path:'team/denied'}]),/权限/);
+  const managed=randomUUID(), policy={skill:'@role/steer-branch-management',version:'1.0.0'};
+  const start=await open('111',[],repositories,policy,managed);
+  const original=start.repos.map(r=>[r.before,r.before]);
+  for(const [i,r] of repositories.entries()){
+    assert.equal(git(join(root,r.path+'.git'),'rev-parse','steer/'+managed+'/'+r.kind),original[i][0]);
+  }
+  const api=join(root,'team/api.git');
+  const clone=mkdtempSync(join(root,'upstream-'));
+  git(clone,'clone',api,'.');
+  writeFileSync(join(clone,'progress.txt'),'upstream');
+  git(clone,'add','.');git(clone,'commit','-m','upstream');git(clone,'push');
+  const resume=await open('112',[],repositories,policy,managed);
+  assert.equal(resume.repos[0].before,original[0][0]);
+  const legacy=await open('113',[],repositories,{...policy,heads:original},randomUUID());
+  assert.equal(legacy.repos[0].before,original[0][0]);
+  const sync={...policy,heads:original,skill:'@role/steer-branch-integration'};
+  const merged=await open('114',[],repositories,sync,managed);
+  assert.equal(readFileSync(join(merged.cwd,'code/team/api/progress.txt'),'utf8'),'upstream');
+  const checked=await finish(merged,{'check.txt':'verified'});
+  const heads=JSON.parse(checked.output).github;
+  assert.equal(git(api,'rev-parse',heads[0][1]+'^2'),git(api,'rev-parse','develop'));
+  const synced=await open('117',[],repositories,{...sync,heads},managed);
+  synced.input.config.key=46;
+  await assert.rejects(finish(synced,{'check.txt':'verified'}),/提审需要/);
+  const conflict=await open('118',[],repositories,{...policy,heads},managed);
+  const changed=await finish(conflict,{'code/team/api/progress.txt':'task'});
+  writeFileSync(join(clone,'progress.txt'),'external');
+  git(clone,'commit','-am','change');git(clone,'push');
+  const next=JSON.parse(changed.output).github;
+  await assert.rejects(open('119',[],repositories,{...sync,heads:next},managed),/集成冲突/);
+  assert.equal(git(api,'rev-parse','steer/'+managed+'/code'),next[0][1]);
+  git(api,'update-ref','refs/heads/steer/'+managed+'/code',original[0][0]);
+  await assert.rejects(open('115',[],repositories,{...policy,heads},managed),/外部提交/);
+  await assert.rejects(open('116',[],repositories,{...policy,heads},randomUUID()),/缺失/);
   const first=await open('101');
   const changes={'code/team/api/api.js':'api','code/team/web/web.js':'web','docs/team/spec/spec.md':'spec'};
   const proof=await finish(first,changes);

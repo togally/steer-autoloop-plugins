@@ -1,8 +1,9 @@
 import {githubEnvironment,githubAccount,sshOptions} from './github-account.mjs';
 // 仅可信 Worker 进程访问 GitHub。执行器只看到检出的文件，Git 元数据和凭据不在工作区内。
+import {writeFileSync} from 'node:fs';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {mkdirSync, mkdtempSync, realpathSync} from 'node:fs';
+import {existsSync, readFileSync, mkdirSync, mkdtempSync, realpathSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 
@@ -63,6 +64,22 @@ export async function checkout(scope) {
   if (!/^[a-f0-9-]{36}$/.test(scope.task) || !/^[1-9]\d{0,18}$/.test(scope.event)) {
     throw new DeliveryError('任务编号无效');
   }
+  const policy=input.branchPolicy;
+  const integrate=policy?.skill==='@role/steer-branch-integration';
+  const pins=[];
+  let pinFile, saved;
+  if (policy) {
+    if (!scope.home || input.migration || !policy.version ||
+        (!integrate && policy.skill!=='@role/steer-branch-management') ||
+        (policy.heads && (!Array.isArray(policy.heads) || policy.heads.length!==input.repositories.length ||
+          policy.heads.some(pair=>!Array.isArray(pair)||pair.length!==2||pair.some(h=>!oid.test(h)))))) {
+      throw new DeliveryError('任务分支规则或仓库回执不完整');
+    }
+    const dir=join(scope.home,'steer-node','branch-pins');
+    mkdirSync(dir,{recursive:true,mode:0o700});
+    pinFile=join(dir,scope.task+'.json');
+    if (existsSync(pinFile)) saved=JSON.parse(readFileSync(pinFile,'utf8'));
+  }
   const account=await githubAccount(scope.home);
   if (!account) throw new DeliveryError('请在接单 Worker 上配置 GitHub 账号或 SSH 密钥');
   scope.githubLogin=account.login;
@@ -80,32 +97,103 @@ export async function checkout(scope) {
     mkdirSync(r.dir,{recursive:true,mode:0o700});
     if (realpathSync(r.dir)!==r.dir) throw new DeliveryError('GitHub 任务目录冲突');
     await git(r,'init','--quiet','--template=');
-    r.remote = await remote(r);
-    await git(r,'fetch','--no-tags','--no-recurse-submodules','--depth=1', r.url,
-      r.remote ? r.ref : 'refs/heads/'+row.branch);
-    r.before = await git(r,'rev-parse','--verify','FETCH_HEAD^{commit}');
-    if (!oid.test(r.before) || r.remote && r.before!==r.remote) throw new DeliveryError(row.path+' · 拉取期间分支已变化');
-    const prior = input.previous?.find(item=>item.output)?.output;
-    const expected = prior && JSON.parse(prior).github?.[scope.repos.length];
-    if (expected && (expected[1]!==r.before && !r.remote || !r.remote && expected[0]!==expected[1])) {
-      throw new DeliveryError(row.path+' · 上游提交或基准已变化，请核对');
+    // 同时核对任务与基准分支。专用镜像只加速对象传输，权限和提交始终以在线查询为准。
+    const baseRef='refs/heads/'+row.branch;
+    const refs=(await git(r,'ls-remote','--refs',r.url,r.ref,baseRef)).split('\n').filter(Boolean);
+    const tips=new Map(refs.map(line=>{
+      const [hash,name]=line.split('\t');
+      if (!oid.test(hash) || ![r.ref,baseRef].includes(name)) throw new DeliveryError(row.path+' · 远端分支异常');
+      return [name,hash];
+    }));
+    r.remote=tips.get(r.ref)||'';
+    const pos=scope.repos.length;
+    const pin=saved?.[pos];
+    if (saved && (saved.length!==input.repositories.length || pin?.prefix!==prefix ||
+        pin.branch!==row.branch || !oid.test(pin.head))) throw new DeliveryError('任务仓库清单已变化');
+    const pair=policy?.heads?.[pos];
+    const initial=pair?.[1] || pin?.head;
+    if (policy && (!tips.has(baseRef) || (!r.remote && pair && pair[0]!==pair[1]))) {
+      throw new DeliveryError(row.path+' · 基准或已修改的任务分支缺失');
     }
-    if (r.remote) {
-      const origin = await git(r,'log','-1','--format=%s',r.remote);
-      if (!origin.startsWith('Steer '+scope.task+' '+row.kind+' ') ||
-        expected && expected[1]!==r.before && !origin.includes(' step '+(input.step+1)+' event ')) throw new DeliveryError(row.path+' · 任务分支有外部提交，请核对');
+    const selected=r.remote?r.ref:baseRef;
+    const expectedHead=tips.get(selected);
+    if (!expectedHead) throw new DeliveryError(row.path+' · 缺少基准分支，请核对仓库权限');
+    const cache=scope.home && join(scope.home,'steer-node','module-cache',row.path+'.git');
+    const opts=['fetch','--no-tags','--no-recurse-submodules','--depth=1'];
+    if (cache && existsSync(cache) && realpathSync(cache)===cache) {
+      const mirror={...r,meta:cache};
+      if (await remote({...mirror,localSource:true,url:cache,ref:selected})!==expectedHead) {
+        // 基准和任务分支只能快进，镜像过期或分叉时直接使用远端。
+        try {await git(mirror,'fetch','--update-head-ok','--no-tags','--no-recurse-submodules',r.url,selected+':'+selected);}
+        catch { /* 下方独立核对实际提交 */ }
+      }
+      if (await remote({...r,localSource:true,url:cache,ref:selected})===expectedHead) {
+        await git({...r,localSource:true},...opts,cache,selected);
+      } else await git(r,...opts,r.url,selected);
+    } else await git(r,...opts,r.url,selected);
+    r.before = await git(r,'rev-parse','--verify','FETCH_HEAD^{commit}');
+    if (r.before!==expectedHead) throw new DeliveryError(row.path+' · 拉取期间分支已变化');
+    if (policy) {
+      pins.push({prefix,branch:row.branch,head:initial||r.before});
+      if (r.remote && r.remote!==initial) {
+        const subject=await git(r,'log','-1','--format=%s',r.remote);
+        const parent=(await git(r,'cat-file','-p',r.remote)).split('\n')[1];
+        if (!initial || subject!=='Steer '+scope.task+' '+r.kind+' step '+(input.step+1)+' event '+scope.event
+            || parent!=='parent '+initial) throw new DeliveryError(row.path+' · 任务分支有外部提交，请核对');
+      }
+      if (!r.remote && initial && initial!==r.before) {
+        // 旧任务未改过该仓库。仅允许从已核验且仍属基准历史的提交补建。
+        await git(r,'fetch','--no-tags','--unshallow',r.url,baseRef);
+        await git(r,'merge-base','--is-ancestor',initial,r.before);
+        r.before=initial;
+      }
+      if (integrate) {
+        r.baseRef=baseRef;
+        r.base=tips.get(baseRef);
+        if (r.base!==r.before) {
+          const shallow=await git(r,'rev-parse','--is-shallow-repository');
+          await git(r,'fetch','--no-tags',...(shallow==='true'?['--unshallow']:[]),r.url,baseRef,r.remote?r.ref:baseRef);
+          if (await git(r,'merge-base',r.before,r.base)!==r.base) {
+            if ([15,16,46].includes(input.config.key)) throw new DeliveryError(row.path+' · 基准更新，请重新集成并回归后再提审');
+            try { r.tree=await git(r,'merge-tree','--write-tree',r.before,r.base); }
+            catch { throw new DeliveryError(row.path+' · 分支集成冲突，请人工处理并回归'); }
+          }
+        }
+      }
+    } else {
+      const prior = input.previous?.find(item=>item.output)?.output;
+      const expected = prior && JSON.parse(prior).github?.[scope.repos.length];
+      if (expected && (expected[1]!==r.before && !r.remote || !r.remote && expected[0]!==expected[1])) {
+        throw new DeliveryError(row.path+' · 上游提交或基准已变化，请核对');
+      }
+      if (r.remote) {
+        const origin = await git(r,'log','-1','--format=%s',r.remote);
+        if (!origin.startsWith('Steer '+scope.task+' '+row.kind+' ') ||
+          expected && expected[1]!==r.before && !origin.includes(' step '+(input.step+1)+' event ')) throw new DeliveryError(row.path+' · 任务分支有外部提交，请核对');
+      }
     }
     await git(r,'update-ref','HEAD',r.before);
-    await git(r,'read-tree',r.before);
+    await git(r,'read-tree',r.tree||r.before);
     await git(r,'checkout-index','--all');
     scope.repos.push(r);
+  }
+  // 先校验整组，再持久化基线。空租约确保并发创建不会覆盖现有分支。
+  if (policy) {
+    if (!saved) writeFileSync(pinFile,JSON.stringify(pins),{flag:'wx',mode:0o600});
+    for (const r of scope.repos) {
+      if (!r.remote) {
+        await git(r,'push','--no-follow-tags','--force-with-lease='+r.ref+':',r.url,r.before+':'+r.ref);
+        r.remote=r.before;
+      }
+      if (await remote(r)!==r.remote) throw new DeliveryError(r.path+' · 任务分支创建后核验失败');
+    }
   }
 }
 
 export function instructions(scope) {
   if (!scope.repos) return '';
   return ['已从 GitHub 检出本任务仓库。目录对应关系如下',
-    ...scope.repos.map(r => r.prefix+' · '+(r.kind==='code'?'代码':'文档')+' · '+r.branch+' · '+r.before),
+    ...scope.repos.map(r => r.prefix+' · '+(r.kind==='code'?'代码':'文档')+' · '+(scope.input.branchPolicy?r.ref:r.branch)+' · '+r.before+(r.tree?' 已集成 '+r.base+'，须验证合并结果':'')),
     '业务代码只改 code 下对应仓库，需求、设计和测试文档只改 docs 下对应仓库。交付路径须含上述完整目录前缀。',
     '无需运行 Git 或访问凭据。只把本轮要提交的文件及准确摘要列入清单。测试等无修改步骤可在工作区根目录交付核验记录。禁止删除文件。'].join('\n');
 }
@@ -138,8 +226,8 @@ export async function planPush(scope, files) {
     }
     const tree=await git(r,'write-tree');
     r.after=r.before;
-    if (tree!==await git(r,'rev-parse',r.before+'^{tree}')) {
-      r.after=await git(r,'commit-tree',tree,'-p',r.before,'-m',
+    if (r.tree || tree!==await git(r,'rev-parse',r.before+'^{tree}')) {
+      r.after=await git(r,'commit-tree',tree,'-p',r.before,...(r.tree?['-p',r.base]:[]),'-m',
         'Steer '+scope.task+' '+r.kind+' step '+(scope.input.step+1)+' event '+scope.event);
     }
     results.push([r.before,r.after]);
@@ -151,6 +239,15 @@ export async function publish(scope,signal) {
   const active=await githubAccount(scope.home);
   if (active?.login!==scope.githubLogin || active.method!==scope.repos[0].method) {
     throw new DeliveryError('Worker GitHub 身份已变化，请检查本机登录');
+  }
+  for (const r of scope.repos) {
+    if (r.base && await remote({...r,ref:r.baseRef})!==r.base) throw new DeliveryError(r.path+' · 集成时基准更新，请重新测试');
+  }
+  const proposal=scope.input.branchPolicy?.skill==='@role/steer-branch-integration' &&
+    scope.input.config.key===46;
+  if (proposal && (!scope.input.authorizedAction || !scope.input.authorization?.trim() ||
+      active.method!=='gh' || scope.repos.some(r=>r.before!==r.after))) {
+    throw new DeliveryError('提审需要本轮授权、GitHub CLI 和已验证的未改动分支');
   }
   const completed=[];
   try {
@@ -164,12 +261,39 @@ export async function publish(scope,signal) {
       if (await remote(r)!==r.after) throw new DeliveryError(r.path+' · 推送后未能核实远端提交');
       completed.push(r.path+' '+r.after.slice(0,12));
     }
+    if (proposal) {
+      for (const r of scope.repos) {
+        signal?.throwIfAborted();
+        if (r.after!==r.base && await git(r,'rev-parse',r.after+'^{tree}')!==await git(r,'rev-parse',r.base+'^{tree}')) {
+          await propose(r,scope.task);
+        }
+      }
+    }
   } catch (error) {
     throw new DeliveryError((completed.length?'已推送 '+completed.join('、')+'。':'')+error.message);
   }
 }
 
 // 所有凭据和写操作留在 Worker。模型只看到检出的文件和结构化回执。
+async function propose(r,task) {
+  const head=r.ref.slice('refs/heads/'.length);
+  const opts={env:githubEnvironment(),cwd:process.env.HOME,timeout:30000,maxBuffer:8192};
+  const api=async args=>(await exec('gh',['api','--hostname','github.com','repos/'+r.path+'/pulls',...args],opts)).stdout.trim();
+  try {
+    const owner=r.path.split('/')[0];
+    const list=()=>api(['-X','GET','-f','state=open','-f','head='+owner+':'+head,'-f','base='+r.branch,
+      '--jq','.[] | [.head.sha,.base.sha] | @tsv']);
+    if (await remote(r)!==r.after || await remote({...r,ref:r.baseRef})!==r.base) throw Error();
+    if (!await list()) {
+      await api(['-X','POST','-f','head='+head,'-f','base='+r.branch,'-F','draft=true',
+        '-f','title=Steer '+task+' '+r.kind,'-f','body=等待人工审核。任务提交 '+r.after,'--jq','.number']);
+    }
+    if (await list()!==r.after+'\t'+r.base) throw Error();
+  } catch {
+    throw new DeliveryError(r.path+' · 未能核对合并申请，请检查 GitHub 分支及授权');
+  }
+}
+
 async function privateTarget(scope, row, create) {
   const options={env:githubEnvironment(),cwd:process.env.HOME,timeout:30000,maxBuffer:8192};
   try {
