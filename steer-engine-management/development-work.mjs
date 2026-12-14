@@ -74,7 +74,7 @@ export function isolate(base,job){
     for(const part of packet.bundle?prior.files:packet.files){
       if(typeof part.content!=='string')throw Error('文件内容缺失');
       const bytes=Buffer.from(part.content,part.binary?'base64':'utf8');
-      if(hash(bytes)!==part.sha256||!permitted(part.name))throw Error('交接文件不匹配');
+      if(hash(bytes)!==part.sha256||!permitted(part.name)||(part.name.endsWith('.docx')&&(!part.binary||!validWord(bytes))))throw Error('交接文件不匹配');
       let parent=folder;
       const components=part.name.split('/');
       for(const segment of components.slice(0,-1))parent=directory(parent,segment);
@@ -103,9 +103,45 @@ export function isolate(base,job){
 }
 
 // 独立重读每份成果。校验失败只失去自动交接资格，保留原生回执供本人核对。
-const permitted=name=>typeof name==='string'&&/^[\p{L}\p{N}_-][\p{L}\p{N}._ /-]*\.(?:md|txt|json|html|css|java|ts|jsx|js|mjs|tsx|sql|xml|go|py|rs|swift|kt|kts|vue|scss|sh|rb|c|cpp|h|yml|yaml|toml|properties|gradle|png|jpg|jpeg|webp|svg|woff2)$/u.test(name)&&
+const permitted=name=>typeof name==='string'&&/^[\p{L}\p{N}_-][\p{L}\p{N}._ /-]*\.(?:md|txt|json|html|css|java|ts|jsx|js|mjs|tsx|sql|xml|go|py|rs|swift|kt|kts|vue|scss|sh|rb|c|cpp|h|yml|yaml|toml|properties|gradle|png|jpg|jpeg|webp|svg|docx|woff2)$/u.test(name)&&
   !name.includes('..')&&!name.includes('/.')&&!name.includes('//');
 const sensitive=/(?:Bearer\s+|PRIVATE KEY|(?:password|secret|api[_-]?key)\s*[=:]|\/Users\/|\/home\/|sk-[a-zA-Z0-9]{10})/i;
+// 只在内存校验普通 Word 文档，按解压后内容检查敏感信息。禁止宏、嵌入对象和外部引用。
+function validWord(bytes){
+  try {
+    const xml=execFileSync('python3',['-I','-c',String.raw`
+import io,sys,zipfile,re
+from xml.etree import ElementTree as ET
+with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as z:
+    names=z.namelist()
+    if len(names)>512 or len(names)!=len(set(names)) or sum(i.file_size for i in z.infolist())>12582912:
+        raise ValueError()
+    if not {'[Content_Types].xml','_rels/.rels','word/document.xml'}<=set(names):
+        raise ValueError()
+    for name in names:
+        if '..' in name or name.startswith('/') or chr(92) in name:
+            raise ValueError()
+        if name.endswith('/') or re.fullmatch(r'word/media/[a-zA-Z0-9_-]+[.](?:png|jpe?g)',name):
+            continue
+        if not name.endswith(('.xml','.rels')):
+            raise ValueError()
+        text=z.read(name).decode('utf-8-sig')
+        if re.search(r'<!DOCTYPE|<!ENTITY|macroEnabled|vbaProject|oleObject|altChunk',text,re.I):
+            raise ValueError()
+        root=ET.fromstring(text)
+        if any(e.get('TargetMode','').lower()=='external' for e in root.iter()):
+            raise ValueError()
+        if name=='word/document.xml' and not root.tag.endswith('}document'):
+            raise ValueError()
+        if name=='[Content_Types].xml' and 'wordprocessingml.document.main+xml' not in text:
+            raise ValueError()
+        print(text)
+        print(''.join(root.itertext()))
+`],{input:bytes,timeout:5000,encoding:'utf8',maxBuffer:26*1024*1024,stdio:'pipe'});
+    return !sensitive.test(xml);
+  } catch { return false; }
+}
+
 function snapshot(scope,summary){
   const manifest=JSON.parse(file(join(scope.cwd,scope.name),65536));
   if(manifest.event!==scope.event||manifest.task!==scope.task||typeof manifest.evidence!=='string'||
@@ -115,8 +151,9 @@ function snapshot(scope,summary){
   for(const entry of manifest.files){
     if(!permitted(entry.name)||entry.name===scope.name||names.has(entry.name))return;
     names.add(entry.name);
-    const binary=/\.(?:png|jpg|jpeg|webp|woff2)$/.test(entry.name);
+    const binary=/\.(?:png|jpg|jpeg|webp|docx|woff2)$/.test(entry.name);
     const bytes=file(join(scope.cwd,entry.name),12*1024*1024,true);
+    if(entry.name.endsWith('.docx') && !validWord(bytes))throw new DeliveryError('Word 文档验证失败，请核对文档内容及 Worker Python 3 环境');
     size+=bytes.length;
     if(size>12*1024*1024||hash(bytes)!==entry.sha256||sensitive.test(bytes.toString('utf8')))return;
     files.push({name:entry.name,sha256:entry.sha256,content:bytes.toString(binary?'base64':'utf8'),binary});

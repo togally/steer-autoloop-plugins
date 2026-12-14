@@ -90,3 +90,36 @@ test('批准的经验仅叠加到当前 Skill 副本，保留引擎默认提示�
     assert.equal(readFileSync(join(dir,'SKILL.md'),'utf8'),'原始约定');
   }
 });
+
+test('Word 文档作为二进制交接，拒绝伪装文档和压缩包内敏感内容',async t=>{
+  const {execFileSync}=await import('node:child_process');
+  const {unpack}=await import('../steer-engine-management/development-bundle.mjs');
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'steer-word-')));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const task=randomUUID(),name='规格.docx';
+  const job=()=>({rule:{},context:{events:[{id:'steer-23'}]},development:{task,step:0,attempt:1,config:{instruction:'验收'}}});
+  const scope=isolate(root,job());
+  const word=value=>execFileSync('python3',['-I','-c',`
+import sys,io,zipfile
+b=io.BytesIO()
+with zipfile.ZipFile(b,'w',zipfile.ZIP_DEFLATED) as z:
+    z.writestr('[Content_Types].xml','<Types>wordprocessingml.document.main+xml</Types>')
+    z.writestr('_rels/.rels','<Relationships/>')
+    z.writestr('word/document.xml','<w:document xmlns:w="urn:test">'+sys.argv[1]+'</w:document>')
+sys.stdout.buffer.write(b.getvalue())`,value]);
+  const save=bytes=>{
+    writeFileSync(join(scope.cwd,name),bytes);
+    const sha256=createHash('sha256').update(bytes).digest('hex');
+    writeFileSync(join(scope.cwd,scope.name),JSON.stringify({task,event:'23',evidence:'核对文档与交接内容',files:[{name,sha256}]}));
+    return prove(scope,'核验完成');
+  };
+  assert.throws(()=>save('bad'),/Word/);
+  assert.throws(()=>save(word('password=bad')),/Word/);
+  const bytes=word('修订稿'),receipt=save(bytes);
+  const files=unpack(receipt.transfer);
+  assert.equal(files[0].binary,true);
+  assert.deepEqual(Buffer.from(files[0].content,'base64'),bytes);
+  const next=job();
+  next.development.previous=[{output:receipt.output,files}];
+  assert.doesNotThrow(()=>isolate(root,next));
+});
