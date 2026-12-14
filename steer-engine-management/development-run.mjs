@@ -1,7 +1,7 @@
 // 只以当前节点登记的研发来源、唯一事件及其冻结的规则版本核对执行。
 import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
-import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
+import {lstatSync,readFileSync,writeFileSync,mkdirSync} from 'node:fs';
 import {developmentSource} from './builtin-source.mjs';
 
 const pathFor=(home,id)=>{
@@ -59,6 +59,17 @@ export function readProgress(home,id,p){
     if(rule?.to!==run.agent||!worker||p.development.target!==run.agent+' / '+worker)return;
     if(!run.claimed_at&&!run.finished_at&&!p.stop)return;
     const result={nativeEvent:p.nativeEvent,runId:String(run.id),worker,agent:run.agent,status:'RUNNING'};
+    // 租约失联不代表进程停止。仅交回核对，不自动创建下一轮或覆盖已有成果。
+    if(run.state==='unknown' && !run.finished_at && !p.stop && !run.cancel_at &&
+        [32,51].includes(p.development.config?.key)){
+      try{
+        lstatSync(join(home,'steer-node','development','proof-'+run.id+'.json'));
+      }catch(error){
+        if(error.code==='ENOENT'){
+          return {...result,status:'FAILED',output:'Worker 已失联，重试前请核对原进程已停止、远端任务分支与上轮交付一致。'};
+        }
+      }
+    }
     if(run.finished_at){
       result.status=run.state==='cancelled'?'STOPPED':run.last_result&&run.state==='done'?'DONE':'FAILED';
       result.output=String(run.summary||run.error||'').slice(0,500);

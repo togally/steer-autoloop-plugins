@@ -30,6 +30,8 @@ export function brokerEndpoint(value) {
 export function mqttClient(connection) {
   return mqtt.connect(brokerEndpoint(connection.brokerUri), {
     clientId:connection.clientId, username:connection.username, password:connection.password,
+    // 每次连接由下方 connect 回调主动订阅并核对授权，避免重复订阅返回空列表。
+    resubscribe:false,
     protocolVersion:5, clean:true, reconnectPeriod:2000, connectTimeout:8000,
     reconnectOnConnackError:true, rejectUnauthorized:true,
     ...(connection.caFile && {ca:[...getCACertificates('default'),readFileSync(connection.caFile)]}),

@@ -64,7 +64,19 @@ export async function checkout(scope) {
   if (!/^[a-f0-9-]{36}$/.test(scope.task) || !/^[1-9]\d{0,18}$/.test(scope.event)) {
     throw new DeliveryError('任务编号无效');
   }
-  const policy=input.branchPolicy;
+  let policy=input.branchPolicy;
+  // 旧事件没有分支策略。仅在运维已逐仓核对并固定本任务版本时，允许与上轮回执完全一致的事件续跑。
+  if (!policy && !input.migration && scope.home) {
+    const file=join(scope.home,'steer-node','branch-pins',scope.task+'.json');
+    if (existsSync(file)) {
+      const pins=JSON.parse(readFileSync(file,'utf8'));
+      const heads=JSON.parse(input.previous?.find(item=>item.output)?.output||'{}').github;
+      if (!Array.isArray(heads) || heads.length!==pins.length || heads.some((pair,i)=>pair[1]!==pins[i].head)) {
+        throw new DeliveryError('旧事件与任务固定版本不一致，请重新派发');
+      }
+      policy={skill:'@role/steer-branch-management',version:'legacy',heads};
+    }
+  }
   const integrate=policy?.skill==='@role/steer-branch-integration';
   const pins=[];
   let pinFile, saved;
@@ -206,8 +218,8 @@ export async function planPush(scope, files) {
   for (const r of scope.repos) {
     for (const file of files.filter(f => f.name.startsWith(r.prefix+'/'))) {
       const name = file.name.slice(r.prefix.length+1);
-      if (r.kind==='docs' && !/\.(md|txt|html|css|json|svg|png|jpe?g|webp|woff2)$/i.test(name)
-          || r.kind==='code' && /\.md$/i.test(name) && scope.repos.some(repo=>repo.kind==='docs')) {
+      if (r.kind==='docs' && !/\.(md|txt|html|css|json|svg|png|jpe?g|webp|docx|woff2)$/i.test(name)
+          || r.kind==='code' && /\.(md|docx)$/i.test(name) && scope.repos.some(repo=>repo.kind==='docs')) {
         throw new DeliveryError(r.path+' · 代码和文档交付目录不匹配');
       }
       const source=join(scope.doc,scope.event,file.name);
