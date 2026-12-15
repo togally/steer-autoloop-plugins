@@ -1,3 +1,4 @@
+import {history} from './development-handoff.mjs';
 import {liveResources} from './live-resources.mjs';
 import {bundleStore} from './development-bundle.mjs';
 // 已登记 Worker 的 Broker ACL 各自只允许发布自己的上行主题。
@@ -100,6 +101,9 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
       const payload=bundles.transfer(identity,message.payload||{});
       return payload?{status:200,payload}:workerReply(409,'研发文件不在该运行范围');
     }
+    if(query==='run'&&message.path.endsWith('/result')&&message.payload?.outcome==='cancelled'&&message.draft){
+      if(!bundles.pause(identity,message.draft))return workerReply(409,'断点交接校验失败');
+    }
     const timeout = Math.max(1,Date.parse(message.expiresAt)-Date.now());
     const request = new Request('http://127.0.0.1' + message.path,{
       method:message.method,
@@ -127,13 +131,19 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
       if(payload.job.development&&message.developmentVersion!==1){
         return workerReply(409,'请先更新 Worker 以支持独立研发工作区');
       }
+      let checkingHistory=!!payload.job.development?.handoff;
       try {
+        if(checkingHistory){
+          if(message.handoffVersion!==1)throw Error('交接协议版本不符');
+          history(join(dir,'development'),payload.job.development);
+          checkingHistory=false;
+        }
         await resources.apply(workerKey,payload.job);
       } catch {
-        const error='执行资源未通过校验，请检查引擎连接和已发布绑定';
+        const error=checkingHistory?'交付待核对，请检查前序记录、引擎与 Worker 版本':'执行资源未通过校验，请检查引擎连接和已发布绑定';
         const failed=await handle(new Request('http://127.0.0.1/v1/runs/'+run+'/result',{
           method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},
-          body:JSON.stringify({outcome:'failed',error})
+          body:JSON.stringify(checkingHistory?{outcome:'cancelled',summary:error}:{outcome:'failed',error})
         }),{name:workerKey,credentialSha256:registered.hash});
         log('资源校验失败 run='+run+' 回执状态='+failed.status);
         return workerReply(503,error);

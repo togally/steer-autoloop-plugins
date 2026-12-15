@@ -450,3 +450,13 @@ export async function prepareMigration(scope,job) {
   scope.migration={key,event:scope.event,repositories:rows,actions};
   job.rule.prompt+='\nGit 由 Worker 完成，禁止自行操作远端。只核对本步结果并在根目录提交报告。'+JSON.stringify(actions);
 }
+
+// 使用可信 Git 元数据枚举未提交文件，不读取被忽略目录。
+export async function changedFiles(scope){
+  const names=[];
+  for(const r of scope.repos||[]){
+    const changes=await git(r,'ls-files','--modified','--others','--exclude-standard','-z');
+    for(const item of changes.split('\0').filter(Boolean))names.push(r.prefix+'/'+item);
+  }
+  return names;
+}

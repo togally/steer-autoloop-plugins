@@ -28,6 +28,8 @@ export function grants(input){
 export function bundleStore(db){
   db.exec(`CREATE TABLE IF NOT EXISTS rd_transfer (
     identity TEXT PRIMARY KEY,task TEXT NOT NULL,event TEXT NOT NULL,allowed TEXT NOT NULL,expires INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS rd_drafts (
+    task TEXT NOT NULL,event TEXT NOT NULL,ref TEXT NOT NULL,PRIMARY KEY(task,event));
     CREATE TABLE IF NOT EXISTS rd_blocks (
     task TEXT NOT NULL,event TEXT NOT NULL,hash TEXT NOT NULL,part INTEGER NOT NULL,data TEXT NOT NULL,
     PRIMARY KEY(task,event,part));`);
@@ -35,7 +37,22 @@ export function bundleStore(db){
   const chunk=db.prepare('SELECT data FROM rd_blocks WHERE task=? AND event=? AND hash=? AND part=?');
   const save=db.prepare('INSERT OR IGNORE INTO rd_blocks VALUES(?,?,?,?,?)');
   return {
+    pause(identity,proof){
+      const info=lookup.get(identity,Date.now());
+      if(!info||!this.verify(identity,proof))return false;
+      const ref=JSON.parse(proof.output).bundle;
+      if(!ref)return false;
+      db.prepare('INSERT OR IGNORE INTO rd_drafts VALUES(?,?,?)').run(info.task,info.event,JSON.stringify(ref));
+      return true;
+    },
     bind(identity,job){
+      const input=job.development;
+      const prior=input.handoff?.resumeFrom;
+      if(prior){
+        const row=db.prepare('SELECT ref FROM rd_drafts WHERE task=? AND event=?').get(input.task,prior);
+        if(row)input.previous.push({draft:true,archive:true,event:prior,step:input.step,
+          output:JSON.stringify({summary:'未验收草稿，先核对基线和剩余事项，不能直接提交',files:[],bundle:JSON.parse(row.ref)})});
+      }
       const event=job.context.events[0].id.slice(6);
       db.prepare('DELETE FROM rd_transfer WHERE expires<=?').run(Date.now());
       db.prepare('INSERT OR IGNORE INTO rd_transfer VALUES(?,?,?,?,?)')
