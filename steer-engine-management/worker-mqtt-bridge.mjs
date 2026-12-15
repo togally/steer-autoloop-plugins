@@ -1,5 +1,5 @@
 import {exhausted} from './development-handoff.mjs';
-import {DeliveryError} from './development-github.mjs';
+import {BranchConflictError,DeliveryError} from './development-github.mjs';
 import {upload,download} from './development-bundle.mjs';
 // 本机原生 Autoloop Worker 仍用原生协议。跨机请求只能由本 Worker MQTT 连接发出。
 import {prepareDevelopment,prove,deliver,saveDraft} from './development-work.mjs';
@@ -14,6 +14,14 @@ const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const LOCAL_STATE = 'steer-node/worker-mqtt-loopback.json';
 const reply = (res,status,body) => res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'})
   .end(JSON.stringify(body));
+
+export function preparationFailure(input,error) {
+  // 同一事件的仓库版本已冻结，重复领取无法消除冲突。交回平台核对，保留显式重试。
+  if(input?.handoff && error instanceof BranchConflictError){
+    return {outcome:'cancelled',summary:'交付待核对，'+error.message.slice(0,430)};
+  }
+  return {outcome:'failed',error:error instanceof DeliveryError?error.message:'核对已确认工作目录、基准分支与 Skill 安装后重试'};
+}
 
 // 引擎按调度组提供 open，里面可能有别的邮件甚至未送达的提醒。
 // 单封新信独立分诊，续办、定时和混合任务仍使用引擎的完整上下文。
@@ -162,7 +170,7 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
           scopes.set(job.run,{...await prepareDevelopment(home,job),token:job.token});
         }catch(error){
           const failure=runtimeEnvelope('POST','/v1/runs/'+job.run+'/result',
-            {token:job.token,payload:{outcome:'failed',error:error instanceof DeliveryError?error.message:'核对已确认工作目录、基准分支与 Skill 安装后重试'}});
+            {token:job.token,payload:preparationFailure(job.development,error)});
           await rpc.request(failure.packet,{timeout:failure.timeout,signal:cancel.signal});
           answer.payload.job=null;
         }

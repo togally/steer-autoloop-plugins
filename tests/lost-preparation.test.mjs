@@ -6,6 +6,17 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {readProgress} from '../steer-engine-management/development-run.mjs';
 import {developmentSource} from '../steer-engine-management/builtin-source.mjs';
+import {BranchConflictError,DeliveryError} from '../steer-engine-management/development-github.mjs';
+import {preparationFailure} from '../steer-engine-management/worker-mqtt-bridge.mjs';
+
+test('仅支持交接的版本冲突立即交回核对，网络故障仍重试且未知错误不泄露',()=>{
+  const conflict=new BranchConflictError('team/docs');
+  const input={handoff:{version:'1'}};
+  assert.deepEqual(preparationFailure({},conflict),{outcome:'failed',error:conflict.message});
+  const fetch=new DeliveryError('team/docs · GitHub fetch 失败');
+  assert.deepEqual(preparationFailure(input,fetch),{outcome:'failed',error:fetch.message});
+  assert.doesNotMatch(preparationFailure(input,new Error('secret')).error,/secret/);
+});
 test('只读采集和需求修改租约失联须核对，其他步骤和错误身份不可自动转失败',t=>{
   const home=mkdtempSync(join(tmpdir(),'lost-preparation-'));
   const db=new DatabaseSync(join(home,'hub.db'));
@@ -34,5 +45,12 @@ test('只读采集和需求修改租约失联须核对，其他步骤和错误�
   const p={nativeEvent:'1',subject:'s',type:'rd.plan',development:{target:'a / w',handoff:{version:'1'}}};
   assert.equal(read(51).status,'STOPPED');
   assert.equal(readProgress(home,'3',p).status,'FAILED');
+  assert.equal(readProgress(home,'3',{...p,stop:true}).status,'STOPPED');
+  const failure=preparationFailure(p.development,new BranchConflictError('team/docs'));
+  assert.equal(failure.outcome,'cancelled');
+  db.prepare("UPDATE projections SET data=json_set(data,'$.state',?,'$.summary',?) WHERE collection='runs'").run(failure.outcome,failure.summary);
+  const progress=readProgress(home,'3',p);
+  assert.equal(progress.status,'FAILED');
+  assert.match(progress.output,/交付待核对，team\/docs · 任务分支与派单版本不一致/);
   assert.equal(readProgress(home,'3',{...p,stop:true}).status,'STOPPED');
 });
