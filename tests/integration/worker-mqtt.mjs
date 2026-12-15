@@ -261,10 +261,13 @@ try {
   const bundle=JSON.parse(proof.output).bundle;
   assert.ok(bundle.parts>1);
   const next={subject:subject.slice(0,-1)+'1',type:'rd.review',development:{...development,step:1,
-    config:{type:'rd.review',instruction:'核验交接'},target:'review / worker-b',previous:[{output:proof.output}]}};
+    config:{type:'rd.review',instruction:'核验交接'},target:'review / worker-b',previous:[],
+    handoff:{version:'1.0.0',instructions:'逐条核对'},ledger:[{step:0,event:'881',worker:'worker-a',
+      run:String(job.run),digest:proof.verifiedSha256}]}};
   freezeInput(home,'883',next);
   native.execute('ingest',[developmentSource,{id:'steer-883',type:next.type,subject:next.subject,summary:'复核',detail:'steer-rd/1'}]);
   const req=runtimeEnvelope('GET',workPath.replace('worker-a-stable','worker-b-verify'));
+  req.packet.handoffVersion=1;
   req.packet.developmentVersion=1;
   req.packet.agentDefaultsVersion=1;
   const claimB=await b.request(req.packet);
@@ -279,6 +282,21 @@ try {
     payload:{event:'999',id:bundle.id,part:0}});
   assert.equal((await b.request(wrong.packet)).status,409);
   console.log('两套 Worker 身份经 MQTT 完成跨目录二进制分片交接，未授权的事件读取被拒。');
+  const paused={...rd,development:{...development,previous:[],ledger:[],handoff:{version:'1',instructions:'核对清单'}}};
+  freezeInput(home,'884',paused);
+  native.execute('ingest',[developmentSource,{id:'steer-884',type:'rd.plan',subject,summary:'额度检查',detail:'steer-rd/1'}]);
+  const nextJob=(await request(workPath.replace('stable','rd'))).job;
+  assert.ok(nextJob.rule.prompt.includes('交接索引'));
+  const resultPath='/v1/runs/'+nextJob.run;
+  await request(resultPath+'/started',{method:'POST',token:nextJob.token,payload:{}});
+  writeFileSync(join(nextJob.rule.cwd,'steer-progress.md'),'已完成清点，待验证');
+  await request(resultPath+'/result',{method:'POST',token:nextJob.token,payload:{outcome:'failed',error:'insufficient_quota'}});
+  const pausedId=native.db.prepare('SELECT event_id FROM run_events WHERE run_id=?').get(nextJob.run).event_id;
+  const status=readProgress(home,'884',{...paused,nativeEvent:String(pausedId)});
+  assert.equal(status.status,'FAILED');
+  assert.match(status.output,/已保存/);
+  assert.equal(native.db.prepare('SELECT state FROM runs WHERE id=?').get(nextJob.run).state,'cancelled');
+  console.log('额度耗尽保留未验收草稿并停止原模型自动重试');
   assert.deepEqual(failures,[]);
   console.log('通过：新 Worker 用规范化主机名登记；MQTT 接入保留现有原生密钥；重复领证、接单、结果幂等；跨 Worker 和猜测运行号被拒；实时目录经专属主题到达。');
 } finally {

@@ -30,4 +30,9 @@ test('只读采集和需求修改租约失联须核对，其他步骤和错误�
   mkdirSync(join(home,'steer-node','development'),{recursive:true});
   writeFileSync(join(home,'steer-node','development','proof-2.json'),'{}');
   assert.equal(read(51).status,'RUNNING');
+  db.prepare("UPDATE projections SET data=json_set(data,'$.state','cancelled','$.summary','模型额度耗尽，已保存','$.finished_at','now') WHERE collection='runs'").run();
+  const p={nativeEvent:'1',subject:'s',type:'rd.plan',development:{target:'a / w',handoff:{version:'1'}}};
+  assert.equal(read(51).status,'STOPPED');
+  assert.equal(readProgress(home,'3',p).status,'FAILED');
+  assert.equal(readProgress(home,'3',{...p,stop:true}).status,'STOPPED');
 });

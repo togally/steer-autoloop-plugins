@@ -73,6 +73,9 @@ export function readProgress(home,id,p){
     if(run.finished_at){
       result.status=run.state==='cancelled'?'STOPPED':run.last_result&&run.state==='done'?'DONE':'FAILED';
       result.output=String(run.summary||run.error||'').slice(0,500);
+      if(!p.stop&&result.status==='STOPPED'&&p.development.handoff&&/^(?:模型额度耗尽|交付待核对)，/.test(result.output)){
+        result.status='FAILED';
+      }
       if(result.status==='DONE'){
         try{
           const proof=JSON.parse(readFileSync(join(home,'steer-node','development','proof-'+run.id+'.json'),'utf8'));

@@ -1,7 +1,8 @@
+import {exhausted} from './development-handoff.mjs';
 import {DeliveryError} from './development-github.mjs';
 import {upload,download} from './development-bundle.mjs';
 // 本机原生 Autoloop Worker 仍用原生协议。跨机请求只能由本 Worker MQTT 连接发出。
-import {prepareDevelopment,prove,deliver} from './development-work.mjs';
+import {prepareDevelopment,prove,deliver,saveDraft} from './development-work.mjs';
 import {createServer} from 'node:http';
 import {randomUUID,timingSafeEqual} from 'node:crypto';
 import {once} from 'node:events';
@@ -106,8 +107,24 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     const cancel = new AbortController();
     res.once('close',()=>cancel.abort());
     const {packet,timeout} = runtimeEnvelope(req.method,req.url,{payload,...(kind === 'run' && {token})});
-    if(kind==='work'){packet.developmentVersion=1;packet.agentDefaultsVersion=1;packet.githubVersion=1;packet.migrationVersion=1;}
+    if(kind==='work'){packet.handoffVersion=1;packet.developmentVersion=1;packet.agentDefaultsVersion=1;packet.githubVersion=1;packet.migrationVersion=1;}
     const run=Number(req.url.split('/')[3]);
+    const active=scopes.get(run);
+    if(kind==='run'&&req.url.endsWith('/result')&&active?.input.handoff&&active.token===token&&exhausted(payload)){
+      // 原生 failed 会再次调度同一模型。终止本次领取，由平台保留待核对和显式重试入口。
+      let note='没有可传递的文本草稿，请核对原工作区';
+      try{
+        const draft=await (active.draft??=saveDraft(active));
+        if(draft){
+          await upload(rpc,{run,token},cancel.signal,draft);
+          const bundle={id:draft.id,parts:draft.parts,event:active.event};
+          packet.draft={event:active.event,output:JSON.stringify({bundle})};
+          note='已保存可交接的文本草稿，其他文件请核对原工作区';
+        }
+      }catch{note='草稿上传失败，请核对原工作区';}
+      packet.payload={outcome:'cancelled',summary:'模型额度耗尽，'+note+'。切换模型后重试或改派。'};
+      packet.expiresAt=new Date(Date.now()+timeout).toISOString();
+    }
     if(kind==='run'&&req.url.endsWith('/result')&&scopes.has(run)&&payload?.outcome==='done'){
       try{
         const scope=scopes.get(run);
@@ -119,9 +136,12 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
           await upload(rpc,{run,token},cancel.signal,proof.transfer);
           delete proof.transfer;
         }
+        if(!proof&&scope.input.handoff)throw new DeliveryError('未取得可核对的成果或交接记录');
         packet.proof=proof;
       }catch(error){
-        if(scopes.get(run)?.input.githubDelivery) {
+        if(scopes.get(run)?.input.handoff&&error instanceof DeliveryError){
+          packet.payload={outcome:'cancelled',summary:'交付待核对，'+error.message.slice(0,430)};
+        }else if(scopes.get(run)?.input.githubDelivery||scopes.get(run)?.input.handoff) {
           packet.payload={outcome:'failed',error:error instanceof DeliveryError ?
             error.message.slice(0,480):'GitHub 交付校验失败，请核对成果清单、分支和权限'};
         }
