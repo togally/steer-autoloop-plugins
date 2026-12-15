@@ -1,3 +1,4 @@
+import {liveResources} from './live-resources.mjs';
 import {bundleStore} from './development-bundle.mjs';
 // 已登记 Worker 的 Broker ACL 各自只允许发布自己的上行主题。
 // 引擎按主题取身份，再由 Autoloop 原生 key 投影复核该身份。
@@ -18,6 +19,7 @@ const workerReply = (status,error) => ({status,payload:{error}});
 
 export function workerMqttHub({home,native,handle,settings,client,send,signal,log}) {
   const {engineId,engineEpoch} = settings;
+  const resources=liveResources({home,settings,send,log});
   const topicBase = 'steer/v1/steer/engines/' + engineId + '/workers/';
   const subscription = topicBase + '+/up/runtime';
   const dir = join(home,'steer-node');
@@ -125,6 +127,17 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
       if(payload.job.development&&message.developmentVersion!==1){
         return workerReply(409,'请先更新 Worker 以支持独立研发工作区');
       }
+      try {
+        await resources.apply(workerKey,payload.job);
+      } catch {
+        const error='执行资源未通过校验，请检查引擎连接和已发布绑定';
+        const failed=await handle(new Request('http://127.0.0.1/v1/runs/'+run+'/result',{
+          method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},
+          body:JSON.stringify({outcome:'failed',error})
+        }),{name:workerKey,credentialSha256:registered.hash});
+        log('资源校验失败 run='+run+' 回执状态='+failed.status);
+        return workerReply(503,error);
+      }
       if(payload.job.development)bundles.bind(digest(JSON.stringify([engineId,engineEpoch,workerKey,String(run),token])),payload.job);
       purgeRuns.run(Date.now());
       rememberRun.run(engineId,engineEpoch,workerKey,run,digest(token),Date.now()+SEVEN_DAYS);
@@ -144,6 +157,7 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
   }
 
   function message(topic,bytes,packet) {
+    if (resources.message(topic,bytes,packet)) return true;
     if (!topic.startsWith(topicBase) || !topic.endsWith('/up/runtime')) return false;
     const workerKey = topic.slice(topicBase.length,-'/up/runtime'.length);
     if (signal.aborted || !WORKER_KEY.test(workerKey)) return true;
