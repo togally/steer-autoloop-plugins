@@ -1,3 +1,4 @@
+import {resolutionIssue} from './development-preflight.mjs';
 // 仅通过平台签发的同任务清单读取历史，禁止按模型给出的路径或运行编号查找。
 import {renameSync,readFileSync,writeFileSync,realpathSync,lstatSync,mkdtempSync,mkdirSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
@@ -128,15 +129,8 @@ function revision(scope,manifest,index,files){
   const {input}=scope;
   if(!isRevision(input))return;
   const info=manifest.resolution;
-  if(['request','change','basis'].some(k=>typeof info?.[k]!=='string'||info[k].trim().length<8||info[k].length>200)
-      ||(info.request.trim()===input.feedback?.trim()&&info.request.trim().length<=20)
-      ||!Array.isArray(info.open)||info.open.some(s=>typeof s!=='string'||!s.trim()))
-    throw new DeliveryError('请结合问答说明实际诉求、正文差异、真实依据与未解决项');
-  let body;
-  try{body=JSON.parse(manifest.evidence)}catch{throw new DeliveryError('缺少结构化评审证据');}
-  if(!Array.isArray(body?.answers)||body.answers.length!==input.review.items.length||
-     (info.open.length&&!body.answers.some(a=>a.status==='待落实')))
-    throw new DeliveryError('未解决的诉求需逐项说明并标记待落实');
+  const issue=resolutionIssue(manifest,input.review.items.length,input.feedback);
+  if(issue)throw new DeliveryError(issue);
   if(input.config.key===51){
     const old=index.filter(r=>!r.draft).flatMap(row=>row.files);
     const main=name=>/\.(md|docx)$/i.test(name)&&!/(?:评审|复审|review|变更记录|修订说明)/i.test(name.split('/').at(-1));

@@ -256,3 +256,36 @@ test('交付前定位不支持的对照材料和摘要错误，工作区预检�
   assert.match(run([a,b]).stderr,/第 2 项摘要不符/);
   await assert.rejects(deliver(scope,'交付',()=>assert.fail()),/第 2 项摘要不符/);
 });
+
+test('交付前核对本轮未解决项、答复、交接顺序和复审依据，保留历史待审标记',async t=>{
+  const {spawnSync}=await import('node:child_process');
+  const {installPreflight}=await import('../steer-engine-management/development-preflight.mjs');
+  const cwd=realpathSync(mkdtempSync(join(tmpdir(),'steer-review-check-')));
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+  const scope={cwd,task:randomUUID(),event:'91',name:'steer-result-2-9.json',repos:[],
+    input:{handoff:{},config:{key:50},review:{mode:'verify',items:['核对资料']}},
+    readSet:{index:[{event:'44'}]}};
+  installPreflight(scope);
+  const bytes='V0.8 新增项待审';
+  writeFileSync(join(cwd,'核对.md'),bytes);
+  const gate={blockers:[],question:'',scope:'范围',source:'来源',exceptions:'限制',acceptance:'验收'};
+  const body={detail:'原稿待审状态保留',answers:[{id:1,status:'已修改',reply:'保留原文'}],gate};
+  const resolution={request:'仅核实两份原始文稿',change:'原件和变更引用已列出',basis:'对照原稿仍有待审标记',open:['缺少本轮第二份文稿']};
+  const handoff=[{event:'44',note:'已阅读交接资料并回查两份原件'}];
+  const run=()=>{
+    writeFileSync(join(cwd,scope.name),JSON.stringify({event:'91',task:scope.task,files:[
+      {name:'核对.md',sha256:createHash('sha256').update(bytes).digest('hex')}],
+      evidence:JSON.stringify(body),resolution,handoff}));
+    return spawnSync(process.execPath,['.steer-check.mjs'],{cwd,encoding:'utf8'});
+  };
+  assert.match(run().stderr,/待落实/);
+  body.answers[0].status='待落实';
+  gate.blockers.push('缺少本轮第二份文稿');
+  assert.equal(run().status,0);
+  resolution.open=[];gate.blockers=[];body.answers[0].status='已修改';
+  assert.equal(run().status,0);
+  assert.equal(readFileSync(join(cwd,'核对.md'),'utf8'),bytes);
+  delete gate.source;assert.match(run().stderr,/来源/);
+  handoff[0].event='42';assert.match(run().stderr,/索引/);
+  body.answers[0].id=2;assert.match(run().stderr,/编号/);
+});
