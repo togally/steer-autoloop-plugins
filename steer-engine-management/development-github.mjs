@@ -19,7 +19,7 @@ export class BranchConflictError extends DeliveryError {
   }
 }
 
-function validate(rows) {
+export function validate(rows) {
   if (!Array.isArray(rows) || !rows.length || rows.length > 32) throw new DeliveryError('请核对 GitHub 仓库清单');
   const seen = new Set();
   for (const r of rows) {
@@ -34,7 +34,7 @@ function validate(rows) {
 }
 
 // 不读取业务目录的 Git 配置，不接受替换 URL、子模块、hooks 或交互式密码。
-async function git(r, ...args) {
+export async function git(r, ...args) {
   const env = {...githubEnvironment(), GIT_TERMINAL_PROMPT:'0',
     GIT_CONFIG_NOSYSTEM:'1', GIT_CONFIG_GLOBAL:'/dev/null', GIT_ALLOW_PROTOCOL:r.localSource?'file':r.method==='ssh'?'ssh':'https',
     GIT_SSH_COMMAND:['ssh',...sshOptions].join(' '),
@@ -54,7 +54,7 @@ async function git(r, ...args) {
   }
 }
 
-async function remote(r) {
+export async function remote(r) {
   const data = await git(r, 'ls-remote', '--refs', r.url, r.ref);
   if (!data) return '';
   const [hash, ref] = data.split('\t');

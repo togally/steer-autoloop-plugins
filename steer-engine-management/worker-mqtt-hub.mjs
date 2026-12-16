@@ -166,12 +166,30 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
     return {status:response.status,payload};
   }
 
+  async function cleanup(command){
+    const {operationId,traceId,createdAt,expiresAt,payload}=command;
+    const worker=payload?.workerKey;
+    if(command.type!=='BRANCH_CLEANUP'||command.schemaVersion!==1||command.tenant!=='steer'||
+       command.engineId!==engineId||command.engineEpoch!==engineEpoch||!UUID.test(operationId)||
+       operationId!==traceId||!WORKER_KEY.test(worker)||!currentCredential(worker)||
+       !(Date.parse(createdAt)<=Date.now()+30000&&Date.parse(expiresAt)>Date.now()))return;
+    await publishPacket(client,workerTopics(engineId,worker).down,{...command,requestId:operationId},60);
+  }
+
   function message(topic,bytes,packet) {
     if (resources.message(topic,bytes,packet)) return true;
     if (!topic.startsWith(topicBase) || !topic.endsWith('/up/runtime')) return false;
     const workerKey = topic.slice(topicBase.length,-'/up/runtime'.length);
     if (signal.aborted || !WORKER_KEY.test(workerKey)) return true;
     const data = decoded(packet,bytes);
+    if(data?.type==='BRANCH_CLEANUP_RESULT'){
+      if(data.engineId===engineId && data.engineEpoch===engineEpoch && data.workerKey===workerKey &&
+          currentCredential(workerKey) && Array.isArray(data.results) && data.results.length<=32){
+        send(data.type,data.requestId,{clientId:settings.clientId,workerKey,task:data.task,event:data.event,
+          op:data.op,results:data.results,local:data.local},data.requestId).catch(()=>log('分支清理回执转发失败'));
+      }
+      return true;
+    }
     if (!data || data.type !== 'WORKER_RPC' || typeof data.path !== 'string') return true;
     const query = runtimeQuery(data.method,data.path);
     const remaining = Date.parse(data.expiresAt)-Date.now();
@@ -206,5 +224,5 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
     }).catch(error=>log('Worker MQTT 回包失败 '+(error.code || error.name)));
     return true;
   }
-  return {subscription,register,message};
+  return {subscription,register,cleanup,message};
 }

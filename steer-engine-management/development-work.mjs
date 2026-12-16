@@ -1,3 +1,4 @@
+import {captureInputs,sealRound} from './branch-rounds.mjs';
 import {permitted,manifestIssues,installPreflight} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
 import {prepareMigration, checkout, instructions, planPush, publish, DeliveryError} from './development-github.mjs';
@@ -248,6 +249,7 @@ export async function prepareGithub(scope,job) {
     job.rule.prompt+='\n本轮只从以下入口加载指定 Skill 和所需子文档，不要将其列入交付：'+join(local,'SKILL.md');
   }
   if (scope.repos) job.rule.prompt+='\n'+instructions(scope)+'\n'+installPreflight(scope);
+  await captureInputs(scope);
   return scope;
 }
 
@@ -269,6 +271,7 @@ export async function deliver(scope,summary,uploadFiles,signal) {
   }
   signal?.throwIfAborted();
   await publish(scope,signal);
+  await sealRound(scope,initial,proof).catch(()=>{});
   return proof;
 }
 

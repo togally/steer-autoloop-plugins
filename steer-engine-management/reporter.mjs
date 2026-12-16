@@ -206,6 +206,7 @@ export async function runReporter({options, signal, log}) {
       try {message=JSON.parse(bytes);} catch {return;}
       if(message.type==='WORKER_RUNTIME_CONFIG_SNAPSHOT' && topic===base+'down/command') return runtimeWorker.snapshot(message);
       enqueue(async()=>{
+        if(message.type==='BRANCH_CLEANUP' && topic===base+'down/command')return mqttWorker?.cleanup(message);
         if(message.type==='WORKER_CREDENTIAL_REGISTER' && topic===base+'down/command') {
           return mqttWorker?.register(message);
         }

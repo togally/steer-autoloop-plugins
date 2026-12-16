@@ -56,7 +56,7 @@ export async function publishPacket(client, topic, message, expiry) {
   await client.publishAsync(topic,json,{qos:1,retain:false,properties:{messageExpiryInterval:expiry}});
 }
 
-export function requestClient(connection, topics, {signal,log = () => {}} = {}) {
+export function requestClient(connection, topics, {signal,cleanup,log = () => {}} = {}) {
   const client = mqttClient(connection);
   let ready = false;
   const pending = new Map();
@@ -75,6 +75,11 @@ export function requestClient(connection, topics, {signal,log = () => {}} = {}) 
   client.on('message',(topic,bytes,packet)=>{
     if (topic !== topics.down) return;
     const message = decoded(packet,bytes);
+    if(message?.type==='BRANCH_CLEANUP' && cleanup){
+      cleanup(message).then(result=>result && publishPacket(client,topics.up,result,60))
+        .catch(()=>log('分支清理回执未送达'));
+      return;
+    }
     if (message) pending.get(message.requestId)?.finish(message);
   });
   const stop = () => {disconnected(); client.end(true);};
