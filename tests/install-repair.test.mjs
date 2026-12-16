@@ -21,6 +21,12 @@ test('插件依赖残缺时安装命令修复，完整时重复安装沿用',t=>
   assert.match(execFileSync('./steer.sh',['install'],options),/插件已安装/);
   execFileSync(process.execPath,['--input-type=module','-e',"await import('./reporter.mjs')"],{cwd:plugin});
   assert.match(execFileSync('./steer.sh',['install'],options),/已是当前版本/);
+  assert.match(execFileSync('./steer.sh',['check-recovery'],options),/纠错自检通过/);
+  // 让已安装代码失效，排除自检误读安装包源目录的情况。
+  writeFileSync(join(plugin,'development-preflight.mjs'),'export const broken=true;');
+  assert.throws(()=>execFileSync('./steer.sh',['check-recovery'],{...options,stdio:'pipe'}));
+  assert.match(execFileSync('./steer.sh',['install'],options),/纠错自检通过/);
+  assert.equal(readFileSync(join(home,'config.json'),'utf8'),'{}');
 });
 
 test('旧版 MiniMax 双行接线可以升级，重跑结果一致',t=>{
