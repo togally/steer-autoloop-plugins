@@ -221,3 +221,38 @@ esac
   writeFileSync(join(base,'.env'),'fixture');git(base,'add','.env');git(base,'commit','-m','private');
   await assert.rejects(open(42),/敏感数据/);
 });
+
+test('交付前定位不支持的对照材料和摘要错误，工作区预检不可替代 Worker 验证',async t=>{
+  const {spawnSync}=await import('node:child_process');
+  const {symlinkSync}=await import('node:fs');
+  const {installPreflight}=await import('../steer-engine-management/development-preflight.mjs');
+  const cwd=realpathSync(mkdtempSync(join(tmpdir(),'steer-preflight-')));
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+  const scope={cwd,task:randomUUID(),event:'87',input:{handoff:{}},name:'steer-result-3-7.json',
+    repos:[{kind:'docs',prefix:'docs/team/spec',method:'NEVER_COPY'}]};
+  mkdirSync(join(cwd,'docs/team/spec'),{recursive:true});
+  assert.match(installPreflight(scope),/node .steer-check/);
+  assert.ok(!readFileSync(join(cwd,'.steer-check.mjs'),'utf8').includes('NEVER_COPY'));
+  const entry=name=>({name:'docs/team/spec/'+name,sha256:createHash('sha256').update('原文').digest('hex')});
+  const run=files=>{
+    writeFileSync(join(cwd,scope.name),JSON.stringify({event:'87',task:scope.task,files,evidence:'已逐字对照并核对原文'}));
+    return spawnSync(process.execPath,['.steer-check.mjs'],{cwd,encoding:'utf8'});
+  };
+  const bad=run([entry('SHA256SUMS'),entry('V0.8至V0.9.diff')]);
+  assert.equal(bad.status,1);
+  assert.match(bad.stderr,/第 1 项.*txt\n.*第 2 项/);
+  assert.doesNotMatch(bad.stderr,/SHA256SUMS/);
+  await assert.rejects(deliver(scope,'交付',()=>assert.fail()),/第 1 项.*第 2 项.*未推送/);
+  const a=entry('校验表.txt'),b=entry('V0.8至V0.9.diff.txt');
+  writeFileSync(join(cwd,a.name),'原文');
+  writeFileSync(join(cwd,b.name),'原文');
+  assert.equal(run([a,b]).status,0);
+  assert.match(run([a,a]).stderr,/重复/);
+  assert.match(run([entry('../出界.md')]).stderr,/不支持/);
+  assert.match(run([entry('业务.java')]).stderr,/不匹配/);
+  symlinkSync(join(cwd,a.name),join(cwd,entry('链接.md').name));
+  assert.match(run([entry('链接.md')]).stderr,/不可读/);
+  writeFileSync(join(cwd,b.name),'改动');
+  assert.match(run([a,b]).stderr,/第 2 项摘要不符/);
+  await assert.rejects(deliver(scope,'交付',()=>assert.fail()),/第 2 项摘要不符/);
+});

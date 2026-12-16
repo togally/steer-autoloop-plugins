@@ -1,3 +1,4 @@
+import {permitted,manifestIssues,installPreflight} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
 import {prepareMigration, checkout, instructions, planPush, publish, DeliveryError} from './development-github.mjs';
 import {writeLedger} from './development-ledger.mjs';
@@ -115,8 +116,6 @@ export function isolate(base,job){
 }
 
 // 独立重读每份成果。校验失败只失去自动交接资格，保留原生回执供本人核对。
-const permitted=name=>typeof name==='string'&&/^[\p{L}\p{N}_-][\p{L}\p{N}._ /-]*\.(?:md|txt|json|html|css|java|ts|jsx|js|mjs|tsx|sql|xml|go|py|rs|swift|kt|kts|vue|scss|sh|rb|c|cpp|h|yml|yaml|toml|properties|gradle|png|jpg|jpeg|webp|svg|docx|woff2)$/u.test(name)&&
-  !name.includes('..')&&!name.includes('/.')&&!name.includes('//');
 const sensitive=/(?:Bearer\s+|PRIVATE KEY|(?:password|secret|api[_-]?key)\s*[=:]|\/Users\/|\/home\/|sk-[a-zA-Z0-9]{10})/i;
 // 只在内存校验普通 Word 文档，按解压后内容检查敏感信息。禁止宏、嵌入对象和外部引用。
 function validWord(bytes){
@@ -158,6 +157,10 @@ function snapshot(scope,summary){
   const manifest=JSON.parse(file(join(scope.cwd,scope.name),65536));
   if(manifest.event!==scope.event||manifest.task!==scope.task||typeof manifest.evidence!=='string'||
       manifest.evidence.trim().length<8||!Array.isArray(manifest.files)||!manifest.files.length||manifest.files.length>160)return;
+  if(scope.repos){
+    const issues=manifestIssues(manifest.files,scope.name,scope.repos,!!scope.input.handoff);
+    if(issues.length)throw new DeliveryError(issues.slice(0,4).join('，')+'。请按交付规则修订并复核引用，未推送');
+  }
   const files=[],names=new Set();
   let size=0;
   for(const entry of manifest.files){
@@ -167,7 +170,10 @@ function snapshot(scope,summary){
     const bytes=file(join(scope.cwd,entry.name),12*1024*1024,true);
     if(entry.name.endsWith('.docx') && !validWord(bytes))throw new DeliveryError('Word 文档验证失败，请核对文档内容及 Worker Python 3 环境');
     size+=bytes.length;
-    if(size>12*1024*1024||hash(bytes)!==entry.sha256||sensitive.test(bytes.toString('utf8')))return;
+    if(size>12*1024*1024||hash(bytes)!==entry.sha256||sensitive.test(bytes.toString('utf8'))){
+      if(scope.repos)throw new DeliveryError('清单第 '+names.size+' 项'+(size>12*1024*1024?'累计超过 12 MiB':hash(bytes)!==entry.sha256?'摘要不符':'内容需核对')+'，未推送');
+      return;
+    }
     files.push({name:entry.name,sha256:entry.sha256,content:bytes.toString(binary?'base64':'utf8'),binary});
   }
   const handoff=confirmHandoff(scope,manifest,files);
@@ -241,7 +247,7 @@ export async function prepareGithub(scope,job) {
     if (hash(file(join(local,'SKILL.md'),521000))!==scope.skillHash) throw new DeliveryError('Skill 入口已变化');
     job.rule.prompt+='\n本轮只从以下入口加载指定 Skill 和所需子文档，不要将其列入交付：'+join(local,'SKILL.md');
   }
-  if (scope.repos) job.rule.prompt+='\n'+instructions(scope);
+  if (scope.repos) job.rule.prompt+='\n'+instructions(scope)+'\n'+installPreflight(scope);
   return scope;
 }
 
