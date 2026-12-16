@@ -190,6 +190,19 @@ try {
     assert.deepEqual(JSON.parse(stdout),{workerKey:'worker-a',engineId:settings.engineId,transport:'mqtt',authenticated:true});
   }
   await restartWorker();
+  // 真实 MQTT 通道传递只读检查。没有本机仓库固定记录时必须返回保留，不访问真实 GitHub。
+  const operationId=randomUUID();
+  await hub.cleanup({schemaVersion:1,tenant:'steer',...settings,type:'BRANCH_CLEANUP',
+    operationId,traceId:operationId,createdAt:new Date().toISOString(),expiresAt:new Date(Date.now()+30000).toISOString(),
+    payload:{task:randomUUID(),event:'123',version:1,skill:'@role/steer-branch-management',workerKey:'worker-a',
+      op:'CHECK',finished:true,approved:[false],heads:['a'.repeat(40)],login:'fixture',
+      repositories:[{kind:'code',path:'team/demo',branch:'develop'}]}});
+  for(let i=0;i<50&&!publications.some(item=>item.operationId===operationId);i++)await delay(100);
+  const check=publications.find(item=>item.operationId===operationId);
+  assert.equal(check?.type,'BRANCH_CLEANUP_RESULT');
+  assert.equal(check.payload.workerKey,'worker-a');
+  assert.deepEqual(check.payload.results,['ERROR']);
+  assert.equal(check.payload.local,'KEPT');
   const descriptor = join(workerHome,'steer-node','worker-mqtt-loopback.json');
   const current = JSON.parse(readFileSync(descriptor,'utf8'));
   writeFileSync(descriptor,JSON.stringify({...current,engineId:'992'}));
