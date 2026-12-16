@@ -8,7 +8,7 @@ active="$AGENT_AUTOLOOP_HOME"
 if [[ -f "$active/steer-node/active-profile" ]]; then active="$(cat "$active/steer-node/active-profile")"; fi
 if [[ -d "$active" ]]; then active="$(cd "$active" && pwd -P)"; fi
 plugin="$active/plugins/steer-engine-management"
-usage() { echo '用法：./steer.sh [setup-engine | setup-worker | setup-both | upgrade | install | runtime | github | minimax | glm | create | register | switch | status | help]'; }
+usage() { echo '用法：./steer.sh [setup-engine | setup-worker | setup-both | upgrade | check-recovery | install | runtime | github | minimax | glm | create | register | switch | status | help]'; }
 action="${1:-menu}"
 if [[ "$action" == menu ]]; then
   printf '%s\n' '1 安装引擎' '2 安装 Worker' '3 同机安装引擎和 Worker' '4 查看状态' \
@@ -44,7 +44,7 @@ case "$action" in
     exec node "$base/steer-engine-management/github-account.mjs" "$active" "${2:-gh}" ;;
   setup-engine|setup-worker|setup-both)
     AGENT_AUTOLOOP_HOME="$active" exec bash "$base/scripts/install-node.sh" "${action#setup-}" ;;
-  upgrade) action=upgrade ;;
+  upgrade|check-recovery) ;;
   install|1) action=install ;;
   runtime|6) action=runtime ;;
   minimax|glm) shift ;;
@@ -56,6 +56,9 @@ case "$action" in
 esac
 if [[ -x "$active/steer-tools/node/bin/node" ]]; then export PATH="$active/steer-tools/node/bin:$PATH"; fi
 node -e 'if (+process.versions.node.split(".")[0] < 24) { console.error("需要 Node.js 24 或更高版本"); process.exit(1) }'
+if [[ "$action" == check-recovery ]]; then
+  exec node "$base/scripts/check-recovery.mjs" "$plugin"
+fi
 if [[ "$action" == upgrade ]]; then
   AGENT_AUTOLOOP_HOME="$active" exec bash "$base/scripts/upgrade-node.sh"
 fi
@@ -72,12 +75,15 @@ if [[ "$action" == install ]]; then
   mkdir -p "$active/plugins"
   if [[ -d "$plugin/node_modules" ]] && diff -qr -x node_modules "$src" "$plugin" >/dev/null &&
      (cd "$plugin" && node --input-type=module -e "await import('./reporter.mjs')" >/dev/null 2>&1); then
+    node "$base/scripts/check-recovery.mjs" "$plugin"
     echo '引擎管理插件已是当前版本'; exit
   fi
   staging="$(mktemp -d "$active/.steer-install-XXXXXX")"
   mkdir "$staging/new"
   (cd "$src" && tar --exclude='./node_modules' -cf - .) | (cd "$staging/new" && tar -xf -)
   (cd "$staging/new" && npm ci --omit=dev && node --input-type=module -e "await import('./reporter.mjs')")
+  # 在替换原插件之前，直接验证待安装目录内的交付与交接代码。
+  node "$base/scripts/check-recovery.mjs" "$staging/new"
   if [[ -e "$plugin" ]]; then mv "$plugin" "$staging/previous"; fi
   if ! mv "$staging/new" "$plugin"; then
     if [[ -d "$staging/previous" ]]; then mv "$staging/previous" "$plugin"; fi

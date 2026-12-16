@@ -6,6 +6,7 @@ import {mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import {join,dirname} from 'node:path';
 import {tmpdir} from 'node:os';
 import {isolate,prepareGithub,deliver} from '../steer-engine-management/development-work.mjs';
+import {BranchConflictError} from '../steer-engine-management/development-github.mjs';
 import {amendAgent} from '../steer-engine-management/agent-config.mjs';
 
 test('Astra 新推理档位与旧模型隔离',()=>{
@@ -63,6 +64,16 @@ esac
   await assert.rejects(open('100',[],[{...repositories[0],path:'team/../bad'}]),/清单|无效/);
   await assert.rejects(open('100',[],[{...repositories[0],path:'team/denied'}]),/权限/);
   const managed=randomUUID(), policy={skill:'@role/steer-branch-management',version:'1.0.0'};
+  // 首轮报告已入任务分支。新事件不能凭同一步骤放行，核验后的回执才能接续。
+  const review=randomUUID(), docs=[repositories[2]];
+  const initialReview=await open('121',[],docs,policy,review);
+  const report=await finish(initialReview,{'docs/team/spec/review.md':'revise'});
+  const delivered=JSON.parse(report.output).github;
+  const stale={...policy,heads:delivered.map(([before])=>[before,before])};
+  await assert.rejects(open('122',[],docs,stale,review),BranchConflictError);
+  const reviewRetry=await open('123',[],docs,{...policy,heads:delivered},review);
+  assert.equal(reviewRetry.repos[0].before,delivered[0][1]);
+  assert.equal(readFileSync(join(reviewRetry.cwd,'docs/team/spec/review.md'),'utf8'),'revise');
   const start=await open('111',[],repositories,policy,managed);
   const original=start.repos.map(r=>[r.before,r.before]);
   for(const [i,r] of repositories.entries()){
@@ -94,7 +105,8 @@ esac
   await assert.rejects(open('119',[],repositories,{...sync,heads:next},managed),/集成冲突/);
   assert.equal(git(api,'rev-parse','steer/'+managed+'/code'),next[0][1]);
   git(api,'update-ref','refs/heads/steer/'+managed+'/code',original[0][0]);
-  await assert.rejects(open('115',[],repositories,{...policy,heads},managed),/外部提交/);
+  await assert.rejects(open('115',[],repositories,{...policy,heads},managed),BranchConflictError);
+  assert.equal(git(api,'rev-parse','steer/'+managed+'/code'),original[0][0]);
   await assert.rejects(open('116',[],repositories,{...policy,heads},randomUUID()),/缺失/);
   const first=await open('101');
   const changes={'code/team/api/api.js':'api','code/team/web/web.js':'web','docs/team/spec/spec.md':'spec'};
@@ -208,4 +220,72 @@ esac
   assert.equal(git(target,'rev-parse','develop'),head);
   writeFileSync(join(base,'.env'),'fixture');git(base,'add','.env');git(base,'commit','-m','private');
   await assert.rejects(open(42),/敏感数据/);
+});
+
+test('交付前定位不支持的对照材料和摘要错误，工作区预检不可替代 Worker 验证',async t=>{
+  const {spawnSync}=await import('node:child_process');
+  const {symlinkSync}=await import('node:fs');
+  const {installPreflight}=await import('../steer-engine-management/development-preflight.mjs');
+  const cwd=realpathSync(mkdtempSync(join(tmpdir(),'steer-preflight-')));
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+  const scope={cwd,task:randomUUID(),event:'87',input:{handoff:{}},name:'steer-result-3-7.json',
+    repos:[{kind:'docs',prefix:'docs/team/spec',method:'NEVER_COPY'}]};
+  mkdirSync(join(cwd,'docs/team/spec'),{recursive:true});
+  assert.match(installPreflight(scope),/node .steer-check/);
+  assert.ok(!readFileSync(join(cwd,'.steer-check.mjs'),'utf8').includes('NEVER_COPY'));
+  const entry=name=>({name:'docs/team/spec/'+name,sha256:createHash('sha256').update('原文').digest('hex')});
+  const run=files=>{
+    writeFileSync(join(cwd,scope.name),JSON.stringify({event:'87',task:scope.task,files,evidence:'已逐字对照并核对原文'}));
+    return spawnSync(process.execPath,['.steer-check.mjs'],{cwd,encoding:'utf8'});
+  };
+  const bad=run([entry('SHA256SUMS'),entry('V0.8至V0.9.diff')]);
+  assert.equal(bad.status,1);
+  assert.match(bad.stderr,/第 1 项.*txt\n.*第 2 项/);
+  assert.doesNotMatch(bad.stderr,/SHA256SUMS/);
+  await assert.rejects(deliver(scope,'交付',()=>assert.fail()),/第 1 项.*第 2 项.*未推送/);
+  const a=entry('校验表.txt'),b=entry('V0.8至V0.9.diff.txt');
+  writeFileSync(join(cwd,a.name),'原文');
+  writeFileSync(join(cwd,b.name),'原文');
+  assert.equal(run([a,b]).status,0);
+  assert.match(run([a,a]).stderr,/重复/);
+  assert.match(run([entry('../出界.md')]).stderr,/不支持/);
+  assert.match(run([entry('业务.java')]).stderr,/不匹配/);
+  symlinkSync(join(cwd,a.name),join(cwd,entry('链接.md').name));
+  assert.match(run([entry('链接.md')]).stderr,/不可读/);
+  writeFileSync(join(cwd,b.name),'改动');
+  assert.match(run([a,b]).stderr,/第 2 项摘要不符/);
+  await assert.rejects(deliver(scope,'交付',()=>assert.fail()),/第 2 项摘要不符/);
+});
+
+test('交付前核对本轮未解决项、答复、交接顺序和复审依据，保留历史待审标记',async t=>{
+  const {spawnSync}=await import('node:child_process');
+  const {installPreflight}=await import('../steer-engine-management/development-preflight.mjs');
+  const cwd=realpathSync(mkdtempSync(join(tmpdir(),'steer-review-check-')));
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+  const scope={cwd,task:randomUUID(),event:'91',name:'steer-result-2-9.json',repos:[],
+    input:{handoff:{},config:{key:50},review:{mode:'verify',items:['核对资料']}},
+    readSet:{index:[{event:'44'}]}};
+  installPreflight(scope);
+  const bytes='V0.8 新增项待审';
+  writeFileSync(join(cwd,'核对.md'),bytes);
+  const gate={blockers:[],question:'',scope:'范围',source:'来源',exceptions:'限制',acceptance:'验收'};
+  const body={detail:'原稿待审状态保留',answers:[{id:1,status:'已修改',reply:'保留原文'}],gate};
+  const resolution={request:'仅核实两份原始文稿',change:'原件和变更引用已列出',basis:'对照原稿仍有待审标记',open:['缺少本轮第二份文稿']};
+  const handoff=[{event:'44',note:'已阅读交接资料并回查两份原件'}];
+  const run=()=>{
+    writeFileSync(join(cwd,scope.name),JSON.stringify({event:'91',task:scope.task,files:[
+      {name:'核对.md',sha256:createHash('sha256').update(bytes).digest('hex')}],
+      evidence:JSON.stringify(body),resolution,handoff}));
+    return spawnSync(process.execPath,['.steer-check.mjs'],{cwd,encoding:'utf8'});
+  };
+  assert.match(run().stderr,/待落实/);
+  body.answers[0].status='待落实';
+  gate.blockers.push('缺少本轮第二份文稿');
+  assert.equal(run().status,0);
+  resolution.open=[];gate.blockers=[];body.answers[0].status='已修改';
+  assert.equal(run().status,0);
+  assert.equal(readFileSync(join(cwd,'核对.md'),'utf8'),bytes);
+  delete gate.source;assert.match(run().stderr,/来源/);
+  handoff[0].event='42';assert.match(run().stderr,/索引/);
+  body.answers[0].id=2;assert.match(run().stderr,/编号/);
 });

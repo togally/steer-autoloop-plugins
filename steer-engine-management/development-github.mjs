@@ -13,6 +13,11 @@ const repo = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9_.-]{1,1
 const branch = /^[A-Za-z0-9][A-Za-z0-9_./-]{0,126}$/;
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 export class DeliveryError extends Error {}
+export class BranchConflictError extends DeliveryError {
+  constructor(path) {
+    super(path+' · 任务分支与派单版本不一致，请核对上轮交付或外部提交后重试');
+  }
+}
 
 function validate(rows) {
   if (!Array.isArray(rows) || !rows.length || rows.length > 32) throw new DeliveryError('请核对 GitHub 仓库清单');
@@ -151,7 +156,7 @@ export async function checkout(scope) {
         const subject=await git(r,'log','-1','--format=%s',r.remote);
         const parent=(await git(r,'cat-file','-p',r.remote)).split('\n')[1];
         if (!initial || subject!=='Steer '+scope.task+' '+r.kind+' step '+(input.step+1)+' event '+scope.event
-            || parent!=='parent '+initial) throw new DeliveryError(row.path+' · 任务分支有外部提交，请核对');
+            || parent!=='parent '+initial) throw new BranchConflictError(row.path);
       }
       if (!r.remote && initial && initial!==r.before) {
         // 旧任务未改过该仓库。仅允许从已核验且仍属基准历史的提交补建。
@@ -181,7 +186,7 @@ export async function checkout(scope) {
       if (r.remote) {
         const origin = await git(r,'log','-1','--format=%s',r.remote);
         if (!origin.startsWith('Steer '+scope.task+' '+row.kind+' ') ||
-          expected && expected[1]!==r.before && !origin.includes(' step '+(input.step+1)+' event ')) throw new DeliveryError(row.path+' · 任务分支有外部提交，请核对');
+          expected && expected[1]!==r.before && !origin.includes(' step '+(input.step+1)+' event ')) throw new BranchConflictError(row.path);
       }
     }
     await git(r,'update-ref','HEAD',r.before);

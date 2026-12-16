@@ -1,0 +1,109 @@
+// 沙箱内的预检只读当前工作区，不复制凭据、仓库地址或平台回执。最终交付仍由 Worker 独立核验。
+import {createHash} from 'node:crypto';
+import {lstatSync,readFileSync,realpathSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+
+export const permitted=name=>typeof name==='string'&&/^[\p{L}\p{N}_-][\p{L}\p{N}._ /-]*\.(?:md|txt|json|html|css|java|ts|jsx|js|mjs|tsx|sql|xml|go|py|rs|swift|kt|kts|vue|scss|sh|rb|c|cpp|h|yml|yaml|toml|properties|gradle|png|jpg|jpeg|webp|svg|docx|woff2)$/u.test(name)&&
+  !name.includes('..')&&!name.includes('/.')&&!name.includes('//');
+
+// 报错只标清单序号，不将未经核验的路径或内容写入工作台。
+export function manifestIssues(files,result,repos,handoff){
+  if(!Array.isArray(files)||!files.length||files.length>160)return ['清单须包含 1 至 160 项'];
+  const seen=new Set(),issues=[];
+  for(const [index,entry] of files.entries()){
+    const name=entry?.name, label='清单第 '+(index+1)+' 项';
+    if(!permitted(name)){
+      issues.push(label+'路径或格式不支持，纯文本资料可另存 .txt');
+      continue;
+    }
+    const repo=repos.find(r=>name.startsWith(r.prefix+'/'));
+    if(name===result||handoff&&name==='steer-progress.md'||seen.has(name)){
+      issues.push(label+'重复或列入内部文件');
+    }else if(!repo&&!/^[^/]+[.](?:md|txt|json)$/.test(name)){
+      issues.push(label+'不在对应仓库目录');
+    }else if(repo?.kind==='docs'&&!/\.(md|txt|html|css|json|svg|png|jpe?g|webp|docx|woff2)$/i.test(name)
+      ||repo?.kind==='code'&&/\.(md|docx)$/i.test(name)&&repos.some(r=>r.kind==='docs')){
+      issues.push(label+'代码和文档交付目录不匹配');
+    }
+    seen.add(name);
+  }
+  return issues;
+}
+
+// 复用交接校验的约束。历史文档的状态与当前被要求完成的工作分开记录。
+export function resolutionIssue(manifest,count,feedback){
+  const info=manifest.resolution;
+  if(['request','change','basis'].some(k=>typeof info?.[k]!=='string'||info[k].trim().length<8||info[k].length>200)
+      ||(info.request.trim()===feedback?.trim()&&info.request.trim().length<=20)
+      ||!Array.isArray(info.open)||info.open.some(s=>typeof s!=='string'||!s.trim()))
+    return '请结合问答说明实际诉求、正文差异、真实依据与未解决项';
+  let body;
+  try{body=JSON.parse(manifest.evidence)}catch{return '缺少结构化评审证据';}
+  if(!Array.isArray(body?.answers)||body.answers.length!==count)return '答复数量与评审意见不匹配';
+  if(info.open.length&&!body.answers.some(a=>a?.status==='待落实'))
+    return '未解决的诉求需逐项说明并标记待落实。仅属于历史状态或范围外的限制请如实记入正文和依据，不得删除未解决的本轮要求';
+}
+
+function checkLocal({result,repos,handoff,event,task,inputs,review}){
+
+  const cwd=realpathSync(process.cwd());
+  function read(name,max){
+    const path=join(cwd,name);
+    const stat=lstatSync(path);
+    if(!stat.isFile()||stat.nlink!==1||stat.size>max||realpathSync(path)!==path)throw Error();
+    return readFileSync(path);
+  }
+  let manifest;
+  try{
+    manifest=JSON.parse(read(result,65536));
+    if(manifest?.event!==event||manifest?.task!==task||typeof manifest.evidence!=='string'||
+       manifest.evidence.trim().length<8)throw Error();
+  }catch{return ['请核对结果 JSON、任务、事件、证据及 64 KiB 限制'];}
+  const issues=manifestIssues(manifest.files,result,repos,handoff);
+  if(inputs){
+    const notes=manifest.handoff;
+    if(!Array.isArray(notes)||notes.length!==inputs.length||inputs.some((id,i)=>
+      notes[i]?.event!==id||typeof notes[i].note!=='string'||notes[i].note.trim().length<8||
+      notes[i].note.length>500)||new Set(notes.map(n=>n.note.trim())).size!==notes.length)
+      issues.push('按交接索引逐项填写 handoff，保留事件顺序并分别说明依据');
+  }
+  if(review){
+    const issue=resolutionIssue(manifest,review.count);
+    if(issue)issues.push(issue);
+    else{
+      const body=JSON.parse(manifest.evidence);
+      if(typeof body.detail!=='string'||!body.detail.trim()||body.answers.some((a,i)=>a?.id!==i+1||
+         !['已答复','已修改','待落实','未采纳'].includes(a.status)||typeof a.reply!=='string'||!a.reply.trim()||a.reply.length>600))
+        issues.push('请填写 detail 并按顺序逐项答复，核对编号、状态和答复内容');
+      const gate=body.gate;
+      if(review.verify&&(!Array.isArray(gate?.blockers)||typeof gate.question!=='string'||
+         (!gate.blockers.length&&!gate.question.trim()&&['source','scope','exceptions','acceptance'].some(k=>
+             typeof gate[k]!=='string'||!gate[k].trim()))))
+        issues.push('复审核对 gate 的问题、阻塞项，若均为空则须说明来源、范围、例外和验收依据');
+    }
+  }
+  if(issues.length)return issues;
+  let bytes=0;
+  for(const [index,entry] of manifest.files.entries()){
+    try{
+      const body=read(entry.name,12*1024*1024-bytes);
+      bytes+=body.length;
+      if(createHash('sha256').update(body).digest('hex')!==entry.sha256)issues.push('清单第 '+(index+1)+' 项摘要不符');
+    }catch{issues.push('清单第 '+(index+1)+' 项不可读或超过 12 MiB 总量限制');}
+  }
+  return issues;
+}
+
+export function installPreflight({cwd,name,event,task,repos,input,readSet}){
+  const options={result:name,event,task,handoff:!!input.handoff,repos:repos.map(({kind,prefix})=>({kind,prefix}))};
+  if(readSet)options.inputs=readSet.index.map(row=>row.event);
+  if(input.handoff&&((input.config?.key===51&&input.review?.mode==='revise')||
+    (input.config?.key===50&&input.review?.mode==='verify'))){
+    options.review={count:input.review.items.length,verify:input.review.mode==='verify'};
+  }
+  const script=readFileSync(new URL('./development-preflight.mjs',import.meta.url),'utf8')+
+    '\nconst errors=checkLocal('+JSON.stringify(options)+');\n'+
+    "if(errors.length){console.error(errors.join('\\n'));process.exitCode=1;}else console.log('清单预检通过，待 Worker 独立核验');\n";
+  writeFileSync(join(cwd,'.steer-check.mjs'),script,{mode:0o400,flag:'wx'});
+  return '结果 JSON 写好后在本轮工作区运行 node .steer-check.mjs。按提示在本轮修正文件格式、引用及摘要，再次预检。不得修改或交付预检工具，不得改名伪装不支持的文件。差异和校验表等纯文本请用 .txt，保留原件。resolution.open 只列本轮诉求中的缺口，任何未解决项须对应待落实答复。历史状态和范围外的限制应完整保留在正文及依据。预检无法完成时说明缺口。';
+}
