@@ -6,6 +6,7 @@ import {mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import {join,dirname} from 'node:path';
 import {tmpdir} from 'node:os';
 import {isolate,prepareGithub,deliver} from '../steer-engine-management/development-work.mjs';
+import {recoverRun} from '../steer-engine-management/worker-mqtt-bridge.mjs';
 import {BranchConflictError} from '../steer-engine-management/development-github.mjs';
 import {amendAgent} from '../steer-engine-management/agent-config.mjs';
 
@@ -66,6 +67,49 @@ esac
   const managed=randomUUID(), policy={skill:'@role/steer-branch-management',version:'1.0.0'};
   // 首轮报告已入任务分支。新事件不能凭同一步骤放行，核验后的回执才能接续。
   const review=randomUUID(), docs=[repositories[2]];
+  // 用原轮只读交接恢复到一个独立工作区。原索引即使已部分暂存，也不能漏掉清单外修改。
+  const delivery=randomUUID(),base=mkdtempSync(join(root,'same-node-')),one=[repositories[0]];
+  const restoreJob=attempt=>({run:20,token:'token',rule:{},context:{events:[{id:'steer-'+(800+attempt)}]},
+    development:{githubDelivery:true,task:delivery,repositories:one,previous:[],ledger:[],config:{type:'rd.develop'},
+      step:0,attempt,handoff:{version:'1'},branchPolicy:policy}});
+  const job=restoreJob(1);
+  const source=await prepareGithub({...isolate(base,job),home:root},job);
+  const extra=join(source.repos[0].dir,'Unlisted.swift');
+  writeFileSync(extra,'unknown');
+  const output='code/team/api/App.swift',content='import Foundation';
+  writeFileSync(join(source.cwd,output),content);
+  writeFileSync(join(source.cwd,source.name),JSON.stringify({task:delivery,event:'801',handoff:[],
+    evidence:'已在隔离环境核对原场景',files:[{name:output,sha256:createHash('sha256').update(content).digest('hex')}]}));
+  await assert.rejects(deliver(source,'原轮次',async()=>{}),/未列入/);
+  const recoveryJob=restoreJob(2);
+  const head=source.repos[0].before;
+  Object.assign(recoveryJob.development,{deliveryOnly:'801',handoff:{version:'1',resumeFrom:'801'},
+    branchPolicy:{skill:'@role/steer-delivery-recovery',version:'1',heads:[[head,head]]}});
+  const replay=async(cancel=[])=>{
+    const copy=structuredClone(recoveryJob),scope=await prepareGithub({...isolate(base,copy),home:root},copy);
+    let proof;
+    const rpc={request:async packet=>{
+      if(packet.proof)proof=packet.proof;
+      return {status:200,payload:{cancel,job:null}};
+    }};
+    await recoverRun(rpc,copy,scope,new AbortController().signal);
+    return JSON.parse(proof.output);
+  };
+  await assert.rejects(replay(),/未列入/);
+  rmSync(extra);
+  const cache=join(source.repos[0].dir,'cache');
+  mkdirSync(cache);
+  writeFileSync(join(cache,'modules.timestamp'),'');
+  await assert.rejects(replay([20]),/暂停交付/);
+  writeFileSync(join(source.cwd,output),'changed');
+  await assert.rejects(replay(),/归档/);
+  writeFileSync(join(source.cwd,output),content);
+  const restored=await replay();
+  assert.equal(restored.recoveredFrom,'801');
+  assert.equal(restored.excludedCaches,1);
+  assert.equal(restored.files.length,1);
+  assert.equal(restored.files[0].content,content);
+  await assert.rejects(replay(),BranchConflictError);
   const initialReview=await open('121',[],docs,policy,review);
   const report=await finish(initialReview,{'docs/team/spec/review.md':'revise'});
   const delivered=JSON.parse(report.output).github;
