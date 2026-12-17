@@ -1,12 +1,12 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
-import {execFileSync} from 'node:child_process';
+import {execFileSync,spawnSync} from 'node:child_process';
 import {mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {join,dirname} from 'node:path';
 import {tmpdir} from 'node:os';
 import {isolate,prepareGithub,deliver} from '../steer-engine-management/development-work.mjs';
-import {recoverRun} from '../steer-engine-management/worker-mqtt-bridge.mjs';
+import {preparationFailure,recoverRun} from '../steer-engine-management/worker-mqtt-bridge.mjs';
 import {BranchConflictError} from '../steer-engine-management/development-github.mjs';
 import {amendAgent} from '../steer-engine-management/agent-config.mjs';
 
@@ -332,4 +332,90 @@ test('交付前核对本轮未解决项、答复、交接顺序和复审依据�
   delete gate.source;assert.match(run().stderr,/来源/);
   handoff[0].event='42';assert.match(run().stderr,/索引/);
   body.answers[0].id=2;assert.match(run().stderr,/编号/);
+});
+
+// 使用临时 Git 远端跑真实检出与制备提交，确保诊断不依赖模型是否遵守提示词。
+test('Java 多仓任务只装入所需规范，拒绝报告、旧文件和明确受阻的交付',async t=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'steer-code-')));
+  const real=execFileSync('which',['git'],{encoding:'utf8'}).trim(), path=process.env.PATH;
+  t.after(()=>{process.env.PATH=path;rmSync(root,{recursive:true,force:true})});
+  const git=(...args)=>execFileSync(real,['-C',root,'-c','user.name=Test','-c','user.email=test@example.org',...args],
+    {encoding:'utf8',stdio:'pipe'}).trim();
+  const seed=join(root,'seed');
+  git('init','-b','main',seed);
+  writeFileSync(join(seed,'App.java'),'class App {}');
+  git('-C',seed,'add','.');git('-C',seed,'commit','-m','before');
+  const before=git('-C',seed,'rev-parse','HEAD');
+  git('clone','--bare',seed,'team/api.git');
+  writeFileSync(join(root,'git'),'#!/bin/sh\nexport GIT_ALLOW_PROTOCOL=file\nexec "'+real+
+    '" -c "url.file://'+root+'/.insteadOf=https://github.com/" "$@"\n',{mode:0o700});
+  writeFileSync(join(root,'gh'),'#!/bin/sh\ncase "$4" in repos/*) echo "team/api\ttrue\ttrue\tfalse";; user) echo test;; *) exit 1;; esac\n',{mode:0o700});
+  process.env.PATH=root+':'+path;
+  const open=async (skill=null,key=8)=>{
+    const job={rule:{},context:{events:[{id:'steer-86'}]},development:{task:randomUUID(),
+      branchPolicy:{skill:'@role/steer-branch-management',version:'1'},step:15,attempt:4,githubDelivery:true,
+      config:{type:'rd.role.server',stepType:key===32?'rd.review':'rd.develop',key,skill},
+      repositories:[{kind:'code',path:'team/api',branch:'main'}],codeDelivery:1,javaStandards:true}};
+    const scope=await prepareGithub({...isolate(root,job),home:root},job);
+    return {scope,job};
+  };
+  const dir=join(root,'.agents/skills/java-development-standards');
+  await assert.rejects(open(),error=>{
+    const failure=preparationFailure({handoff:{}},error);
+    assert.equal(failure.outcome,'cancelled');
+    assert.match(failure.summary,/交付待核对.*java-development-standards/);
+    return true;
+  });
+  mkdirSync(join(dir,'references'),{recursive:true});
+  writeFileSync(join(dir,'SKILL.md'),'Java 开发规范');
+  await assert.rejects(open(),/references/);
+  for(const key of ['coding','api-contracts','database-and-structure','errors-and-security','testing-and-design'])
+    writeFileSync(join(dir,'references',key+'.md'),key);
+  for(const [skill,key,expected] of [['',8,false],[null,9,false],[null,32,true],[null,8,true]]){
+    const {scope,job}=await open(skill,key);
+    assert.equal(!!scope.skillHash,expected);
+    if(expected){
+      assert.equal(job.rule.skill,'java-development-standards');
+      const entry=job.rule.prompt.split('列入交付：').at(-1).split('\n')[0];
+      assert.ok(entry.startsWith(scope.cwd+'/'));
+      assert.equal(readFileSync(join(dirname(entry),'references/coding.md'),'utf8'),'coding');
+    }
+  }
+  const send=async (changes,implementation='implemented',preflight=0)=>{
+    const {scope}=await open();
+    const files=Object.entries(changes).map(([name,content])=>{
+      writeFileSync(join(scope.cwd,name),content);
+      return {name,sha256:createHash('sha256').update(content).digest('hex')};
+    });
+    writeFileSync(join(scope.cwd,scope.name),JSON.stringify({event:scope.event,task:scope.task,files,
+      evidence:JSON.stringify({implementation,detail:'核对权限、事务和并发验证结果'})}));
+    const run=spawnSync(process.execPath,['.steer-check.mjs'],{cwd:scope.cwd,encoding:'utf8'});
+    assert.equal(run.status,preflight,run.stderr);
+    return deliver(scope,'核对完成',async()=>{});
+  };
+  const source='code/team/api/App.java';
+  await assert.rejects(send({'核对.txt':'验证报告'},'implemented',1),/代码/);
+  await assert.rejects(send({[source]:'class App {}','code/team/api/说明.txt':'说明'}),/代码/);
+  await assert.rejects(send({[source]:'class B {}'},'blocked'),/受阻/);
+  const receipt=JSON.parse((await send({[source]:'class Updated {}'})).output);
+  assert.equal(receipt.codeRepository,0);
+  assert.equal(receipt.github[0][0],before);
+  assert.notEqual(receipt.github[0][1],before);
+});
+
+test('代码审查预检要求逐条指派开发岗位',async t=>{
+  const {installPreflight}=await import('../steer-engine-management/development-preflight.mjs');
+  const cwd=realpathSync(mkdtempSync(join(tmpdir(),'steer-code-review-')));
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+  const task=randomUUID(),event='81',name='steer-result-18-5.json';
+  installPreflight({cwd,task,event,name,repos:[],input:{codeReview:1,config:{key:32}}});
+  const files=[{name:'审查.md',sha256:createHash('sha256').update('核对').digest('hex')}];
+  writeFileSync(join(cwd,'审查.md'),'核对');
+  const run=ownerKeys=>{
+    const gate={blockers:['接口缺少校验','客户端缺少重试','客户端通知缺少鉴权'],ownerKeys,question:''};
+    writeFileSync(join(cwd,name),JSON.stringify({task,event,files,evidence:JSON.stringify({gate})}));
+    return spawnSync(process.execPath,['.steer-check.mjs'],{cwd,encoding:'utf8'});
+  };
+  for(const invalid of [undefined,[8],[8,9,5]])assert.match(run(invalid).stderr,/ownerKeys/);
+  assert.equal(run([8,9,9]).status,0);
 });

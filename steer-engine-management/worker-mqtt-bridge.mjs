@@ -3,7 +3,7 @@ import {exhausted} from './development-handoff.mjs';
 import {BranchConflictError,DeliveryError} from './development-github.mjs';
 import {upload,download} from './development-bundle.mjs';
 // 本机原生 Autoloop Worker 仍用原生协议。跨机请求只能由本 Worker MQTT 连接发出。
-import {prepareDevelopment,prove,deliver,saveDraft,restoreDelivery} from './development-work.mjs';
+import {SkillUnavailable,prepareDevelopment,prove,deliver,saveDraft,restoreDelivery} from './development-work.mjs';
 import {createServer} from 'node:http';
 import {randomUUID,timingSafeEqual} from 'node:crypto';
 import {once} from 'node:events';
@@ -41,7 +41,7 @@ export function preparationFailure(input,error) {
     return {outcome:'cancelled',summary:'交付待核对，仅重试交付已停止。'+(error instanceof DeliveryError?
       error.message.slice(0,380):'请核对原 Worker、文件和归档，未启动模型')};
   }
-  if(input?.handoff && error instanceof BranchConflictError){
+  if(input?.handoff && (error instanceof BranchConflictError||error instanceof SkillUnavailable)){
     return {outcome:'cancelled',summary:'交付待核对，'+error.message.slice(0,430)};
   }
   return {outcome:'failed',error:error instanceof DeliveryError?error.message:'核对已确认工作目录、基准分支与 Skill 安装后重试'};
