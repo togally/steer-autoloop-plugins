@@ -1,4 +1,4 @@
-import {resolutionIssue} from './development-preflight.mjs';
+import {resolutionIssue,canReportBlock,explicitBlock,missingSummary} from './development-preflight.mjs';
 // 仅通过平台签发的同任务清单读取历史，禁止按模型给出的路径或运行编号查找。
 import {renameSync,readFileSync,writeFileSync,realpathSync,lstatSync,mkdtempSync,mkdirSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
@@ -108,6 +108,7 @@ export function prepareHandoff(scope,job,inputs){
     '。交接文件位于索引同目录/<event>/<name>。在本轮结果 JSON 顶层增加 handoff 数组，按索引 inputs 顺序每项写 {event:字符串,note:具体依据及对本步的影响或不适用原因，至少8字}，无输入填 []。'+
     '每完成一项更新工作区根目录 steer-progress.md，注明完成、未完成和验证情况。交接目录及进度草稿不列入交付。';
   if(isRevision(input))job.rule.prompt+='\n修改与复审的结果 JSON 顶层还需 resolution:{request:结合问答还原的完整诉求,change:变更的正文文件及位置和实际差异,basis:真实依据及验收结果或具体缺口,open:未解决事项字符串数组}，前三项各8至200字。未闭环时将缺口写入 open 和逐条答复的待落实项，复审同步写入 evidence 中的 gate.blockers 或 gate.question。';
+  if(isRevision(input)&&canReportBlock(input))job.rule.prompt+='\n若缺少执行条件或必须本人决定，显式填写 outcome 为 blocked 或 needs_input，在 summary 和最终首行说明原因，保留 evidence、核验文件和 handoff，可省略 resolution、answers 和 gate。已完成评审发现问题仍应逐条答复。';
   if(scope.repos){
     const state={event,task:input.task,step:input.step,workspace:relative(join(doc,'..','..'),cwd),
       repos:scope.repos.map(r=>({prefix:r.prefix,base:r.before}))};
@@ -128,6 +129,10 @@ function isRevision(input){
 function revision(scope,manifest,index,files){
   const {input}=scope;
   if(!isRevision(input))return;
+  if(canReportBlock(input)&&explicitBlock(manifest)){
+    if(missingSummary(manifest.summary))throw new DeliveryError('请在 summary 中说明无法继续的原因');
+    return;
+  }
   const info=manifest.resolution;
   const issue=resolutionIssue(manifest,input.review.items.length,input.feedback);
   if(issue)throw new DeliveryError(issue);
@@ -142,7 +147,7 @@ function revision(scope,manifest,index,files){
   return {request:info.request,change:info.change,basis:info.basis,open:info.open};
 }
 
-export function confirmHandoff(scope,manifest,files){
+export function confirmHandoff(scope,manifest,files,outcome){
   if(!scope.input.handoff)return;
   const {index,files:copies}=scope.readSet;
   const notes=manifest.handoff;
@@ -154,7 +159,8 @@ export function confirmHandoff(scope,manifest,files){
     if(digest(safeBytes(entry.local,12*1024*1024))!==entry.sha256)throw new DeliveryError('交接副本发生变化');
   }
   const resolution=revision(scope,manifest,index,files);
-  const record=JSON.stringify({event:scope.event,version:scope.input.handoff.version,notes,resolution});
+  // 仅重试交付会重建摘要。保存原始状态，不能把「待你处理」包装成成功。
+  const record=JSON.stringify({event:scope.event,version:scope.input.handoff.version,notes,resolution,outcome});
   store(scope.doc,'read-'+scope.event,record);
   return {digest:digest(record),steps:scope.input.ledger.length,version:scope.input.handoff.version,resolution};
 }

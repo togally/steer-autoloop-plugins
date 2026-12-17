@@ -7,7 +7,7 @@ const names=['产品调研','需求与原型','架构接口与表结构','开发
 const escape=value=>String(value??'').replace(/[\x00-\x1f]/g,' ').replaceAll('&','&amp;').replaceAll('<','&lt;')
   .replaceAll('>','&gt;').replaceAll('"','&quot;');
 const sum=value=>createHash('sha256').update(value).digest('hex');
-export function writeLedger(scope,files){
+export function writeLedger(scope,files,outcome){
   const {doc,event,input}=scope;
   const path=join(doc,'progress.xml');
   if(existsSync(path)){
@@ -18,7 +18,10 @@ export function writeLedger(scope,files){
   const now=new Date().toISOString();
   const phase=input.config.phase??3;
   const token=sum(input.task+':'+event).slice(0,32);
-  const state=files?'awaiting_review':'running';
+  const blocked=outcome==='blocked'||outcome==='needs_input';
+  const state=blocked?'blocked':files?'awaiting_review':'running';
+  const end=blocked?'<event action="block" at="'+now+'">'+(outcome==='blocked'?'执行条件未就绪':'等待本人决定')+'</event>':
+    files?'<event action="submit" at="'+now+'">等待服务端验证</event>':'';
   const rows=input.ledger||[];
   const stages=names.map((name,i)=>{
     const history=rows.filter(row=>row.phase===i);
@@ -26,7 +29,7 @@ export function writeLedger(scope,files){
     const folder=String(i+1).padStart(2,'0')+'-'+name;
     const previous=history.map(r=>`<attempt token="${sum(input.task+':'+r.event).slice(0,32)}" output="${folder}" agent="${escape(r.worker)}" model="unknown" effort="unknown"><event action="verified" at="${escape(r.at)}">${escape(r.decision)} · ${escape(r.digest)}</event></attempt>`).join('');
     const entries=(files||[]).map(f=>`<artifact path="${event}/${escape(f.name)}" sha256="${f.sha256}"/>`).join('');
-    const current=i!==phase?'':`<attempt token="${token}" output="${event}" agent="${escape(input.target)}" model="unknown" effort="unknown" started_at="${scope.started}"><event action="claim" at="${scope.started}">step ${input.step} attempt ${input.attempt}</event>${entries}${files?'<event action="submit" at="'+now+'">等待服务端验证</event>':''}</attempt>`;
+    const current=i!==phase?'':`<attempt token="${token}" output="${event}" agent="${escape(input.target)}" model="unknown" effort="unknown" started_at="${scope.started}"><event action="claim" at="${scope.started}">step ${input.step} attempt ${input.attempt}</event>${entries}${end}</attempt>`;
     return `<stage id="${i+1}" name="${name}" folder="${folder}" state="${status}">${previous}${current}</stage>`;
   });
   const xml=`<?xml version="1.0" encoding="utf-8"?>\n<workflow schema="2" task="${input.task}" mode="${input.mode==='auto'?'continuous':'manual'}" start="1" through="8" current_stage="${phase+1}" state="${state}" updated_at="${now}">${stages.join('\n')}</workflow>`;

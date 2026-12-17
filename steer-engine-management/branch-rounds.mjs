@@ -26,9 +26,22 @@ async function inventory(root){
 }
 
 export async function captureInputs(scope){
-  if(scope.input.branchPolicy?.cleanupVersion===1){
+  if(scope.input.kickoff||scope.input.branchPolicy?.cleanupVersion===1){
     scope.originalFiles=await inventory(scope.cwd).catch(()=>null);
   }
+}
+
+// 比对全量隔离副本，包含 Git 忽略项。讨论阶段不允许用构建缓存或未声明文件绕开只读约束。
+export async function kickoffUnchanged(scope){
+  if(!scope.originalFiles)return false;
+  const files=await inventory(scope.cwd).catch(()=>null);
+  if(!files)return false;
+  files.delete(scope.name);
+  files.delete('steer-kickoff.txt');
+  if(scope.input.handoff)files.delete('steer-progress.md');
+  if(files.size!==scope.originalFiles.size)return false;
+  for(const [name,sha] of scope.originalFiles)if(files.get(name)!==sha)return false;
+  return true;
 }
 
 // 归档失败不改变交付结论，但该轮次永久退出自动清理范围。

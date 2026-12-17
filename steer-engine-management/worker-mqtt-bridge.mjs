@@ -41,7 +41,8 @@ export function preparationFailure(input,error) {
     return {outcome:'cancelled',summary:'交付待核对，仅重试交付已停止。'+(error instanceof DeliveryError?
       error.message.slice(0,380):'请核对原 Worker、文件和归档，未启动模型')};
   }
-  if(input?.handoff && (error instanceof BranchConflictError||error instanceof SkillUnavailable)){
+  if(input?.handoff && (error instanceof BranchConflictError||error instanceof SkillUnavailable||
+      input.kickoff&&error instanceof DeliveryError)){
     return {outcome:'cancelled',summary:'交付待核对，'+error.message.slice(0,430)};
   }
   return {outcome:'failed',error:error instanceof DeliveryError?error.message:'核对已确认工作目录、基准分支与 Skill 安装后重试'};
@@ -162,7 +163,7 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
       try{
         const scope=scopes.get(run);
         if (scope.token!==token) return reply(res,401,{error:'运行凭证不匹配'});
-        const proof=scope.input.githubDelivery ?
+        const proof=scope.input.githubDelivery||scope.input.kickoff ?
           await (scope.delivery??=deliver(scope,payload.summary,
             transfer=>upload(rpc,{run,token},cancel.signal,transfer),cancel.signal)) : prove(scope,payload.summary);
         if(proof?.transfer){
@@ -176,7 +177,7 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
           packet.payload={outcome:'cancelled',summary:'交付待核对，文件或归档校验中断，请核对原工作区和远端提交'};
         }else if(scopes.get(run)?.input.handoff&&error instanceof DeliveryError){
           packet.payload={outcome:'cancelled',summary:'交付待核对，'+error.message.slice(0,430)};
-        }else if(scopes.get(run)?.input.githubDelivery||scopes.get(run)?.input.handoff) {
+        }else if(scopes.get(run)?.input.githubDelivery||scopes.get(run)?.input.handoff||scopes.get(run)?.input.kickoff) {
           packet.payload={outcome:'failed',error:error instanceof DeliveryError ?
             error.message.slice(0,480):'GitHub 交付校验失败，请核对成果清单、分支和权限'};
         }
