@@ -44,7 +44,24 @@ export function resolutionIssue(manifest,count,feedback){
     return '未解决的诉求需逐项说明并标记待落实。仅属于历史状态或范围外的限制请如实记入正文和依据，不得删除未解决的本轮要求';
 }
 
-function checkLocal({result,repos,handoff,event,task,inputs,review}){
+// 报告、设计和目录下的说明文件均不能证明有实现。最终按 Git 索引中的实际差异复核。
+export const implementationFile=name=>typeof name==='string'&&
+  !/(^|\/)(?:docs?|reports?|tests?|__tests__|fixtures)(?:\/|$)/i.test(name)&&
+  !/(?:Test\.java|Tests?\.swift|\.(?:test|spec)\.[jt]sx?)$/i.test(name)&&
+  /\.(?:java|ts|jsx|js|mjs|tsx|sql|xml|go|py|rs|swift|kt|kts|vue|scss|sh|rb|c|cpp|h|yml|yaml|properties|gradle|html|css)$/i.test(name);
+
+export function implementationIssue(manifest,repos,correction){
+  let body;
+  try{body=JSON.parse(manifest.evidence)}catch{return '开发证据请使用 JSON 字符串';}
+  if(!['implemented','blocked','notApplicable'].includes(body?.implementation)||
+     typeof body.detail!=='string'||body.detail.trim().length<8)return '请填写 implementation 和具体核验依据 detail';
+  if(body.implementation==='notApplicable'&&correction)return '返工不得声明本岗位不涉及';
+  if(body.implementation==='implemented'&&!manifest.files.some(f=>repos.some(r=>
+    r.kind==='code'&&f.name.startsWith(r.prefix+'/')&&implementationFile(f.name.slice(r.prefix.length+1)))))
+    return '请列出本轮代码实现文件，无法完成时填 blocked 并说明缺口';
+}
+
+function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,correction,codeReview}){
 
   const cwd=realpathSync(process.cwd());
   function read(name,max){
@@ -60,6 +77,17 @@ function checkLocal({result,repos,handoff,event,task,inputs,review}){
        manifest.evidence.trim().length<8)throw Error();
   }catch{return ['请核对结果 JSON、任务、事件、证据及 64 KiB 限制'];}
   const issues=manifestIssues(manifest.files,result,repos,handoff);
+  if(!issues.length&&codeDelivery){
+    const issue=implementationIssue(manifest,repos,correction);
+    if(issue)issues.push(issue);
+  }
+  if(codeReview){
+    let gate;
+    try{gate=JSON.parse(manifest.evidence)?.gate}catch{/* 提示补齐结构化结论 */}
+    if(!Array.isArray(gate?.blockers)||!Array.isArray(gate.ownerKeys)||
+       gate.ownerKeys.length!==gate.blockers.length||gate.ownerKeys.some(k=>![8,9,13,24].includes(k)))
+      issues.push('代码审查的 gate.ownerKeys 须与 blockers 逐条对应，无问题填两个空数组');
+  }
   if(inputs){
     const notes=manifest.handoff;
     if(!Array.isArray(notes)||notes.length!==inputs.length||inputs.some((id,i)=>
@@ -96,6 +124,9 @@ function checkLocal({result,repos,handoff,event,task,inputs,review}){
 
 export function installPreflight({cwd,name,event,task,repos,input,readSet}){
   const options={result:name,event,task,handoff:!!input.handoff,repos:repos.map(({kind,prefix})=>({kind,prefix}))};
+  options.codeDelivery=input.codeDelivery===1;
+  options.correction=Number.isInteger(input.returnToReview);
+  options.codeReview=input.codeReview===1;
   if(readSet)options.inputs=readSet.index.map(row=>row.event);
   if(input.handoff&&((input.config?.key===51&&input.review?.mode==='revise')||
     (input.config?.key===50&&input.review?.mode==='verify'))){

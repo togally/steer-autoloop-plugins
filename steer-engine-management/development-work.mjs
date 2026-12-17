@@ -1,7 +1,7 @@
 import {captureInputs,sealRound} from './branch-rounds.mjs';
-import {permitted,manifestIssues,installPreflight} from './development-preflight.mjs';
+import {implementationIssue,implementationFile,permitted,manifestIssues,installPreflight} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
-import {prepareMigration, checkout, instructions, planPush, publish, DeliveryError} from './development-github.mjs';
+import {git,prepareMigration, checkout, instructions, planPush, publish, DeliveryError} from './development-github.mjs';
 import {writeLedger} from './development-ledger.mjs';
 import {pack} from './development-bundle.mjs';
 // 研发任务只可使用已确认的规则目录，任务输入不能直接指定本机绝对路径。
@@ -25,6 +25,37 @@ function directory(base,key){
   return path;
 }
 
+export class SkillUnavailable extends DeliveryError {}
+const javaSkill='java-development-standards';
+const javaReferences=['coding','api-contracts','database-and-structure','errors-and-security','testing-and-design'];
+
+function readSkill(base,skill){
+  if(!/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$/.test(skill))throw Error('Skill 标识不正确');
+  try{
+    const entry=file(join(base,'.agents','skills',skill,'SKILL.md'),512000);
+    if(!entry.trim())throw Error();
+    return hash(entry);
+  }catch{
+    throw new SkillUnavailable('目标规则目录缺少可读的 Skill 入口 '+skill+'，请在 Skill 管理核对');
+  }
+}
+
+// 检出后由可信进程只检查代码仓已跟踪的文件名。显式关闭、指定手册及非 Java 项目不改变选择。
+async function selectJavaSkill(scope,job){
+  const {input,baseDir}=scope;
+  if(!input.javaStandards||!input.githubDelivery||input.deliveryOnly||job.rule.skill||
+     input.config.skill!=null||![8,13,32].includes(input.config.key))return;
+  for(const repo of scope.repos){
+    if(repo.kind!=='code')continue;
+    const tracked=await git(repo,'ls-files','-z');
+    if(!tracked.split('\0').some(name=>/\.java$|(?:^|\/)pom\.xml$/i.test(name)))continue;
+    scope.skillHash=readSkill(baseDir,javaSkill);
+    scope.skillPath=join(baseDir,'.agents','skills',javaSkill);
+    job.rule.skill=javaSkill;
+    return;
+  }
+}
+
 // 只有平台冻结的显式授权才进入多仓交付。任务文字不能指定 Git 目标。
 export function isolate(base,job){
   const input=job.development;
@@ -35,18 +66,7 @@ export function isolate(base,job){
   const skill=input.config.skill ?? job.rule.skill;
   const prompt=[input.config.instruction?.trim() || job.rule.prompt || '',input.rolePrompt,input.skillAdvice]
     .filter(Boolean).join('\n');
-  let skillHash='';
-  if(skill){
-    if(!/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$/.test(skill))throw Error('Skill 标识不正确');
-    const path=join(base,'.agents','skills',skill,'SKILL.md');
-    try {
-      const entry=file(path,512000);
-      if (!entry.trim()) throw Error('空入口');
-      skillHash=hash(entry);
-    } catch {
-      throw new DeliveryError('目标规则目录缺少可读的 Skill 入口 '+skill+'，请在 Skill 管理核对');
-    }
-  }
+  const skillHash=skill?readSkill(base,skill):'';
   let cwd=task,commit;
   const repo=join(base,'.git');
   if(!input.migration && !input.analysis && !input.githubDelivery && existsSync(repo)){
@@ -214,6 +234,7 @@ export async function prepareGithub(scope,job) {
   await prepareMigration(scope,job);
   await checkout(scope);
   job.rule.cwd=scope.cwd;
+  await selectJavaSkill(scope,job);
   prepareHandoff(scope,job,scope.inputs);
   if (job.rule.skill) {
     // 沙箱只能访问本轮目录。只复制所选 Skill 的普通文件，不扩大执行器读取范围。
@@ -244,8 +265,22 @@ export async function prepareGithub(scope,job) {
         }
       }
     }
-    copy(scope.skillPath,local,0);
-    if (hash(file(join(local,'SKILL.md'),521000))!==scope.skillHash) throw new DeliveryError('Skill 入口已变化');
+    try{
+      copy(scope.skillPath,local,0);
+    }catch(error){
+      if(error instanceof DeliveryError)throw new SkillUnavailable(error.message);
+      throw new SkillUnavailable('无法读取 Skill 包，请核对文件与权限');
+    }
+    if(job.rule.skill===javaSkill&&scope.input.javaStandards){
+      for(const name of javaReferences){
+        try{
+          if(!file(join(local,'references',name+'.md'),512000).trim())throw Error();
+        }catch{
+          throw new SkillUnavailable('缺少 '+javaSkill+'/references/'+name+'.md，请补齐后重试');
+        }
+      }
+    }
+    if (hash(file(join(local,'SKILL.md'),521000))!==scope.skillHash) throw new SkillUnavailable('Skill 入口已变化');
     job.rule.prompt+='\n本轮只从以下入口加载指定 Skill 和所需子文档，不要将其列入交付：'+join(local,'SKILL.md');
   }
   if (scope.repos) job.rule.prompt+='\n'+instructions(scope)+'\n'+installPreflight(scope);
@@ -257,7 +292,25 @@ export async function deliver(scope,summary,uploadFiles,signal) {
   // 先归档并检验全部字节，再生成仓库回执。重复上报同一轮不得创建额外提交。
   const initial=snapshot(scope,summary);
   if (!initial) throw new DeliveryError('交付清单或摘要无效，没有执行 GitHub 推送');
+  if(scope.input.codeDelivery===1){
+    const issue=implementationIssue(initial,scope.repos,Number.isInteger(scope.input.returnToReview));
+    if(issue)throw new DeliveryError(issue);
+    if(JSON.parse(initial.evidence).implementation==='blocked'){
+      throw new DeliveryError('开发受阻，未推送。'+String(initial.summary).slice(0,200));
+    }
+  }
   const github=await planPush(scope,initial.files);
+  if(scope.input.codeDelivery===1){
+    // 不信任模型自报的提交或清单。只从本次制备完成的索引中查找有实际差异的实现文件。
+    const completed=JSON.parse(initial.evidence).implementation==='implemented';
+    for(const [i,repo] of scope.repos.entries()){
+      if(repo.kind!=='code'||github[i][0]===github[i][1])continue;
+      if(!completed)throw new DeliveryError('声明不涉及却修改了代码仓，未推送');
+      const names=await git(repo,'diff-index','--cached','--name-only','--no-renames','-z',repo.before,'--');
+      if(names.split('\0').some(implementationFile))initial.codeRepository=i;
+    }
+    if(completed&&initial.codeRepository===undefined)throw new DeliveryError('缺少实际代码变更，未推送');
+  }
   if(scope.excludedCaches)initial.excludedCaches=scope.excludedCaches;
   if(scope.sourceWorkspace)initial.recoveredFrom=scope.input.deliveryOnly;
   // 防止将仓库中已存在的正文重新列入清单，冒充本次整改。
