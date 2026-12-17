@@ -1,3 +1,4 @@
+import {swiftCache,NetworkFailure,pushWithReadback} from './delivery-recovery.mjs';
 import {githubEnvironment,githubAccount,sshOptions} from './github-account.mjs';
 // 仅可信 Worker 进程访问 GitHub。执行器只看到检出的文件，Git 元数据和凭据不在工作区内。
 import {writeFileSync} from 'node:fs';
@@ -50,6 +51,9 @@ export async function git(r, ...args) {
     return stdout.trimEnd();
   } catch (error) {
     if (args[0]==='check-ignore' && error.code===1) return false;
+    if (['push','ls-remote'].includes(args[0]) && /Could not resolve host|Connection (?:timed out|reset)|Failed to connect|HTTP (?:502|503|504)|returned error: 50[234]|Operation timed out/i.test(error.stderr||'')) {
+      throw new NetworkFailure(r.path+' · GitHub 网络中断，请核对远端版本');
+    }
     throw new DeliveryError(r.path + ' · GitHub ' + args[0] + ' 失败，请核对 Worker 的 gh 登录、仓库权限和分支');
   }
 }
@@ -81,6 +85,13 @@ export async function checkout(scope) {
       }
       policy={skill:'@role/steer-branch-management',version:'legacy',heads};
     }
+  }
+  // 未升级的节点会在策略校验阶段拒绝此事件，避免误启动执行器。
+  if(input.deliveryOnly){
+    if(policy?.skill!=='@role/steer-delivery-recovery'||!policy.heads||input.migration||input.authorizedAction||
+        !input.handoff||input.deliveryOnly!==input.handoff.resumeFrom||(input.config.stepType||input.config.type)!=='rd.develop')
+      throw new DeliveryError('本轮不能仅重试交付');
+    policy={...policy,skill:'@role/steer-branch-management'};
   }
   const integrate=policy?.skill==='@role/steer-branch-integration';
   const pins=[];
@@ -129,6 +140,7 @@ export async function checkout(scope) {
         pin.branch!==row.branch || !oid.test(pin.head))) throw new DeliveryError('任务仓库清单已变化');
     const pair=policy?.heads?.[pos];
     const initial=pair?.[1] || pin?.head;
+    if(input.deliveryOnly&&(!pair||!r.remote||r.remote!==initial))throw new BranchConflictError(row.path);
     if (policy && (!tips.has(baseRef) || (!r.remote && pair && pair[0]!==pair[1]))) {
       throw new DeliveryError(row.path+' · 基准或已修改的任务分支缺失');
     }
@@ -212,6 +224,7 @@ export function instructions(scope) {
   return ['已从 GitHub 检出本任务仓库。目录对应关系如下',
     ...scope.repos.map(r => r.prefix+' · '+(r.kind==='code'?'代码':'文档')+' · '+(scope.input.branchPolicy?r.ref:r.branch)+' · '+r.before+(r.tree?' 已集成 '+r.base+'，须验证合并结果':'')),
     '业务代码只改 code 下对应仓库，需求、设计和测试文档只改 docs 下对应仓库。交付路径须含上述完整目录前缀。',
+    '编译和测试缓存放在工作区根目录的 .steer-build 下，进入仓库前先取绝对路径。Swift 用 -module-cache-path 指向该目录。缓存不列入清单。',
     '无需运行 Git 或访问凭据。只把本轮要提交的文件及准确摘要列入清单。测试等无修改步骤可在工作区根目录交付核验记录。禁止删除文件。'].join('\n');
 }
 
@@ -238,8 +251,16 @@ export async function planPush(scope, files) {
       if (!tracked && await git(r,'check-ignore','--',name)) throw new DeliveryError('不能提交忽略文件');
       await git(r,'update-index','--add','--cacheinfo',tracked.slice(0,6)||'100644',blob,name);
     }
-    if (await git(r,'diff','--name-only','-z') || await git(r,'ls-files','--others','--exclude-standard','-z')) {
-      throw new DeliveryError(r.path+' · 有未列入清单的修改或删除，未推送');
+    // 用清单制备的同一个索引复查本轮和原轮，归档不能掩盖清单以外的修改。
+    for(const view of scope.sourceWorkspace?[r,{...r,dir:join(scope.sourceWorkspace,r.prefix)}]:[r]){
+      if(realpathSync(view.dir)!==view.dir || await git(view,'diff','--no-ext-diff','--name-only','-z'))
+        throw new DeliveryError(r.path+' · 有未列入清单的修改或删除，未推送');
+      const other=(await git(view,'ls-files','--others','--exclude-standard','-z')).split('\0').filter(Boolean);
+      for(const name of other){
+        if(r.kind!=='code'||!await swiftCache(view.dir,name))
+          throw new DeliveryError(r.path+' · 有未列入清单的修改或删除，未推送');
+      }
+      scope.excludedCaches=(scope.excludedCaches||0)+other.length;
     }
     const tree=await git(r,'write-tree');
     r.after=r.before;
@@ -269,13 +290,15 @@ export async function publish(scope,signal) {
   const completed=[];
   try {
     for (const r of scope.repos) {
-      const tip=await remote(r);
-      if (r.before!==r.after && tip===r.after) continue;
-      if (tip!==r.remote) throw new DeliveryError(r.path+' · 远端有新提交，已停止推送');
-      if (r.before===r.after) continue;
-      signal?.throwIfAborted();
-      await git(r,'push','--no-follow-tags',r.url,r.after+':'+r.ref);
-      if (await remote(r)!==r.after) throw new DeliveryError(r.path+' · 推送后未能核实远端提交');
+      await scope.checkActive?.();
+      try{
+        await pushWithReadback(r,remote,repo=>git(repo,'push','--no-follow-tags',repo.url,repo.after+':'+repo.ref),signal);
+      }catch(error){
+        if(error instanceof NetworkFailure)throw new DeliveryError(r.path+' · 网络重试已达上限，请核对远端后再交付');
+        if(error instanceof DeliveryError||signal?.aborted)throw error;
+        throw new DeliveryError(r.path+' · '+error.message);
+      }
+      if(r.before===r.after)continue;
       completed.push(r.path+' '+r.after.slice(0,12));
     }
     if (proposal) {

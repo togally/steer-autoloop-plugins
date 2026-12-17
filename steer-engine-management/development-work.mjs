@@ -258,6 +258,8 @@ export async function deliver(scope,summary,uploadFiles,signal) {
   const initial=snapshot(scope,summary);
   if (!initial) throw new DeliveryError('交付清单或摘要无效，没有执行 GitHub 推送');
   const github=await planPush(scope,initial.files);
+  if(scope.excludedCaches)initial.excludedCaches=scope.excludedCaches;
+  if(scope.sourceWorkspace)initial.recoveredFrom=scope.input.deliveryOnly;
   // 防止将仓库中已存在的正文重新列入清单，冒充本次整改。
   if(initial.handoff?.resolution?.open.length===0 && scope.input.config.key===51 &&
       !scope.repos.some((r,i)=>r.kind==='docs'&&github[i][0]!==github[i][1])){
@@ -270,6 +272,7 @@ export async function deliver(scope,summary,uploadFiles,signal) {
     delete proof.transfer;
   }
   signal?.throwIfAborted();
+  await scope.checkActive?.();
   await publish(scope,signal);
   await sealRound(scope,initial,proof).catch(()=>{});
   return proof;
@@ -282,3 +285,50 @@ export async function prepareDevelopment(home,job){
 }
 
 export const saveDraft=scope=>checkpoint(scope,permitted,sensitive);
+
+// 仅从本机同任务的只读归档恢复。新工作区与原工作区都须通过同一份清单和 Git 校验。
+export function restoreDelivery(scope){
+  const {input,doc,task,cwd}=scope, event=input.deliveryOnly;
+  const reject=()=>{throw new DeliveryError('原轮次的归档、分支或交接材料不匹配，已停止恢复');};
+  if(!/^[1-9]\d{0,18}$/.test(event)||event!==input.handoff?.resumeFrom||input.attempt<2||
+      !scope.repos?.length||!scope.readSet||input.migration||input.authorizedAction||input.review)reject();
+  const work=JSON.parse(file(join(doc,'work-'+event+'.json'),65536));
+  const read=JSON.parse(file(join(doc,'read-'+event+'.json'),65536));
+  if(work.task!==task||work.event!==event||work.step!==input.step||read.event!==event||
+      read.version!==input.handoff.version||!/^round-[a-zA-Z0-9]{6}\/workspace$/.test(work.workspace)||
+      work.repos.length!==scope.repos.length||work.repos.some((r,i)=>r.prefix!==scope.repos[i].prefix||
+        r.base!==scope.repos[i].before||r.base!==input.branchPolicy.heads[i][1]))reject();
+  const prior=join(doc,'..','..',work.workspace);
+  if(realpathSync(prior)!==prior||prior===cwd)reject();
+  const oldName='steer-result-'+input.step+'-'+(input.attempt-1)+'.json';
+  const manifest=JSON.parse(file(join(prior,oldName),65536));
+  if(manifest.task!==task||manifest.event!==event||JSON.stringify(read.notes)!==JSON.stringify(manifest.handoff)||
+      manifestIssues(manifest.files,oldName,scope.repos,true).length)reject();
+  const archive=join(doc,event);
+  const names=new Set(manifest.files.map(f=>f.name));
+  function verifyTree(dir,prefix=''){
+    if(realpathSync(dir)!==dir)reject();
+    for(const part of readdirSync(dir,{withFileTypes:true})){
+      const key=prefix+part.name;
+      if(part.isDirectory()&&key.split('/').length<64)verifyTree(join(dir,part.name),key+'/');
+      else if(!part.isFile()||!names.delete(key))reject();
+    }
+  }
+  verifyTree(archive);
+  if(names.size)reject();
+  let budget=12*1024*1024;
+  for(const item of manifest.files){
+    const bytes=file(join(archive,item.name),budget,true);
+    budget-=bytes.length;
+    if(hash(bytes)!==item.sha256||!file(join(prior,item.name),bytes.length,true).equals(bytes))reject();
+    const parts=item.name.split('/');
+    let parent=cwd;
+    for(const part of parts.slice(0,-1))parent=directory(parent,part);
+    const dest=join(parent,parts.at(-1));
+    if(existsSync(dest))file(dest,12*1024*1024,true);
+    writeFileSync(dest,bytes,{mode:0o600});
+  }
+  scope.sourceWorkspace=prior;
+  writeFileSync(join(cwd,scope.name),JSON.stringify({...manifest,event:scope.event}),{flag:'wx',mode:0o600});
+  return '仅重试交付，已复核原轮次 '+manifest.files.length+' 份文件。'+String(manifest.summary||'').slice(0,240);
+}
