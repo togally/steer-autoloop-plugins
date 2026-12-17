@@ -501,14 +501,16 @@ test('GitHub 讨论不创建远端分支。未完成的后续开发仅交回核�
   const before=refs(),writes=readFileSync(join(path,'writes'),'utf8');
   const oldFiles=[join(path,'steer-node/branch-pins/'+scope.task+'.json'),join(scope.doc,'progress.xml')];
   const snapshots=oldFiles.map(file=>readFileSync(file));
-  const alignedJob=task({...input,alignment:{...alignment,parent:scope.task}});
+  const alignedJob=task({...input,task:scope.task,alignment:{...alignment,parent:'26'},
+    branchPolicy:{skill:KICKOFF_POLICY,version:'1',heads:next.github}});
   alignedJob.context.events[0].id='steer-29';
   const pass=await open(alignedJob);
   submit(pass,{evidence:JSON.stringify(aligned)});
   assert.equal(check(pass).status,0);
   const suggestion=JSON.parse((await finish(pass,'建议从交互确认继续')).output);
-  assert.deepEqual(suggestion.github,[[head,head]]);
-  assert.equal(existsSync(join(path,'steer-node/branch-pins/'+pass.task+'.json')),false);
+  assert.deepEqual(suggestion.github,[[next.github[0][1],next.github[0][1]]]);
+  assert.equal(pass.task,scope.task);
+  assert.ok(pass.doc.startsWith(join(path,'.steer-discussions','29')+'/'));
   writeFileSync(join(pass.cwd,'code/team/api/列表.jsx'),'误写');
   await assert.rejects(finish(pass),/只读/);
   assert.equal(refs(),before);

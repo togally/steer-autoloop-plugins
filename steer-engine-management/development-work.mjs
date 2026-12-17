@@ -73,7 +73,10 @@ export function isolate(base,job){
        (input.githubDelivery?input.branchPolicy?.skill!==KICKOFF_POLICY:input.branchPolicy))
       throw new DeliveryError('开工沟通与只读派单不匹配');
   }
-  const task=directory(directory(base,'.steer-tasks'),input.task);
+  // 原任务编号用于核对真实任务分支。讨论的进度副本、归档及临时检出按独立事件存放。
+  const event=job.context.events[0].id.slice(6);
+  if(choices&&!/^[1-9]\d{0,18}$/.test(event))throw new DeliveryError('需求对齐事件无效');
+  const task=choices?directory(directory(base,'.steer-discussions'),event):directory(directory(base,'.steer-tasks'),input.task);
   // null 表示继承，空字符串表示用户明确选择了「不使用 Skill」。
   const skill=input.config.skill ?? job.rule.skill;
   const prompt=[input.config.instruction?.trim() || job.rule.prompt || '',input.rolePrompt,input.skillAdvice]
@@ -133,7 +136,6 @@ export function isolate(base,job){
   for(const prior of input.previous||[])delete prior.files;
   if(input.handoff)input.previous=input.previous.filter(p=>!p.archive);
   const name='steer-result-'+input.step+'-'+input.attempt+'.json';
-  const event=job.context.events[0].id.slice(6);
   const scope={inputs,baseDir:base,cwd,name,event,task:input.task,skillHash,skillPath:skill?join(base,'.agents','skills',skill):null,base:commit,input,choices,doc,started:new Date().toISOString()};
   writeLedger(scope);
   job.rule.cwd=cwd;
@@ -360,7 +362,7 @@ export async function deliver(scope,summary,uploadFiles,signal) {
   signal?.throwIfAborted();
   await scope.checkActive?.();
   if(!readOnly)await publish(scope,signal);
-  if(!unfinished&&scope.repos)await sealRound(scope,initial,proof).catch(()=>{});
+  if(!readOnly&&scope.repos)await sealRound(scope,initial,proof).catch(()=>{});
   return proof;
 }
 
