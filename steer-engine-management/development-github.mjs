@@ -14,6 +14,7 @@ const repo = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9_.-]{1,1
 const branch = /^[A-Za-z0-9][A-Za-z0-9_./-]{0,126}$/;
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 export class DeliveryError extends Error {}
+export const KICKOFF_POLICY='@role/steer-kickoff-readonly';
 export class BranchConflictError extends DeliveryError {
   constructor(path) {
     super(path+' · 任务分支与派单版本不一致，请核对上轮交付或外部提交后重试');
@@ -66,9 +67,31 @@ export async function remote(r) {
   return hash;
 }
 
+// 本地讨论也用独立快照。Git 元数据留在沙箱外，不挂载原仓库或复用之前的开发工作树。
+async function localKickoff(scope){
+  const root=mkdtempSync(join(scope.cwd,'round-'));
+  scope.cwd=join(root,'workspace');
+  mkdirSync(scope.cwd,{mode:0o700});
+  const base=scope.baseDir;
+  if(!existsSync(join(base,'.git')))return;
+  const name=scope.input.branch;
+  if(typeof name!=='string'||!branch.test(name)||name.includes('..'))
+    throw new DeliveryError('本地项目基准分支无效');
+  const r={path:'本地项目',localSource:true,dir:join(scope.cwd,'project'),meta:mkdtempSync(join(root,'git-'))};
+  mkdirSync(r.dir,{mode:0o700});
+  await git(r,'init','--quiet','--template=');
+  await git(r,'fetch','--no-tags','--no-recurse-submodules','--depth=1',base,'refs/heads/'+name);
+  scope.base=await git(r,'rev-parse','--verify','FETCH_HEAD^{commit}');
+  await git(r,'read-tree',scope.base);
+  await git(r,'checkout-index','--all');
+}
+
 export async function checkout(scope) {
   const {input} = scope;
-  if (!input.githubDelivery) return;
+  if (!input.githubDelivery) {
+    if(input.kickoff)await localKickoff(scope);
+    return;
+  }
   validate(input.repositories);
   if (!/^[a-f0-9-]{36}$/.test(scope.task) || !/^[1-9]\d{0,18}$/.test(scope.event)) {
     throw new DeliveryError('任务编号无效');
@@ -98,7 +121,8 @@ export async function checkout(scope) {
   let pinFile, saved;
   if (policy) {
     if (!scope.home || input.migration || !policy.version ||
-        (!integrate && policy.skill!=='@role/steer-branch-management') ||
+        (!integrate && policy.skill!=='@role/steer-branch-management' &&
+          !(input.kickoff===true && policy.skill===KICKOFF_POLICY)) ||
         (policy.heads && (!Array.isArray(policy.heads) || policy.heads.length!==input.repositories.length ||
           policy.heads.some(pair=>!Array.isArray(pair)||pair.length!==2||pair.some(h=>!oid.test(h)))))) {
       throw new DeliveryError('任务分支规则或仓库回执不完整');
@@ -207,7 +231,7 @@ export async function checkout(scope) {
     scope.repos.push(r);
   }
   // 先校验整组，再持久化基线。空租约确保并发创建不会覆盖现有分支。
-  if (policy) {
+  if (policy && !input.kickoff) {
     if (!saved) writeFileSync(pinFile,JSON.stringify(pins),{flag:'wx',mode:0o600});
     for (const r of scope.repos) {
       if (!r.remote) {
@@ -220,6 +244,18 @@ export async function checkout(scope) {
 }
 
 export function instructions(scope) {
+  if(scope.input.kickoff){
+    const sources=scope.repos?.map(r=>r.prefix+' · '+r.before)??(scope.base?['project · '+scope.base]:[]);
+    const alignment=scope.input.alignment?
+      '这是旧任务对齐。只依据派单中的旧任务摘要、项目快照和本轮交接材料，别打开原任务目录、修改旧分支或自行重启任务。'+
+      '在同一 evidence 中再填写 reuse（能保留什么、哪些须重做，1 至 180 字）、restart（建议继续的起点，必须是 alignment.options 里从 0 开始的整数 index）、'+
+      'reason（选择该起点的原因，1 至 120 字）。仅建议，等本人决定。steer-kickoff.txt 保持在 1 至 1200 字，使用 UTF-8 纯文本。':'';
+    return ['只读沟通。先核对项目中相似页面、原型或文档，引用具体已有做法。没有找到就说明缺口。',
+      ...sources,'不修改项目，不操作 Git，不交付长文或方案文件。只将一份短讨论记录 steer-kickoff.txt 列入 files。',
+      'evidence 填 JSON 字符串，含 scenario（使用例子，260 字内）、reference（现有做法或未找到，180 字内）、'+
+      'question（关键取舍及建议，180 字内）。清单须写 outcome 和非空 summary，最终回复首行给出简短结论。'+
+      alignment+'信息齐全填 completed，需要本人确认方向由平台处理。'].join('\n');
+  }
   if (!scope.repos) return '';
   return ['已从 GitHub 检出本任务仓库。目录对应关系如下',
     ...scope.repos.map(r => r.prefix+' · '+(r.kind==='code'?'代码':'文档')+' · '+(scope.input.branchPolicy?r.ref:r.branch)+' · '+r.before+(r.tree?' 已集成 '+r.base+'，须验证合并结果':'')),

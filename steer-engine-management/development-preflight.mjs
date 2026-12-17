@@ -30,6 +30,62 @@ export function manifestIssues(files,result,repos,handoff){
   return issues;
 }
 
+// 执行器跑完、文件核验通过和用户要的功能完成是三件事。旧清单只识别既有的首行约定。
+export function deliveryOutcome(manifest,summary){
+  const pending=[summary,manifest.summary].some(text=>typeof text==='string'&&/^待你处理[：:]/.test(text.trimStart()));
+  if(!Object.hasOwn(manifest,'outcome'))return pending?'needs_input':undefined;
+  if(!['completed','blocked','needs_input'].includes(manifest.outcome))
+    throw Error('outcome 只能填 completed、blocked 或 needs_input');
+  if(pending&&manifest.outcome==='completed')
+    throw Error('首行待你处理与 completed 冲突，请如实标明未解决的事项');
+  return manifest.outcome;
+}
+
+// 只有执行器明确说明无法开展本轮工作时才允许单独交回原因。不能根据旧版首行提示省去复审。
+export const canReportBlock=input=>!input.authorizedAction&&!input.migration;
+export const explicitBlock=manifest=>manifest.outcome==='blocked'||manifest.outcome==='needs_input';
+export const missingSummary=summary=>typeof summary!=='string'||!summary.trim();
+
+// 旧任务只提供对齐依据。候选起点可以不连续，不能用展示顺序推算下标。
+export function restartChoices(input){
+  const alignment=input.alignment;
+  if(alignment==null)return;
+  const {parent,options}=alignment;
+  if(input.kickoff!==true||typeof parent!=='string'||!parent.trim()||parent.trim()===input.task||
+      !Array.isArray(options)||!options.length||options.some(row=>
+        !Number.isSafeInteger(row?.index)||row.index<0||typeof row.name!=='string'||!row.name.trim()))
+    throw Error('旧任务对齐须独立派发只读沟通，并提供原任务和可选起点');
+  const choices=options.map(row=>row.index);
+  if(new Set(choices).size!==choices.length)throw Error('旧任务对齐的可选起点不能重复');
+  return choices;
+}
+
+export function alignmentFileIssue(bytes){
+  const text=bytes.toString('utf8');
+  if(!text.trim()||text.length>1200||text.includes('\0')||!Buffer.from(text).equals(bytes))
+    return '旧任务对齐只交付 1 至 1200 字的 UTF-8 纯文本短记录';
+}
+
+// 开工讨论只能交付独立的短记录。阻塞时也要保留可复核的原因，不要求编出方案。
+export function kickoffIssue(manifest,outcome,choices){
+  if(!Array.isArray(manifest.files)||manifest.files.length!==1||manifest.files[0]?.name!=='steer-kickoff.txt')
+    return '沟通阶段只交付根目录 steer-kickoff.txt';
+  if(!Object.hasOwn(manifest,'outcome'))return '开工沟通须显式填写 outcome，讨论样例完整时填 completed';
+  if(missingSummary(manifest.summary))return '开工沟通须填写非空的 summary';
+  if(outcome==='blocked'||outcome==='needs_input')return;
+  if(outcome!=='completed')return '沟通样例未完成';
+  let body;
+  try{body=JSON.parse(manifest.evidence);}catch{return '请把沟通内容写成 evidence JSON 字符串';}
+  const limits={scenario:260,reference:180,question:180};
+  if(choices)Object.assign(limits,{reuse:180,reason:120});
+  for(const [key,max] of Object.entries(limits)){
+    const value=body?.[key];
+    if(typeof value!=='string'||!value.trim()||value.length>max)return key+' 请填写 1 至 '+max+' 个字符';
+  }
+  if(choices&&(!Number.isSafeInteger(body.restart)||!choices.includes(body.restart)))
+    return 'restart 须填写 alignment.options 中的一个整数 index，从 0 开始';
+}
+
 // 复用交接校验的约束。历史文档的状态与当前被要求完成的工作分开记录。
 export function resolutionIssue(manifest,count,feedback){
   const info=manifest.resolution;
@@ -61,7 +117,7 @@ export function implementationIssue(manifest,repos,correction){
     return '请列出本轮代码实现文件，无法完成时填 blocked 并说明缺口';
 }
 
-function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,correction,codeReview}){
+function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,correction,codeReview,kickoff,canBlock,choices}){
 
   const cwd=realpathSync(process.cwd());
   function read(name,max){
@@ -77,17 +133,23 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
        manifest.evidence.trim().length<8)throw Error();
   }catch{return ['请核对结果 JSON、任务、事件、证据及 64 KiB 限制'];}
   const issues=manifestIssues(manifest.files,result,repos,handoff);
-  if(!issues.length&&codeDelivery){
+  const blocked=canBlock&&explicitBlock(manifest);
+  if(!blocked&&!issues.length&&codeDelivery){
     const issue=implementationIssue(manifest,repos,correction);
     if(issue)issues.push(issue);
   }
-  if(codeReview){
+  if(!blocked&&codeReview){
     let gate;
     try{gate=JSON.parse(manifest.evidence)?.gate}catch{/* 提示补齐结构化结论 */}
     if(!Array.isArray(gate?.blockers)||!Array.isArray(gate.ownerKeys)||
        gate.ownerKeys.length!==gate.blockers.length||gate.ownerKeys.some(k=>![8,9,13,24].includes(k)))
       issues.push('代码审查的 gate.ownerKeys 须与 blockers 逐条对应，无问题填两个空数组');
   }
+  try{
+    const outcome=deliveryOutcome(manifest);
+    const issue=kickoff&&kickoffIssue(manifest,outcome,choices);
+    if(issue)issues.push(issue);
+  }catch(error){issues.push(error.message);}
   if(inputs){
     const notes=manifest.handoff;
     if(!Array.isArray(notes)||notes.length!==inputs.length||inputs.some((id,i)=>
@@ -95,7 +157,8 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
       notes[i].note.length>500)||new Set(notes.map(n=>n.note.trim())).size!==notes.length)
       issues.push('按交接索引逐项填写 handoff，保留事件顺序并分别说明依据');
   }
-  if(review){
+  if(review&&blocked&&missingSummary(manifest.summary))issues.push('请在 summary 中说明无法继续的原因');
+  if(review&&!blocked){
     const issue=resolutionIssue(manifest,review.count);
     if(issue)issues.push(issue);
     else{
@@ -115,6 +178,8 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
   for(const [index,entry] of manifest.files.entries()){
     try{
       const body=read(entry.name,12*1024*1024-bytes);
+      const issue=choices&&alignmentFileIssue(body);
+      if(issue)issues.push(issue);
       bytes+=body.length;
       if(createHash('sha256').update(body).digest('hex')!==entry.sha256)issues.push('清单第 '+(index+1)+' 项摘要不符');
     }catch{issues.push('清单第 '+(index+1)+' 项不可读或超过 12 MiB 总量限制');}
@@ -122,11 +187,13 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
   return issues;
 }
 
-export function installPreflight({cwd,name,event,task,repos,input,readSet}){
-  const options={result:name,event,task,handoff:!!input.handoff,repos:repos.map(({kind,prefix})=>({kind,prefix}))};
+export function installPreflight({cwd,name,event,task,repos=[],input,readSet}){
+  const options={result:name,event,task,handoff:!!input.handoff,kickoff:input.kickoff===true,canBlock:canReportBlock(input),
+    repos:repos.map(({kind,prefix})=>({kind,prefix}))};
   options.codeDelivery=input.codeDelivery===1;
   options.correction=Number.isInteger(input.returnToReview);
   options.codeReview=input.codeReview===1;
+  options.choices=restartChoices(input);
   if(readSet)options.inputs=readSet.index.map(row=>row.event);
   if(input.handoff&&((input.config?.key===51&&input.review?.mode==='revise')||
     (input.config?.key===50&&input.review?.mode==='verify'))){

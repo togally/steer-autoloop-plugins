@@ -78,7 +78,7 @@ esac
   writeFileSync(extra,'unknown');
   const output='code/team/api/App.swift',content='import Foundation';
   writeFileSync(join(source.cwd,output),content);
-  writeFileSync(join(source.cwd,source.name),JSON.stringify({task:delivery,event:'801',handoff:[],
+  writeFileSync(join(source.cwd,source.name),JSON.stringify({task:delivery,event:'801',handoff:[],outcome:'completed',
     evidence:'已在隔离环境核对原场景',files:[{name:output,sha256:createHash('sha256').update(content).digest('hex')}]}));
   await assert.rejects(deliver(source,'原轮次',async()=>{}),/未列入/);
   const recoveryJob=restoreJob(2);
@@ -106,6 +106,7 @@ esac
   writeFileSync(join(source.cwd,output),content);
   const restored=await replay();
   assert.equal(restored.recoveredFrom,'801');
+  assert.equal(restored.outcome,'completed');
   assert.equal(restored.excludedCaches,1);
   assert.equal(restored.files.length,1);
   assert.equal(restored.files[0].content,content);

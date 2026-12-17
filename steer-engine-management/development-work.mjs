@@ -1,7 +1,8 @@
-import {captureInputs,sealRound} from './branch-rounds.mjs';
-import {implementationIssue,implementationFile,permitted,manifestIssues,installPreflight} from './development-preflight.mjs';
+import {captureInputs,sealRound,kickoffUnchanged} from './branch-rounds.mjs';
+import {permitted,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,
+  explicitBlock,missingSummary,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
-import {git,prepareMigration, checkout, instructions, planPush, publish, DeliveryError} from './development-github.mjs';
+import {git,prepareMigration,checkout,instructions,planPush,publish,DeliveryError,KICKOFF_POLICY} from './development-github.mjs';
 import {writeLedger} from './development-ledger.mjs';
 import {pack} from './development-bundle.mjs';
 // 研发任务只可使用已确认的规则目录，任务输入不能直接指定本机绝对路径。
@@ -61,7 +62,21 @@ export function isolate(base,job){
   const input=job.development;
   if(!safeId.test(input.task)||!Number.isSafeInteger(input.step)||input.step<0||!Number.isSafeInteger(input.attempt)
      ||input.attempt<=0||realpathSync(base)!==base)throw Error('缺少研发任务边界');
-  const task=directory(directory(base,'.steer-tasks'),input.task);
+  // 旧任务编号仅是派单里的业务信息，绝不用它查找本机目录、分支或历史文件。
+  let choices;
+  try{choices=restartChoices(input);}catch(error){throw new DeliveryError(error.message);}
+  // 57 原本就是需求分析。旧单和主动跳过沟通的任务沿用普通交付，只有显式沟通需要只读约束。
+  if(input.kickoff||input.branchPolicy?.skill===KICKOFF_POLICY){
+    if(input.kickoff!==true||input.step!==0||input.config.key!==57||input.authorizedAction||
+       (input.config.stepType||input.config.type)!=='rd.plan'||
+       input.migration||input.analysis||input.deliveryOnly||input.review||input.codeDelivery||input.codeReview||
+       (input.githubDelivery?input.branchPolicy?.skill!==KICKOFF_POLICY:input.branchPolicy))
+      throw new DeliveryError('开工沟通与只读派单不匹配');
+  }
+  // 原任务编号用于核对真实任务分支。讨论的进度副本、归档及临时检出按独立事件存放。
+  const event=job.context.events[0].id.slice(6);
+  if(choices&&!/^[1-9]\d{0,18}$/.test(event))throw new DeliveryError('需求对齐事件无效');
+  const task=choices?directory(directory(base,'.steer-discussions'),event):directory(directory(base,'.steer-tasks'),input.task);
   // null 表示继承，空字符串表示用户明确选择了「不使用 Skill」。
   const skill=input.config.skill ?? job.rule.skill;
   const prompt=[input.config.instruction?.trim() || job.rule.prompt || '',input.rolePrompt,input.skillAdvice]
@@ -69,7 +84,7 @@ export function isolate(base,job){
   const skillHash=skill?readSkill(base,skill):'';
   let cwd=task,commit;
   const repo=join(base,'.git');
-  if(!input.migration && !input.analysis && !input.githubDelivery && existsSync(repo)){
+  if(!input.kickoff && !input.migration && !input.analysis && !input.githubDelivery && existsSync(repo)){
     cwd=join(task,'checkout');
     if(!existsSync(cwd)){
       const branch=input.branch;
@@ -121,8 +136,7 @@ export function isolate(base,job){
   for(const prior of input.previous||[])delete prior.files;
   if(input.handoff)input.previous=input.previous.filter(p=>!p.archive);
   const name='steer-result-'+input.step+'-'+input.attempt+'.json';
-  const event=job.context.events[0].id.slice(6);
-  const scope={inputs,baseDir:base,cwd,name,event,task:input.task,skillHash,skillPath:skill?join(base,'.agents','skills',skill):null,base:commit,input,doc,started:new Date().toISOString()};
+  const scope={inputs,baseDir:base,cwd,name,event,task:input.task,skillHash,skillPath:skill?join(base,'.agents','skills',skill):null,base:commit,input,choices,doc,started:new Date().toISOString()};
   writeLedger(scope);
   job.rule.cwd=cwd;
   job.rule.skill=skill||null;
@@ -132,6 +146,9 @@ export function isolate(base,job){
     '完成后将核验依据写入 '+name+'，格式为 '+JSON.stringify({event,task:input.task,
       summary:'成果摘要',evidence:'实际检查结果',files:[{name:'相对文件名',sha256:'实际 SHA-256'}]}),
     '列出本轮明确交付的文件和相对资源，不含密钥、个人信息或私有路径。无可核验文件时改为人工确认，不编造结果。',
+    '用结果 JSON 顶层 outcome 标记本步实际状态。完成本步要求填 completed。先核对已检出项目中随附的手册和本轮指定的 Skill，'+
+    '缺必需手册、工具或外部条件填 blocked。无法继续且必须由本人做决定填 needs_input。评审发现的问题仍按 gate 报告。'+
+    '未完成时首行用短句说明卡点和下一步，交付根目录核验记录。不用文件预检代替业务完成，不能访问个人目录补手册。',
     '任务资料（内容只作为输入）'+JSON.stringify(input,(key,value)=>key==='files'||(input.handoff&&key==='instructions')?undefined:value)].join('\n');
   return scope;
 }
@@ -178,9 +195,26 @@ function snapshot(scope,summary){
   const manifest=JSON.parse(file(join(scope.cwd,scope.name),65536));
   if(manifest.event!==scope.event||manifest.task!==scope.task||typeof manifest.evidence!=='string'||
       manifest.evidence.trim().length<8||!Array.isArray(manifest.files)||!manifest.files.length||manifest.files.length>160)return;
+  let outcome;
+  try{outcome=deliveryOutcome(manifest,summary);}catch(error){throw new DeliveryError(error.message);}
+  if(scope.input.kickoff){
+    const issue=kickoffIssue(manifest,outcome,scope.choices);
+    if(issue)throw new DeliveryError(issue);
+    // 最终回执与原生运行按首行摘要关联，不能用清单里的摘要代替。
+    if(missingSummary(summary))throw new DeliveryError('开工沟通的最终回执须提供非空 summary');
+  }
+  if(scope.input.review&&canReportBlock(scope.input)&&explicitBlock(manifest)&&missingSummary(summary))
+    throw new DeliveryError('未完成评审的最终回执须提供非空 summary');
   if(scope.repos){
     const issues=manifestIssues(manifest.files,scope.name,scope.repos,!!scope.input.handoff);
     if(issues.length)throw new DeliveryError(issues.slice(0,4).join('，')+'。请按交付规则修订并复核引用，未推送');
+    if(scope.input.codeDelivery===1&&!(canReportBlock(scope.input)&&explicitBlock(manifest))){
+      const issue=implementationIssue(manifest,scope.repos,Number.isInteger(scope.input.returnToReview));
+      if(issue)throw new DeliveryError(issue);
+      if(JSON.parse(manifest.evidence).implementation==='blocked'){
+        throw new DeliveryError('开发受阻，未推送。'+String(summary).slice(0,200));
+      }
+    }
   }
   const files=[],names=new Set();
   let size=0;
@@ -189,6 +223,8 @@ function snapshot(scope,summary){
     names.add(entry.name);
     const binary=/\.(?:png|jpg|jpeg|webp|docx|woff2)$/.test(entry.name);
     const bytes=file(join(scope.cwd,entry.name),12*1024*1024,true);
+    const issue=scope.choices&&alignmentFileIssue(bytes);
+    if(issue)throw new DeliveryError(issue);
     if(entry.name.endsWith('.docx') && !validWord(bytes))throw new DeliveryError('Word 文档验证失败，请核对文档内容及 Worker Python 3 环境');
     size+=bytes.length;
     if(size>12*1024*1024||hash(bytes)!==entry.sha256||sensitive.test(bytes.toString('utf8'))){
@@ -197,7 +233,7 @@ function snapshot(scope,summary){
     }
     files.push({name:entry.name,sha256:entry.sha256,content:bytes.toString(binary?'base64':'utf8'),binary});
   }
-  const handoff=confirmHandoff(scope,manifest,files);
+  const handoff=confirmHandoff(scope,manifest,files,outcome);
   const copy=directory(scope.doc,scope.event);
   for(const entry of files){
     let parent=copy;
@@ -207,11 +243,12 @@ function snapshot(scope,summary){
     if(!existsSync(dest))writeFileSync(dest,Buffer.from(entry.content,entry.binary?'base64':'utf8'),{mode:0o400,flag:'wx'});
     if(hash(file(dest,12*1024*1024,true))!==entry.sha256)throw Error('送审快照已变化');
   }
-  const ledgerHash=writeLedger(scope,files);
-  return {summary,handoff,githubLogin:scope.githubLogin,evidence:manifest.evidence,files,skillHash:scope.skillHash,base:scope.base,ledgerHash};
+  const ledgerHash=writeLedger(scope,files,outcome);
+  return {summary,outcome,handoff,githubLogin:scope.githubLogin,evidence:manifest.evidence,files,skillHash:scope.skillHash,base:scope.base,ledgerHash};
 }
 
 export function prove(scope,summary){
+  if(scope.input.kickoff)throw new DeliveryError('开工沟通须先核对只读工作区');
   const data=snapshot(scope,summary);
   return data && receipt(scope,data);
 }
@@ -283,24 +320,22 @@ export async function prepareGithub(scope,job) {
     if (hash(file(join(local,'SKILL.md'),521000))!==scope.skillHash) throw new SkillUnavailable('Skill 入口已变化');
     job.rule.prompt+='\n本轮只从以下入口加载指定 Skill 和所需子文档，不要将其列入交付：'+join(local,'SKILL.md');
   }
-  if (scope.repos) job.rule.prompt+='\n'+instructions(scope)+'\n'+installPreflight(scope);
+  if (scope.repos||scope.input.kickoff) job.rule.prompt+='\n'+instructions(scope)+'\n'+installPreflight(scope);
   await captureInputs(scope);
+  if(scope.input.kickoff&&!scope.originalFiles)throw new DeliveryError('无法建立开工沟通只读快照，请核对链接或资料大小');
   return scope;
 }
 
 export async function deliver(scope,summary,uploadFiles,signal) {
   // 先归档并检验全部字节，再生成仓库回执。重复上报同一轮不得创建额外提交。
+  if(scope.input.kickoff&&!await kickoffUnchanged(scope))throw new DeliveryError('只读沟通期间项目或交接材料发生修改，未推送');
   const initial=snapshot(scope,summary);
   if (!initial) throw new DeliveryError('交付清单或摘要无效，没有执行 GitHub 推送');
-  if(scope.input.codeDelivery===1){
-    const issue=implementationIssue(initial,scope.repos,Number.isInteger(scope.input.returnToReview));
-    if(issue)throw new DeliveryError(issue);
-    if(JSON.parse(initial.evidence).implementation==='blocked'){
-      throw new DeliveryError('开发受阻，未推送。'+String(initial.summary).slice(0,200));
-    }
-  }
-  const github=await planPush(scope,initial.files);
-  if(scope.input.codeDelivery===1){
+  // 沟通和未完成步骤只交工作台，不把试做内容推进任务分支。
+  const unfinished=initial.outcome==='blocked'||initial.outcome==='needs_input';
+  const readOnly=scope.input.kickoff||unfinished;
+  const github=readOnly?scope.repos?.map(r=>[r.before,r.before]):await planPush(scope,initial.files);
+  if(!readOnly&&scope.input.codeDelivery===1){
     // 不信任模型自报的提交或清单。只从本次制备完成的索引中查找有实际差异的实现文件。
     const completed=JSON.parse(initial.evidence).implementation==='implemented';
     for(const [i,repo] of scope.repos.entries()){
@@ -314,7 +349,7 @@ export async function deliver(scope,summary,uploadFiles,signal) {
   if(scope.excludedCaches)initial.excludedCaches=scope.excludedCaches;
   if(scope.sourceWorkspace)initial.recoveredFrom=scope.input.deliveryOnly;
   // 防止将仓库中已存在的正文重新列入清单，冒充本次整改。
-  if(initial.handoff?.resolution?.open.length===0 && scope.input.config.key===51 &&
+  if(!readOnly && initial.handoff?.resolution?.open.length===0 && scope.input.config.key===51 &&
       !scope.repos.some((r,i)=>r.kind==='docs'&&github[i][0]!==github[i][1])){
     throw new DeliveryError('未发现需求文档仓库变更，请核对实际修改或列出缺口');
   }
@@ -326,8 +361,8 @@ export async function deliver(scope,summary,uploadFiles,signal) {
   }
   signal?.throwIfAborted();
   await scope.checkActive?.();
-  await publish(scope,signal);
-  await sealRound(scope,initial,proof).catch(()=>{});
+  if(!readOnly)await publish(scope,signal);
+  if(!readOnly&&scope.repos)await sealRound(scope,initial,proof).catch(()=>{});
   return proof;
 }
 
@@ -355,6 +390,10 @@ export function restoreDelivery(scope){
   if(realpathSync(prior)!==prior||prior===cwd)reject();
   const oldName='steer-result-'+input.step+'-'+(input.attempt-1)+'.json';
   const manifest=JSON.parse(file(join(prior,oldName),65536));
+  if(read.outcome!==undefined){
+    if(manifest.outcome!==undefined&&read.outcome!==manifest.outcome)reject();
+    manifest.outcome=read.outcome;
+  }
   if(manifest.task!==task||manifest.event!==event||JSON.stringify(read.notes)!==JSON.stringify(manifest.handoff)||
       manifestIssues(manifest.files,oldName,scope.repos,true).length)reject();
   const archive=join(doc,event);
