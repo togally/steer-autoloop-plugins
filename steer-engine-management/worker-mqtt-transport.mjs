@@ -56,7 +56,7 @@ export async function publishPacket(client, topic, message, expiry) {
   await client.publishAsync(topic,json,{qos:1,retain:false,properties:{messageExpiryInterval:expiry}});
 }
 
-export function requestClient(connection, topics, {signal,cleanup,log = () => {}} = {}) {
+export function requestClient(connection, topics, {signal,cleanup,discussion,log = () => {}} = {}) {
   const client = mqttClient(connection);
   let ready = false;
   const pending = new Map();
@@ -71,8 +71,26 @@ export function requestClient(connection, topics, {signal,cleanup,log = () => {}
     ready = false;
     for (const item of pending.values()) item.finish(null);
   };
-  client.on('close',disconnected);
+  // 独立订阅失败时仍保留原派单通道。旧的 Broker 规则更新后可在原连接补订。
+  let retry;
+  const subscribeChat = async()=>{
+    clearTimeout(retry);
+    if (!client.connected || !discussion || signal?.aborted) return;
+    try {
+      const grants=await client.subscribeAsync(discussion.down,{qos:1,rap:true,rh:2});
+      if (grants.some(item=>item.topic===discussion.down && item.qos===1)) return;
+    } catch { /* 配置尚未同步 */ }
+    if (client.connected && !signal?.aborted) retry=setTimeout(subscribeChat,30000).unref();
+  };
+  if (discussion) client.on('connect',subscribeChat);
+  client.on('close',()=>{clearTimeout(retry);disconnected();});
   client.on('message',(topic,bytes,packet)=>{
+    if (discussion && topic===discussion.down && packet.qos===1) {
+      const chat=decoded(packet,bytes);
+      if (chat) discussion.handle(chat,frame=>publishPacket(client,discussion.up,frame,10))
+        .catch(()=>log('实时对话回执未送达'));
+      return;
+    }
     if (topic !== topics.down) return;
     const message = decoded(packet,bytes);
     if(message?.type==='BRANCH_CLEANUP' && cleanup){
