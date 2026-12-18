@@ -1,8 +1,9 @@
 import {configureRepair,prepareRepair} from './rd-repair.mjs';
+import {confirmQuality,qualityGuide} from './rd-quality.mjs';
 import {prepareChecks,validateChecks,markRepair,EnvironmentUnavailable} from './rd-checks.mjs';
 import {captureInputs,restoreWorkDraft,saveWorkDraft} from './rd-draft.mjs';
 import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
-import {permitted,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,
+import {permitted,sensitive,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
   explicitBlock,missingSummary,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
 import {git,prepareMigration,checkout,instructions,planPush,publish,DeliveryError,KICKOFF_POLICY} from './development-github.mjs';
@@ -67,7 +68,10 @@ export function isolate(base,job){
      ||input.attempt<=0||realpathSync(base)!==base)throw Error('缺少研发任务边界');
   // 旧任务编号仅是派单里的业务信息，绝不用它查找本机目录、分支或历史文件。
   let choices;
-  try{choices=restartChoices(input);}catch(error){throw new DeliveryError(error.message);}
+  try{
+    choices=restartChoices(input);
+    qualityRules(input);
+  }catch(error){throw new DeliveryError(error.message);}
   // 57 原本就是需求分析。旧单和主动跳过沟通的任务沿用普通交付，只有显式沟通需要只读约束。
   if(input.kickoff||input.branchPolicy?.skill===KICKOFF_POLICY){
     if(input.kickoff!==true||input.step!==0||input.config.key!==57||input.authorizedAction||
@@ -156,8 +160,6 @@ export function isolate(base,job){
   return scope;
 }
 
-// 独立重读每份成果。校验失败只失去自动交接资格，保留原生回执供本人核对。
-const sensitive=/(?:Bearer\s+|PRIVATE KEY|(?:password|secret|api[_-]?key)\s*[=:]|\/Users\/|\/home\/|sk-[a-zA-Z0-9]{10})/i;
 // 只在内存校验普通 Word 文档，按解压后内容检查敏感信息。禁止宏、嵌入对象和外部引用。
 function validWord(bytes){
   try {
@@ -238,6 +240,7 @@ function snapshot(scope,summary,verify){
   }
   const data={summary,outcome,githubLogin:scope.githubLogin,evidence:manifest.evidence,files,skillHash:scope.skillHash,base:scope.base};
   verify?.(data,manifest);
+  confirmQuality(scope.input,manifest,data);
   data.handoff=confirmHandoff(scope,manifest,files,data.outcome);
   const copy=directory(scope.doc,scope.event);
   for(const entry of files){
@@ -327,6 +330,7 @@ export async function prepareGithub(scope,job) {
     job.rule.prompt+='\n本轮只从以下入口加载指定 Skill 和所需子文档，不要将其列入交付：'+join(local,'SKILL.md');
   }
   if (scope.repos||scope.input.kickoff) job.rule.prompt+='\n'+instructions(scope)+'\n'+installPreflight(scope);
+  if(scope.input.quality)job.rule.prompt+='\n'+qualityGuide(scope.input);
   if(scope.draftWorker){
     try{
       scope.verification=await prepareChecks(scope,job,{signal:scope.workerSignal});
@@ -363,15 +367,18 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
   if(scope.input.kickoff&&!await kickoffUnchanged(scope))throw new DeliveryError('只读沟通期间项目或交接材料发生修改，未推送');
   // 需要本人处理的首行、提问、后续安排和其他原生操作，绝不触发下一轮自动派工。
   let eligible=!!scope.repairAgent&&!['ask','later','events','resolve','notice'].some(k=>payload?.[k]?.length);
-  const initial=snapshot(scope,summary,eligible?(data,manifest)=>{
-    eligible=['completed','blocked'].includes(data.outcome)&&![summary,manifest.summary].some(
+  const initial=snapshot(scope,summary,(data,manifest)=>{
+    eligible=eligible&&['completed','blocked'].includes(data.outcome)&&![summary,manifest.summary].some(
       text=>typeof text==='string'&&/^待你处理[：:]/.test(text.trimStart()));
-    if(eligible)validateChecks(scope,data,data.outcome==='blocked',true);
-  }:null);
+    if(scope.input.quality&&Array.isArray(manifest.quality?.items)&&manifest.quality.items.some(i=>i?.status==='DECISION'))
+      eligible=false;
+    // 新清单结案必须先取得本轮实测。旧派单仍按原来的顺序核验并归档。
+    if(eligible||scope.input.quality)validateChecks(scope,data,explicitBlock(data),eligible);
+  });
   if (!initial) throw new DeliveryError('交付清单或摘要无效，没有执行 GitHub 推送');
   // 沟通和未完成步骤只交工作台，不把试做内容推进任务分支。
   const unfinished=initial.outcome==='blocked'||initial.outcome==='needs_input';
-  if(!eligible)validateChecks(scope,initial,unfinished);
+  if(!eligible&&!scope.input.quality)validateChecks(scope,initial,unfinished);
   if(unfinished&&scope.input.workDraft){
     const draft=await (scope.savedWork??=saveWorkDraft(scope.home,scope));
     if(draft.saved){

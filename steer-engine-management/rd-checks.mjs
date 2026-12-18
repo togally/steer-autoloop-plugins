@@ -331,9 +331,14 @@ export function markRepair(scope,initial){
   const {plan,evidence,failures}=check;
   const files=[...scope.savedFiles].map(([name,sha256])=>({name,sha256}));
   const pending=[];
+  let checkedChange=false;
   if(plan.kind==='browser'){
     for(const {name,sha256} of files){
-      if(!/\.html$/i.test(name)||evidence.get(name)?.hash===sha256)continue;
+      if(!/\.html$/i.test(name))continue;
+      if(evidence.get(name)?.hash===sha256){
+        checkedChange||=initial.files?.some(f=>f.name===name&&f.sha256===sha256);
+        continue;
+      }
       const failure=failures.get(name);
       if(failure&&!failure.repairable)return;
       pending.push({failure:failure?.hash===sha256?failure:null});
@@ -341,14 +346,24 @@ export function markRepair(scope,initial){
   }else{
     for(const repo of plan.repos){
       const name=repo.prefix;
-      if(!files.some(f=>f.name.startsWith(name+'/'))||sameInputs(scope,repo,files,evidence.get(name)))continue;
+      if(!files.some(f=>f.name.startsWith(name+'/')))continue;
+      if(sameInputs(scope,repo,files,evidence.get(name))){
+        checkedChange||=initial.files&&sameInputs(scope,repo,initial.files,evidence.get(name));
+        continue;
+      }
       const failure=failures.get(name);
       if(failure&&!failure.repairable)return;
       pending.push({failure:sameInputs(scope,repo,files,failure)?failure:null});
     }
   }
-  if(!pending.length)return;
   const kind=plan.kind;
+  // 原用例全过仍可能遗漏场景。仅接续已实测、已交付清单、同一轮加密保存的实际改动。
+  // 不从模型内容中取命令、收件人或修复指纹。已有失败优先沿用原路径和原始诊断。
+  if(!pending.length){
+    if(!checkedChange||!scope.input.quality||!initial.quality?.items.some(i=>i.status==='OPEN'&&i.kind===kind))return;
+    pending.push({failure:{missing:true,summary:kind==='browser'?'请补齐本轮遗漏的原型场景，实测桌面和窄屏全部相关路径。':
+      '请补齐本轮遗漏的 Java 测试场景，复测最终源码。'}});
+  }
   const missing=kind==='browser'?'请实测最终原型的桌面和窄屏布局，交互页面还需用键盘验证操作后的内容。':
     '请用节点工具复测最终源码和修改过的 Java 仓库。';
   const summary=[...new Set(pending.map(p=>p.failure?.summary||missing))].join(' ').slice(0,300);
