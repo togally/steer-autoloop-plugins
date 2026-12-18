@@ -1,3 +1,4 @@
+import {discussionTopics,discussionHandler} from './live-discussion.mjs';
 import {cleanupHandler} from './branch-cleanup.mjs';
 import {exhausted} from './development-handoff.mjs';
 import {BranchConflictError,DeliveryError} from './development-github.mjs';
@@ -91,7 +92,9 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
   }
   const topics = workerTopics(connection.engineId,connection.workerKey);
   const cleanup=cleanupHandler(home,connection,task=>signal.aborted||[...scopes.values()].some(s=>s.task===task));
-  const rpc = requestClient(connection,topics,{signal,cleanup,log:code=>log('Worker MQTT '+code)});
+  const chatTopics=discussionTopics(connection);
+  const discussion=chatTopics && {...chatTopics,handle:discussionHandler({home,signal})};
+  const rpc = requestClient(connection,topics,{signal,cleanup,discussion,log:code=>log('Worker MQTT '+code)});
   const descriptor = join(home,LOCAL_STATE);
   const incarnation = randomUUID();
   let updated = 0;
