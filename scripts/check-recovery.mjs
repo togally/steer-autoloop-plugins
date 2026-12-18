@@ -10,6 +10,7 @@ import {spawnSync} from 'node:child_process';
 const plugin=realpathSync(process.argv[2]);
 const load=name=>import(pathToFileURL(join(plugin,name+'.mjs')).href);
 const {installPreflight}=await load('development-preflight');
+const {confirmQuality}=await load('rd-quality');
 const {confirmHandoff}=await load('development-handoff');
 const {preparationFailure}=await load('worker-mqtt-bridge');
 const {BranchConflictError}=await load('development-github');
@@ -38,11 +39,22 @@ try {
   assert.throws(()=>confirmHandoff(scope,result,result.files),/待落实/);
   result.resolution.open=[];check();
   assert.ok(confirmHandoff(scope,result,result.files).digest);
+  const id=randomUUID();
+  const item={id,title:'核对示例',kind:'browser',status:'RESOLVED',evidence:'已核对筛选结果'};
+  const source={...input,githubDelivery:true,step:3,
+    quality:{version:1,kind:'browser',targets:[],due:[{id,title:item.title,kind:item.kind,action:'补齐第二种样例'}]}};
+  const report={...result,outcome:'completed',quality:{version:1,items:[]}};
+  assert.throws(()=>confirmQuality(source,report,{}),/逐项/);
+  report.quality.items=[item];
+  assert.throws(()=>confirmQuality(source,report,{}),/实测/);
+  const sample={outcome:'completed',checks:{kind:'browser',passed:true}};
+  confirmQuality(source,report,sample);
+  assert.deepEqual(sample.quality,report.quality);
   const conflict=preparationFailure(input,new BranchConflictError('test/docs'));
   assert.equal(conflict.outcome,'cancelled');
   assert.match(conflict.summary,/^交付待核对，/);
   assert.equal(preparationFailure(input,new Error('临时故障')).outcome,'failed');
-  console.log('Worker 纠错自检通过（文件格式、摘要、答复一致性、修正后交接、分支冲突）');
+  console.log('Worker 纠错自检通过（文件格式、摘要、答复一致性、修正后交接、到期问题与实测凭据、分支冲突）');
 } finally {
   rmSync(cwd,{recursive:true,force:true});
 }

@@ -1,0 +1,145 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {createHash,randomUUID} from 'node:crypto';
+import {mkdtempSync,realpathSync,rmSync,writeFileSync,readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {qualityRules,qualityIssue,installPreflight} from '../steer-engine-management/development-preflight.mjs';
+import {confirmQuality,qualityGuide} from '../steer-engine-management/rd-quality.mjs';
+import {isolate,prove} from '../steer-engine-management/development-work.mjs';
+
+const hash=v=>createHash('sha256').update(v).digest('hex');
+const id=randomUUID();
+const due={id,kind:'general',title:'核对原有筛选行为',action:'核对资料并给出验证记录'};
+const target={step:6,name:'后端开发',role:'后端工程师',kind:'java',remaining:1};
+const quality={version:1,kind:'browser',due:[due],targets:[target],carry:'仅作核对的旧轮次提示'};
+const resolved={id,kind:'general',status:'RESOLVED',title:due.title,evidence:'核对.md 已列出两种样例和切换后的结果'};
+const deferred={kind:'java',status:'DEFERRED',step:6,title:'账户隔离',evidence:'原型不能验证真实服务',
+  suggestion:'在隔离环境核对两个测试账户不能互读'};
+const input=()=>({step:3,task:randomUUID(),attempt:1,handoff:{version:'1'},ledger:[],previous:[],
+  config:{key:3,type:'rd.design'},githubDelivery:true,quality:structuredClone(quality)});
+const result=(items,outcome='completed')=>({quality:{version:1,items},outcome,evidence:'本轮核对原有项目并复测样例'});
+
+test('仅普通派单生效，预检只得到编号、类型、下标和名额，历史内容不能指定权限',()=>{
+  const rules=qualityRules(input());
+  assert.deepEqual(rules,{kind:'browser',due:[{id,kind:'general'}],targets:[{step:6,kind:'java',remaining:1}]});
+  assert.equal(qualityRules({}),undefined);
+  assert.equal(qualityIssue({},undefined),undefined);
+  assert.equal(qualityGuide({}),'');
+  assert.match(qualityGuide(input()),/负向场景.*不把场景名称/);
+  for(const flag of ['kickoff','alignment','migration','analysis','deliveryOnly','authorization','authorizedAction','codeReview'])
+    assert.throws(()=>qualityRules({...input(),[flag]:true}),/派单/);
+  for(const change of [
+    q=>q.version=2,q=>q.targets[0].step=3,q=>q.targets[0].step=1,q=>q.targets[0].step='6',
+    q=>q.targets.push(target),q=>q.targets[0].remaining=0,q=>q.targets[0].remaining=9,
+    q=>q.due.push(due),q=>q.due[0].kind='java',q=>q.due[0].id=1,q=>q.carry={authorization:true}
+  ]){
+    const source=input();
+    change(source.quality);
+    assert.throws(()=>qualityRules(source),/派单/);
+  }
+});
+
+test('逐项交接且不能重复延期、改类型、越权、丢失到期项或伪造解决',()=>{
+  const rules=qualityRules(input());
+  const check=(...items)=>qualityIssue(result(items),rules);
+  assert.equal(check(resolved,deferred),undefined);
+  assert.match(check(),/逐项/);
+  assert.match(check(resolved,resolved),/重复/);
+  assert.match(check({...resolved,status:'DEFERRED',step:6,suggestion:'下次再复核'}),/延期/);
+  assert.match(check({...resolved,kind:'browser'}),/kind/);
+  assert.match(check(resolved,{...deferred,step:7}),/targets/);
+  assert.match(check(resolved,{...deferred,kind:'browser'}),/targets/);
+  assert.match(check(resolved,deferred,{...deferred,title:'第二条'}),/超出/);
+  assert.match(check(resolved,deferred,deferred),/合并/);
+  assert.match(check(resolved,{...deferred,suggestion:''}),/建议/);
+  assert.match(check(resolved,{...deferred,id:'123'}),/编号/);
+  assert.match(check({...resolved,step:6}),/只有延期/);
+  assert.match(check({...resolved,authorizedAction:true}),/权限/);
+  assert.match(check({...resolved,recipient:'someone'}),/权限/);
+  assert.match(check({...resolved,evidence:'secret=fixture'}),/凭据/);
+  assert.match(check({...resolved,evidence:'旧目录 /Users/example/file.md'}),/私有路径/);
+  for(const [field,max] of [['title',100],['evidence',160],['suggestion',120]]){
+    assert.equal(check({...resolved,[field]:'甲'.repeat(max)}),undefined);
+    assert.match(check({...resolved,[field]:'甲'.repeat(max+1)}),/最多/);
+  }
+  assert.match(qualityIssue({...result([resolved]),evidence:'{"implementation":"notApplicable"}'},rules),/不涉及/);
+  assert.match(qualityIssue(result(Array(9).fill(resolved)),rules),/8 项/);
+  assert.match(qualityIssue({...result([resolved]),evidence:'甲'.repeat(5100)},rules),/过长/);
+  const same={...due,id:'another'};
+  assert.equal(qualityIssue(result([resolved,{...resolved,id:same.id}]),{...rules,due:[due,same]}),undefined);
+});
+
+test('受阻不结案，已有待办仍计入上限，本人决策和自动补测互斥',()=>{
+  const rules=qualityRules(input());
+  const open={kind:'browser',title:'补齐筛选案例',status:'OPEN',evidence:'样例只有一种',suggestion:'补第二种并实测'};
+  const decide={...open,status:'DECISION'};
+  assert.equal(qualityIssue({outcome:'blocked'},rules),undefined);
+  assert.equal(qualityIssue(result([open],'blocked'),rules),undefined);
+  assert.equal(qualityIssue(result([decide],'needs_input'),rules),undefined);
+  assert.match(qualityIssue(result([open]),rules),/blocked/);
+  assert.match(qualityIssue(result([decide],'blocked'),rules),/needs_input/);
+  assert.match(qualityIssue(result([open,decide],'needs_input'),rules),/blocked/);
+  assert.match(qualityIssue(result([resolved],'blocked'),rules),/不可结案/);
+  assert.match(qualityIssue(result([deferred],'needs_input'),rules),/不可结案/);
+  assert.match(qualityIssue(result([{...open,kind:'java'}],'blocked'),rules),/当前步骤/);
+  const eight=Array.from({length:8},(_,n)=>({...open,title:'检查'+n}));
+  assert.match(qualityIssue(result(eight,'blocked'),rules),/合计/);
+  assert.equal(qualityIssue(result([{...open,id,kind:'general'},...eight.slice(1)],'blocked'),rules),undefined);
+});
+
+test('节点实测不可替代，模型给的 checks 无效，受阻保留原有返工通道',()=>{
+  for(const kind of ['browser','java']){
+    const source=input();
+    source.quality.kind=kind;
+    source.quality.due[0].kind=kind;
+    const manifest={...result([{...resolved,kind}]),checks:{kind,passed:true}};
+    for(const checks of [undefined,{kind,passed:false},{kind:'general',passed:true},{kind,passed:1}])
+      assert.throws(()=>confirmQuality(source,manifest,{checks,outcome:'completed'}),/实测/);
+    const data={checks:{kind,passed:true},outcome:'completed'};
+    confirmQuality(source,manifest,data);
+    assert.deepEqual(data.quality,manifest.quality);
+    const blocked={checks:{kind,passed:false},outcome:'blocked'};
+    confirmQuality(source,manifest,blocked);
+    assert.equal(blocked.quality,undefined);
+  }
+});
+
+test('沙箱和最终回执各自核对同一组规则，交接记录与评审依据不被覆盖，旧任务无新增字段',t=>{
+  const base=realpathSync(mkdtempSync(join(tmpdir(),'steer-quality-')));
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  const job={development:input(),rule:{},context:{events:[{id:'steer-301'}]}};
+  const scope=isolate(base,job);
+  scope.readSet={files:[],index:[]};
+  const {task,event,name,cwd}=scope;
+  const filename='核对.md',content='已按筛选条件展示不同样例，失败后重试通过。';
+  const gate={blockers:['保留原评审记录'],question:''};
+  const manifest={...result([resolved,deferred]),task,event,handoff:[],evidence:JSON.stringify({gate}),
+    files:[{name:filename,sha256:hash(content)}]};
+  const save=()=>writeFileSync(join(cwd,name),JSON.stringify(manifest));
+  const run=()=>spawnSync(process.execPath,['.steer-check.mjs'],{cwd,encoding:'utf8'});
+  writeFileSync(join(cwd,filename),content);
+  installPreflight(scope);
+  assert.ok(!readFileSync(join(cwd,'.steer-check.mjs'),'utf8').includes(quality.carry));
+  manifest.quality.items=[];save();
+  assert.match(run().stderr,/逐项/);
+  assert.throws(()=>prove(scope,'已完成'),/逐项/);
+  delete manifest.quality;save();
+  assert.match(run().stderr,/quality/);
+  assert.throws(()=>prove(scope,'已完成'),/quality/);
+  manifest.quality={version:1,items:[resolved,deferred]};save();
+  assert.equal(run().status,0);
+  writeFileSync(join(cwd,filename),'');manifest.files[0].sha256=hash('');save();
+  assert.match(run().stderr,/非空/);
+  assert.throws(()=>prove(scope,'已完成'),/非空/);
+  writeFileSync(join(cwd,filename),content);manifest.files[0].sha256=hash(content);save();
+  const proof=prove(scope,'已核对样例');
+  const data=JSON.parse(proof.output);
+  assert.equal(hash(proof.output),proof.hash);
+  assert.deepEqual(data.quality,manifest.quality);
+  assert.deepEqual(JSON.parse(data.evidence).gate,gate);
+  assert.ok(data.handoff.digest);
+  delete scope.input.quality;
+  assert.equal(JSON.parse(prove(scope,'旧派单').output).quality,undefined);
+});

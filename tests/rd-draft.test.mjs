@@ -220,9 +220,9 @@ function automatic(t){
     mutate(i,scope.job);
     configureRepair(scope,scope.job);
   });
-  async function submit(scope,outcome='completed',payload={},summary='已经完成'){
+  async function submit(scope,outcome='completed',payload={},summary='已经完成',quality){
     put(scope.cwd,name,html);
-    put(scope.cwd,scope.name,JSON.stringify({task:scope.task,event:scope.event,outcome,handoff:[],
+    put(scope.cwd,scope.name,JSON.stringify({task:scope.task,event:scope.event,outcome,quality,handoff:[],
       evidence:'本轮原型已经完成所有实测',checks:{passed:true,fingerprint:'伪造'},files:[{name,sha256:hash(html)}]}));
     const proof=await deliver(scope,summary,()=>assert.fail(),undefined,payload);
     const data=JSON.parse(proof.output);
@@ -233,6 +233,43 @@ function automatic(t){
   }
   return {open,submit,name,html,home};
 }
+
+test('实测缺失由节点降为受阻，漏填或冒报 quality 均不妨碍加密保存和自动补测',async t=>{
+  const id=randomUUID();
+  const due={kind:'browser',title:'补充弹窗键盘操作',id,action:'按键并复核焦点'};
+  for(const quality of [undefined,{version:1,items:[{id,kind:due.kind,title:due.title,status:'RESOLVED',evidence:'模型自称已通过'}]}]){
+    const {open,submit}=automatic(t);
+    const scope=await open(1,i=>i.quality={version:1,kind:'browser',targets:[],due:[due]});
+    const data=await submit(scope,'completed',{},'自称全部通过',quality);
+    assert.equal(data.outcome,'blocked');
+    assert.equal(data.quality,undefined);
+    assert.equal(data.checks.passed,false);
+    assert.equal(data.checks.saved,true);
+    assert.equal(data.checks.repairCode,'TEST_MISSING');
+  }
+});
+
+test('已有检查通过但遗漏样例时，只对同类实测草稿自动补测，原生提问和本人决策不重派',async t=>{
+  const openItem={kind:'browser',status:'OPEN',title:'补齐筛选样例',evidence:'目前只有一种示例',suggestion:'补第二种并复测'};
+  for(const type of ['open','decision','ask','general']){
+    const {open,submit,html,name}=automatic(t);
+    const scope=await open(1,i=>i.quality={version:1,kind:'browser',targets:[],due:[]});
+    scope.verification.evidence.set(name,{hash:createHash('sha256').update(html).digest('hex'),summary:'既有路径均通过'});
+    const item=structuredClone(openItem);
+    if(type==='decision')item.status='DECISION';
+    if(type==='general')item.kind='general';
+    const quality={version:1,items:[item]};
+    const data=await submit(scope,type==='decision'?'needs_input':'blocked',type==='ask'?{ask:[{title:'等待确认'}]}:{},
+      '仍有遗漏',quality);
+    assert.deepEqual(data.quality,quality);
+    assert.equal(data.checks.saved,true);
+    if(type==='open'){
+      assert.equal(data.checks.repairCode,'TEST_MISSING');
+      assert.match(data.checks.summary,/原型场景/);
+      assert.ok(!data.checks.summary.includes(item.suggestion));
+    }else assert.equal(data.checks.repairCode,undefined);
+  }
+});
 
 test('真实改动缺测时不推送，回执、交接和台账均记受阻，同一模型可严格接续并限时复测',async t=>{
   const {open,submit,name,html,home}=automatic(t);
