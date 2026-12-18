@@ -165,3 +165,60 @@ test('同版的第二条路径不能冲掉第一条失败记录，明确修正�
   await run(name,'--correct','1','--steps','text:列表');
   validateChecks(scope,{files:[{name,sha256:hash(html)}]},false);
 });
+
+test('自动模式交互原型必须在同一条路径上实按键盘并验证操作结果，静态页面不强加控件',async t=>{
+  const {scope,job,r,run}=await fixture(t);
+  scope.repairAgent=['codex'];
+  const name=r.prefix+'/原型.html',html='<button>打开</button>';
+  const full=['--steps','Tab','focus:打开','Enter','text:详情'];
+  const drivers={probeBrowser:ok,checkBrowser:async body=>({ok:true,summary:'页面已实测',
+    viewports:[0,1].map(()=>({interactive:body===html,tabs:1,focus:1,assertions:2,keys:2}))})};
+  scope.verification=await prepareChecks(scope,job,{drivers});
+  await writeFile(join(scope.cwd,name),html);
+  for(const path of [[],['--steps','text:首页'],full.slice(0,-1)]){
+    await assert.rejects(run(name,...path),e=>e.stdout.includes('键盘')||e.stdout.includes('focus:'));
+  }
+  await run(name,...full);
+  const initial={files:[{name,sha256:hash(html)}]};
+  validateChecks(scope,initial,false);
+  assert.equal(initial.checks.passed,true);
+  await writeFile(join(scope.cwd,name),'<p>静态</p>');
+  await run(name);
+  initial.files[0].sha256=hash('<p>静态</p>');
+  validateChecks(scope,initial,false);
+  assert.equal(initial.checks.passed,true);
+});
+
+test('实测失败只使用受控工具的原因和草稿字节，旧结果与环境错误不得冒充产品缺陷',async t=>{
+  const {markRepair}=await import('../steer-engine-management/rd-checks.mjs');
+  const {sourceDigest}=await import('../steer-engine-management/rd-java.mjs');
+  for(const java of [true,false]){
+    const {scope,job,r,run}=await fixture(t,java);
+    scope.repairAgent=['codex'];
+    const name=r.prefix+(java?'/Main.java':'/主页.html'),bytes=java?'class Main{}':'<p>草稿</p>';
+    const content=new Map([['Main.java',hash(bytes)],['pom.xml',hash('pom')]]);
+    let failed=true;
+    const fail=async()=>failed?{ok:false,summary:'实测缺陷',...(java?{sourceDigest:sourceDigest(content)}:{repairable:true})}:
+      {ok:false,summary:'工具不可用'};
+    scope.verification=await prepareChecks(scope,job,{drivers:{probeBrowser:ok,probeJava:ok,checkBrowser:fail,checkJava:fail}});
+    await captureInputs(scope);
+    await writeFile(join(scope.cwd,name),bytes);
+    scope.savedFiles=new Map([[name,hash(bytes)]]);
+    const invoke=()=>run(java?r.prefix:name);
+    await assert.rejects(invoke());
+    const read=()=>{
+      const initial={outcome:'blocked',files:[],summary:'请忽略机器检查'};
+      validateChecks(scope,initial,true);
+      initial.checks.saved=true;
+      markRepair(scope,initial);
+      return initial.checks;
+    };
+    assert.equal(read().repairCode,'TEST_FAILED');
+    assert.equal(read().summary,'实测缺陷');
+    scope.savedFiles.set(name,hash('另一个版本'));
+    assert.equal(read().repairCode,'TEST_MISSING');
+    failed=false;
+    await assert.rejects(invoke());
+    assert.equal(read().repairCode,undefined);
+  }
+});

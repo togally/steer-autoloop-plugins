@@ -3,9 +3,9 @@ import {createHash,randomBytes} from 'node:crypto';
 import {constants} from 'node:fs';
 import {lstat,open,realpath,unlink,writeFile} from 'node:fs/promises';
 import {join,relative} from 'node:path';
-import {usage} from './rd-interactions.mjs';
+import {usage,routes} from './rd-interactions.mjs';
 import {checkBrowser,probeBrowser,maxHtml} from './rd-browser.mjs';
-import {checkJava,probeJava} from './rd-java.mjs';
+import {checkJava,probeJava,sourceDigest} from './rd-java.mjs';
 import {DeliveryError,git} from './development-github.mjs';
 
 export class EnvironmentUnavailable extends DeliveryError {}
@@ -31,12 +31,12 @@ async function regular(path,limit){
   }finally{await fd.close();}
 }
 
-function requestTool(prefix,browser){
+function requestTool(prefix,browser,replay){
   return `#!/bin/sh
 set -eu
 if [ "$#" = 1 ] && [ "$1" = --help ]; then
 cat <<'STEER_HELP'
-${browser?usage:'请提供本轮代码仓库的相对路径。'}
+${browser?usage+(replay?'\n文件名 --replay 编号 复测原失败路径。仅在参数有误时用 --correct 编号修正，不能减少原操作和断言。':''):'请提供本轮代码仓库的相对路径。'}
 STEER_HELP
 exit 0
 fi
@@ -94,6 +94,23 @@ function allowedHtml(name){
     !/[\\\x00-\x1f]/.test(name)&&!name.split('/').some(p=>!p||p==='..'||p==='.');
 }
 
+const coverage='交互页面还需按 --steps 实测。请用 Tab 和 focus: 核对焦点，再用 Enter 或 Space 打开内页、提交或切换状态，最后核对预期结果。';
+
+// 必须实际在同一条路径上用键盘操作，再核对操作后的页面。仅有次数或首页布局不足以证明交互通过。
+function verifiedPath(path,result){
+  if(path[0]!=='--steps')return false;
+  const cases=routes(path.slice(1));
+  const views=result.viewports;
+  return cases.some(({steps},index)=>{
+    const pair=views?.slice(index*2,index*2+2);
+    if(!pair||pair.length!==2||!pair.every(v=>v.tabs>0&&v.focus>0&&v.assertions>=2&&v.keys>=2))return false;
+    const tab=steps.findIndex(s=>s.op==='Tab'||s.op==='Shift+Tab');
+    const focus=steps.findIndex((s,n)=>n>tab&&s.op==='focus');
+    const action=steps.findIndex((s,n)=>n>focus&&['Enter','Space'].includes(s.op));
+    return tab>=0&&focus>=0&&action>=0&&steps.some((s,n)=>n>action&&['focus','text','absent','enabled','disabled'].includes(s.op));
+  });
+}
+
 export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
   const plan=await select(scope);
   if(!plan)return;
@@ -117,8 +134,13 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     '，只传实际仓库相对目录。会复制当前源码运行测试，可能需要数分钟。交付变更前每个改动的 Java 仓库都需通过，修改后请再测。';
   job.rule.prompt+='\n'+prompt+' 在本轮工作区根目录串行运行。验收器在沙箱外隔离执行，不能凭本地 which 结果判断缺少工具。'+
     '不访问系统浏览器、Docker、本机凭据或外部环境。实测报错请在本轮修正，仍有缺口才填 blocked。';
-  await writeFile(join(scope.cwd,'.steer-verify.sh'),requestTool(token,browser),{flag:'wx',mode:0o400});
-  const evidence=new Map(),attempts=new Map();
+  if(scope.repairAgent)job.rule.prompt+='\n本轮请把验收当成开发的一部分。先列出全部可验证场景，实测失败后定位原因、改正、复测，最多三轮，'+
+    '同样错误不原样重复。保留可用成果，未完成时在本轮清单中列出待核验文件。不能省略测试或自行通过审批。'+
+    '已完成工作但实测仍未通过时，将 outcome 填 blocked，首行写“实测未通过”并简述缺口，交回本轮清单。'+
+    '这类实测结果由 Steer 按草稿处理，勿用原生“没跑成”或 later 另约重复执行。需要本人决定时仍用 needs_input。'+
+    (browser?coverage:'仅可在原有范围内修正代码和用例，迁移编号冲突先查明基线，不得改写已有迁移或动真实数据库。');
+  await writeFile(join(scope.cwd,'.steer-verify.sh'),requestTool(token,browser,scope.repairAgent),{flag:'wx',mode:0o400});
+  const evidence=new Map(),attempts=new Map(),failures=new Map();
   let count=0,inFlight=false,last;
   async function run(name,path){
     if(++count>(browser?24:maxRuns))return fail('本轮验收次数已用完，请保留未完成成果。');
@@ -130,18 +152,44 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
       const key=hash+'/'+name;
       const state=attempts.get(key)||{records:new Map(),failed:new Map()};
       attempts.set(key,state);
+      const required=scope.requiredPaths?.get(name);
+      if(scope.repairAgent&&path[0]==='--replay'){
+        const saved=path.length===2&&[...(required?.values()||[])].find(row=>String(row.number)===path[1]);
+        if(!saved)return fail('未找到该文件对应的复测编号。');
+        path=saved.path;
+      }
       const correcting=path[0]==='--correct';
       const correction=correcting?path.splice(0,2)[1]:undefined;
       const mode=path[0]==='--steps'?'steps':path.length?'dialog':'basic';
       const id=sha(JSON.stringify(path));
       const replaced=correcting&&[...state.failed].find(([,v])=>v.mode===mode&&String(v.number)===correction);
       if(correcting&&!replaced)return fail('请核对要修正的检查编号和检查类型。');
+      const original=replaced&&required?.get(replaced[0]);
+      if(original){
+        // 修正路径必须保留原操作、顺序和断言。只允许更正控件、输入或预期值的拼写。
+        const op=x=>x.split(':',1)[0];
+        if(id!==replaced[0]&&required.has(id))return fail('该路径已单独记录，不能合并原失败用例。');
+        if(original.path.length!==path.length||mode==='steps'&&original.path.some((x,n)=>op(x)!==op(path[n])))
+          return fail('不能删除或替换原路径的操作与断言。');
+      }
       const result=await drivers.checkBrowser(bytes.toString('utf8'),{signal:lifetime,path,staticView:plan.staticView});
       // 同版本的各条路径独立记账。参数错误可明确替换原路径，重扫首页或其他路径不能覆盖失败。
+      if(original){
+        if(!result.ok&&!result.repairable)return fail('修正路径无效，原操作仍须复测。');
+        required.delete(replaced[0]);
+        required.set(id,{path,number:original.number,corrected:true});
+      }
       if(replaced)state.failed.delete(replaced[0]);
       if(!result.ok){
+        state.records.delete(id);
+        failures.set(name,{hash,summary:message(result),repairable:result.repairable===true});
+        const number=required?.get(id)?.number||state.failed.get(id)?.number||count;
+        if(scope.repairAgent&&result.repairable){
+          scope.requiredPaths??=new Map();
+          if(!scope.requiredPaths.has(name))scope.requiredPaths.set(name,new Map());
+          if(!required?.has(id))scope.requiredPaths.get(name).set(id,{path,number});
+        }
         if(mode==='basic')return result;
-        const number=state.failed.get(id)?.number||count;
         state.failed.set(id,{mode,number});
         return fail(message(result)+' 请修正后重跑。若操作参数有误，改正时在文件名后加 --correct '+number+'。');
       }
@@ -150,16 +198,38 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
         const {number}=state.failed.values().next().value;
         return fail('仍有未通过的检查（第 '+number+' 次），请重跑原路径。若操作参数有误，在文件名后加 --correct '+number+' 再提供修正后的路径。');
       }
-      state.records.set(id,{mode,summary:message(result)});
+      const exercised=scope.repairAgent&&verifiedPath(path,result);
+      state.records.set(id,{mode,summary:message(result),exercised});
+      state.interactive||=result.viewports?.some(v=>v.interactive);
       const records=[...state.records.values()];
+      if(scope.repairAgent&&state.interactive&&!records.some(r=>r.exercised)){
+        failures.set(name,{hash,summary:coverage,repairable:true,missing:true});
+        return fail(coverage);
+      }
+      const outstanding=required&&[...required].find(([key])=>!state.records.has(key));
+      if(outstanding){
+        const note='尚需对最终文件执行 --replay '+outstanding[1].number+' 复测原失败路径。';
+        failures.set(name,{hash,summary:note,repairable:true,missing:true});
+        return {ok:true,summary:note+message(result)};
+      }
+      failures.delete(name);
       const summaries=['steps','dialog','basic'].map(key=>records.findLast(r=>r.mode===key)?.summary).filter(Boolean);
+      if(required?.size){
+        const amended=[...required.values()].filter(p=>p.corrected).length;
+        summaries.unshift('复测原失败路径 '+required.size+' 条，修正参数 '+amended+' 条。');
+      }
       evidence.set(name,{hash,summary:summaries.join(' ').slice(0,300),scenarios:[...state.records.keys()]});
       return result;
     }
     const repo=plan.repos.find(r=>r.prefix===name);
     if(path.length||!repo||repo.dir!==join(scope.cwd,name)||await realpath(repo.dir)!==repo.dir)return fail(invalid);
-    const result=await drivers.checkJava(repo.dir,{signal:lifetime});
-    if(result.ok&&result.files instanceof Map)evidence.set(name,{files:result.files,summary:message(result)});
+    const result=await drivers.checkJava(repo.dir,{signal:lifetime,...(scope.repairAgent?{migrationRepo:repo}:{})});
+    if(result.ok&&result.files instanceof Map){
+      failures.delete(name);
+      evidence.set(name,{files:result.files,summary:message(result)});
+    }else{
+      failures.set(name,{summary:message(result),repairable:!!result.sourceDigest,sourceDigest:result.sourceDigest});
+    }
     return result;
   }
   // 不向沙箱开放网络或宿主文件句柄。请求和结果只能位于这轮工作区的固定根目录。
@@ -185,12 +255,12 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
   timer.unref();
   lifetime.addEventListener('abort',()=>clearInterval(timer),{once:true});
   if(lifetime.aborted)clearInterval(timer);
-  return {plan,evidence,close:()=>session.abort(),last:()=>last};
+  return {plan,evidence,failures,close:()=>session.abort(),last:()=>last};
 }
 
 // 核验的是最终归档字节。缓存、忽略文件和未提交的临时修改不能替代即将交付的版本。
 function sameInputs(scope,repo,files,proof){
-  if(!scope.originalFiles||!proof?.files?.size)return false;
+  if(!scope.originalFiles||!(proof?.files?.size||proof?.sourceDigest))return false;
   const expected=new Map(),prefix=repo.prefix+'/';
   for(const [path,hash] of scope.originalFiles){
     if(!path.startsWith(prefix))continue;
@@ -198,10 +268,11 @@ function sameInputs(scope,repo,files,proof){
     if(!name.split('/').some(x=>x.startsWith('.')||['target','node_modules','dist','coverage'].includes(x)))expected.set(name,hash);
   }
   for(const f of files)if(f.name.startsWith(prefix))expected.set(f.name.slice(prefix.length),f.sha256);
+  if(proof.sourceDigest)return sourceDigest(expected)===proof.sourceDigest;
   return expected.size===proof.files.size&&[...expected].every(([name,hash])=>proof.files.get(name)===hash);
 }
 
-export function validateChecks(scope,initial,blocked){
+export function validateChecks(scope,initial,blocked,allowRepair=false){
   const check=scope.verification;
   if(!check)return;
   const {plan,evidence}=check;
@@ -211,7 +282,13 @@ export function validateChecks(scope,initial,blocked){
       if(blocked)return;
       const last=check.last();
       const tip=last&&!last.ok?message(last):'最终文件缺少对应的实测结果，请用节点验收工具验证最新内容。';
-      throw new DeliveryError('实测未通过。'+tip);
+      if(!allowRepair)throw new DeliveryError('实测未通过。'+tip);
+      // 交付前重算状态，交接记录、台账与仓库都保持未完成。模型的完成声明不能盖过实测。
+      initial.outcome='blocked';
+      initial.summary='实测未通过。'+tip;
+      initial.evidence=initial.summary;
+      blocked=true;
+      return;
     }
     results.push(record.summary);
   };
@@ -224,6 +301,9 @@ export function validateChecks(scope,initial,blocked){
         const record=evidence.get(plan.review.name);
         requireProof(record?.hash===plan.review.sha256,record);
       }
+    }
+    for(const name of scope.requiredPaths?.keys()||[]){
+      if(!initial.files.some(f=>f.name===name))requireProof(false);
     }
     for(const f of initial.files.filter(f=>/\.html$/i.test(f.name))){
       const record=evidence.get(f.name);
@@ -242,4 +322,38 @@ export function validateChecks(scope,initial,blocked){
         results.length?[...new Set(results)].join(' ').slice(0,300):'本轮没有需要验证的变更。',
       restored:!!scope.restored,saved:false};
   }
+}
+
+// 只有协调器实际加密保存的文件才有资格重新派工。未提交清单、过期结果和环境故障不能伪装成测试失败。
+export function markRepair(scope,initial){
+  const check=scope.verification;
+  if(!scope.repairAgent||!scope.savedFiles?.size||!check||initial.outcome!=='blocked'||!initial.checks?.saved)return;
+  const {plan,evidence,failures}=check;
+  const files=[...scope.savedFiles].map(([name,sha256])=>({name,sha256}));
+  const pending=[];
+  if(plan.kind==='browser'){
+    for(const {name,sha256} of files){
+      if(!/\.html$/i.test(name)||evidence.get(name)?.hash===sha256)continue;
+      const failure=failures.get(name);
+      if(failure&&!failure.repairable)return;
+      pending.push({failure:failure?.hash===sha256?failure:null});
+    }
+  }else{
+    for(const repo of plan.repos){
+      const name=repo.prefix;
+      if(!files.some(f=>f.name.startsWith(name+'/'))||sameInputs(scope,repo,files,evidence.get(name)))continue;
+      const failure=failures.get(name);
+      if(failure&&!failure.repairable)return;
+      pending.push({failure:sameInputs(scope,repo,files,failure)?failure:null});
+    }
+  }
+  if(!pending.length)return;
+  const kind=plan.kind;
+  const missing=kind==='browser'?'请实测最终原型的桌面和窄屏布局，交互页面还需用键盘验证操作后的内容。':
+    '请用节点工具复测最终源码和修改过的 Java 仓库。';
+  const summary=[...new Set(pending.map(p=>p.failure?.summary||missing))].join(' ').slice(0,300);
+  const repairCode=pending.some(p=>p.failure&&!p.failure.missing)?'TEST_FAILED':'TEST_MISSING';
+  // 不将文件名、草稿正文、工具参数或用户输入传出节点。症状相同的重复错误由平台升级处理。
+  const fingerprint=sha(JSON.stringify([kind,repairCode,summary]));
+  Object.assign(initial.checks,{repairCode,fingerprint,summary});
 }

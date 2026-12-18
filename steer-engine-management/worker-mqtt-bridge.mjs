@@ -19,17 +19,28 @@ const LOCAL_STATE = 'steer-node/worker-mqtt-loopback.json';
 const reply = (res,status,body) => res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'})
   .end(JSON.stringify(body));
 
-// 领取后在可信进程完成交付，不向模型转交任务。进入发布和逐仓写入前确认取消状态。
-export async function recoverRun(rpc,job,scope,signal){
-  const {run,token}=job;
-  scope.checkActive=async()=>{
+// 不领取新工作。原生执行器补写回执会重算单轮超时，提交仍须核对整次修复的绝对时限。
+export function deliveryGuard(rpc,run,signal,deadline){
+  const guard=()=>{
     signal.throwIfAborted();
+    if(deadline!==undefined&&(!Number.isSafeInteger(deadline)||deadline<=Date.now()))
+      throw new DeliveryError('自动修复已超时，已暂停交付');
+  };
+  return async()=>{
+    guard();
     const query=new URLSearchParams({claim:randomUUID(),capacity:'0',running:String(run),wait:'0'});
     const {packet}=runtimeEnvelope('GET','/v1/work?'+query);
     const answer=await rpc.request(packet,{timeout:8000,signal});
+    guard();
     if(answer?.status!==200||!answer.payload||answer.payload.job||answer.payload.cancel?.includes(run))
       throw new DeliveryError('无法确认本轮仍在执行，已暂停交付');
   };
+}
+
+// 领取后在可信进程完成交付，不向模型转交任务。进入发布和逐仓写入前确认取消状态。
+export async function recoverRun(rpc,job,scope,signal){
+  const {run,token}=job;
+  scope.checkActive=deliveryGuard(rpc,run,signal);
   const summary=restoreDelivery(scope);
   const proof=await deliver(scope,summary,transfer=>upload(rpc,job,signal,transfer),signal);
   const result=runtimeEnvelope('POST','/v1/runs/'+run+'/result',{token,payload:{outcome:'done',summary}});
@@ -51,6 +62,10 @@ export function preparationFailure(input,error) {
   if(input?.deliveryOnly){
     return {outcome:'cancelled',summary:'交付待核对，仅重试交付已停止。'+(error instanceof DeliveryError?
       error.message.slice(0,380):'请核对原 Worker、文件和归档，未启动模型')};
+  }
+  if(input?.repair){
+    return {outcome:'cancelled',summary:'交付待核对，'+(error instanceof DeliveryError?
+      error.message.slice(0,430):'自动修复准备失败，请核对草稿和执行环境。')};
   }
   if(input?.handoff && (error instanceof EnvironmentUnavailable||error instanceof BranchConflictError||error instanceof SkillUnavailable||
       input.kickoff&&error instanceof DeliveryError)){
@@ -186,14 +201,19 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
       try{
         const scope=scopes.get(run);
         if (scope.token!==token) return reply(res,401,{error:'运行凭证不匹配'});
+        if(scope.input.repair&&!scope.delivery){
+          scope.checkActive=deliveryGuard(rpc,run,AbortSignal.any([signal,cancel.signal]),scope.input.repair.deadline);
+        }
         const proof=scope.input.githubDelivery||scope.input.kickoff ?
           await (scope.delivery??=deliver(scope,payload.summary,
-            transfer=>upload(rpc,{run,token},cancel.signal,transfer),cancel.signal)) : prove(scope,payload.summary);
+            transfer=>upload(rpc,{run,token},cancel.signal,transfer),cancel.signal,payload)) : prove(scope,payload.summary);
         if(proof?.transfer){
           await upload(rpc,{run,token},cancel.signal,proof.transfer);
           delete proof.transfer;
         }
         if(!proof&&scope.input.handoff)throw new DeliveryError('未取得可核对的成果或交接记录');
+        // 降为 blocked 时，用实测结论同步原生摘要，否则引擎无法核对同一份回执。
+        if(proof&&proof.summary!==payload.summary)packet.payload={...packet.payload,summary:proof.summary};
         packet.proof=proof;
       }catch(error){
         if(finishing&&active.input.workDraft){
@@ -227,7 +247,8 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
         try{
           await download(rpc,job,cancel.signal);
           const {engineId,workerKey,clientId}=connection;
-          const scope=await prepareDevelopment(home,job,{engineId,workerKey,clientId},signal);
+          const scope=await prepareDevelopment(home,job,{engineId,workerKey,clientId},signal,
+            AbortSignal.any([signal,cancel.signal]));
           if(cancel.signal.aborted){scope.verification?.close();return;}
           if(job.development.deliveryOnly){
             answer.payload.job=null;

@@ -158,6 +158,7 @@ export async function checkout(scope) {
       return [name,hash];
     }));
     r.remote=tips.get(r.ref)||'';
+    if(scope.repairAgent&&r.kind==='code')r.migrationBase=tips.get(baseRef);
     const pos=scope.repos.length;
     const pin=saved?.[pos];
     if (saved && (saved.length!==input.repositories.length || pin?.prefix!==prefix ||
@@ -165,6 +166,8 @@ export async function checkout(scope) {
     const pair=policy?.heads?.[pos];
     const initial=pair?.[1] || pin?.head;
     if(input.deliveryOnly&&(!pair||!r.remote||r.remote!==initial))throw new BranchConflictError(row.path);
+    // 返工只接续已存在的同一任务分支。禁止在核对草稿前补建或接受其他提交。
+    if(input.repair&&(!r.remote||!initial||r.remote!==initial))throw new BranchConflictError(row.path);
     if (policy && (!tips.has(baseRef) || (!r.remote && pair && pair[0]!==pair[1]))) {
       throw new DeliveryError(row.path+' · 基准或已修改的任务分支缺失');
     }
@@ -326,9 +329,13 @@ export async function publish(scope,signal) {
   const completed=[];
   try {
     for (const r of scope.repos) {
-      await scope.checkActive?.();
+      if(!scope.input.repair)await scope.checkActive?.();
       try{
-        await pushWithReadback(r,remote,repo=>git(repo,'push','--no-follow-tags',repo.url,repo.after+':'+repo.ref),signal);
+        await pushWithReadback(r,remote,async repo=>{
+          // 每次网络重试也重新查询取消状态，不允许早先的授权快照代替当前状态。
+          if(scope.input.repair)await scope.checkActive?.();
+          await git(repo,'push','--no-follow-tags',repo.url,repo.after+':'+repo.ref);
+        },signal);
       }catch(error){
         if(error instanceof NetworkFailure)throw new DeliveryError(r.path+' · 网络重试已达上限，请核对远端后再交付');
         if(error instanceof DeliveryError||signal?.aborted)throw error;

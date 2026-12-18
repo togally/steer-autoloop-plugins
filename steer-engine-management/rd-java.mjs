@@ -1,5 +1,6 @@
 // 受信任的协调器只传仓库目录。构建命令、镜像、依赖和临时数据库均不接受任务参数。
 import {execFile} from 'node:child_process';
+import {migrationConflict} from './rd-migrations.mjs';
 import {createHash,randomUUID} from 'node:crypto';
 import {constants,existsSync} from 'node:fs';
 import {lstat,mkdir,mkdtemp,open,opendir,realpath,rm,stat,writeFile} from 'node:fs/promises';
@@ -187,19 +188,30 @@ async function clear(docker,label){
   throw Error('容器未清理');
 }
 
-async function check(dir,signal,probe){
+// 失败只保留输入摘要。后续返工须先核对草稿与实际受测文件一致。
+export function sourceDigest(files){
+  const sorted=[...files].sort(([a],[b])=>a===b?0:a<b?-1:1);
+  return createHash('sha256').update(JSON.stringify(sorted)).digest('hex');
+}
+
+async function check(dir,signal,probe,migrationRepo){
   if(running) return busy;
   if(signal!=null&&!(signal instanceof AbortSignal)) return invalid;
   const lifetime=probe?35:480;
   const timeout=AbortSignal.timeout(lifetime*1000);
   const stop=signal?AbortSignal.any([signal,timeout]):timeout;
   const label='org.steer.java='+randomUUID();
-  let scratch,docker,outcome,stage=invalid,started=false;
+  let scratch,docker,project,outcome,stage=invalid,started=false;
   running=true;
   try{
     stop.throwIfAborted();
     scratch=await mkdtemp(join(tmpdir(),'steer-rd-java-'));
-    const project=probe?null:await source(dir,scratch,stop);
+    project=probe?null:await source(dir,scratch,stop);
+    if(project&&migrationRepo){
+      stage=failure('BASELINE','无法核对迁移版本，基准可能已更新。请核对任务分支后再测。');
+      const conflict=await migrationConflict(migrationRepo,project.files,stop);
+      if(conflict)throw conflict;
+    }
     stage=missing;
     if(await realpath(cache)!==cache||!(await lstat(cache)).isDirectory()||/[,\n"]/.test(cache)) throw missing;
     // 只挂载管理员已校验的离线发行版，永不运行仓库提供的 mvnw。
@@ -247,8 +259,19 @@ async function check(dir,signal,probe){
     running=false;
   }
   if(outcome.ok&&stop.aborted) return failure('CANCELLED','Java 验收已取消');
+  if(project&&['NO_TESTS','COMPILE','TEST','MAVEN','MIGRATION'].includes(outcome.code)){
+    outcome.sourceDigest=sourceDigest(project.files);
+  }
   return outcome;
 }
 
 export async function probeJava({signal}={}){return check(null,signal,true);}
-export async function checkJava(dir,{signal}={}){return check(dir,signal,false);}
+export async function checkJava(dir,{signal,migrationRepo}={}){
+  const started=Date.now();
+  for(;;){
+    const result=await check(dir,signal,false,migrationRepo);
+    if(!migrationRepo||result.code!=='BUSY'||Date.now()-started>=15000||signal?.aborted)return result;
+    // 同一节点只允许一个隔离数据库。短暂占用时在本轮等候，不能误停或复用其他任务的容器。
+    try{await delay(1500,null,{signal});}catch{return failure('CANCELLED','Java 验收已取消');}
+  }
+}

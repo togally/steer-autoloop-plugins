@@ -210,10 +210,12 @@ async function inspect(browser,html,width,height,path,route,disabled=false) {
       const reasons=['页面为空或未正确隔离。','整页出现横向溢出。','页面元素过多，未执行交互检查。','内容超出屏幕且不能滚动。'];
       return failure(reasons[-scrolls-1]||'页面布局检查失败。');
     }
+    const interactive=await frame.locator('a[href],button,input:not([type="hidden"]),select,textarea,summary,'+
+      '[tabindex="0"],[role="tab"],[role="button"]').filter({visible:true}).count()>0;
     if(route){
       const result=await exercise(frame,page,route.steps,layout,trouble);
       if(!result.ok)return result;
-      return await trouble()||{...result,width,height,scrolls,dialogs:0,triggers:0,focusReturns:0};
+      return await trouble()||{...result,width,height,scrolls,interactive,dialogs:0,triggers:0,focusReturns:0};
     }
     let dialogs=0,triggers=0,focusReturns=0;
     const opened=path.length?await openByName(frame,path).catch(()=>null):null;
@@ -229,7 +231,7 @@ async function inspect(browser,html,width,height,path,route,disabled=false) {
       scrolls+=result.scrolls;
     }
     issue=await trouble();
-    return issue || {ok:true,width,height,scrolls,dialogs,triggers,focusReturns};
+    return issue || {ok:true,width,height,scrolls,interactive,dialogs,triggers,focusReturns};
   }catch{
     return failure(blocked?unsafe:'无法完成页面或弹窗检查，请核对原型。');
   }finally{await context.close().catch(()=>{});}
@@ -264,14 +266,17 @@ export async function checkBrowser(html,{signal,playwright,path=[],staticView=fa
       abort=()=>resolve(failure(cancelled));
       signal?.addEventListener('abort',abort,{once:true});
     });
+    // 仅页面自身的实测缺陷可转交修复。浏览器启动、超时和取消不归为产品缺陷。
+    const issue=(checked,prefix)=>({...failure(prefix+checked.summary),
+      repairable:![timeout,cancelled,unsafe].some(s=>checked.summary.endsWith(s))});
     if(staticView)for(const [width,height] of sizes){
       const checked=await Promise.race([inspect(browser,html,width,height,[],null,true),stop]);
-      if(!checked.ok)return failure(width+'×'+height+' '+checked.summary);
+      if(!checked.ok)return issue(checked,width+'×'+height+' ');
     }
     const viewports=[];
     for(const [i,route] of (cases||[null]).entries())for(const [width,height] of sizes){
       const checked=await Promise.race([inspect(browser,html,width,height,path,route),stop]);
-      if(!checked.ok)return failure(width+'×'+height+(cases?' 路径 '+(i+1):'')+' '+checked.summary);
+      if(!checked.ok)return issue(checked,width+'×'+height+(cases?' 路径 '+(i+1):'')+' ');
       viewports.push(checked);
     }
     const preview=staticView?'禁用脚本时首屏可见。':'';
