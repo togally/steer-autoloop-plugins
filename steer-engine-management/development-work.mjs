@@ -1,4 +1,6 @@
-import {captureInputs,sealRound,kickoffUnchanged} from './branch-rounds.mjs';
+import {prepareChecks,validateChecks,EnvironmentUnavailable} from './rd-checks.mjs';
+import {captureInputs,restoreWorkDraft,saveWorkDraft} from './rd-draft.mjs';
+import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
 import {permitted,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,
   explicitBlock,missingSummary,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
@@ -321,7 +323,32 @@ export async function prepareGithub(scope,job) {
     job.rule.prompt+='\n本轮只从以下入口加载指定 Skill 和所需子文档，不要将其列入交付：'+join(local,'SKILL.md');
   }
   if (scope.repos||scope.input.kickoff) job.rule.prompt+='\n'+instructions(scope)+'\n'+installPreflight(scope);
-  await captureInputs(scope);
+  if(scope.draftWorker){
+    try{
+      scope.verification=await prepareChecks(scope,job,{signal:scope.workerSignal});
+    }catch(error){
+      // 预检失败也会占用一个事件。经同样的来源检查后续存，避免连续预检切断重试链。
+      if(error instanceof EnvironmentUnavailable&&scope.input.workDraft?.resumeFrom){
+        await captureInputs(scope);
+        if((await restoreWorkDraft(scope.home,scope)).restored&&(await saveWorkDraft(scope.home,scope)).saved)
+          error.message+=' 已保留本轮草稿。';
+      }
+      throw error;
+    }
+  }
+  try{
+    await captureInputs(scope);
+    if(scope.verification?.plan.kind==='java'&&!scope.originalFiles)
+      throw new EnvironmentUnavailable('环境检查未通过。无法核对 Java 仓库基线，请检查工作区大小与链接。本轮未启动 AI。');
+    if(scope.draftWorker){
+      const recovery=await restoreWorkDraft(scope.home,scope);
+      if(recovery.summary)job.rule.prompt+='\n'+recovery.summary;
+      scope.restored=!!recovery.restored;
+    }
+  }catch(error){
+    scope.verification?.close();
+    throw error;
+  }
   if(scope.input.kickoff&&!scope.originalFiles)throw new DeliveryError('无法建立开工沟通只读快照，请核对链接或资料大小');
   return scope;
 }
@@ -333,6 +360,14 @@ export async function deliver(scope,summary,uploadFiles,signal) {
   if (!initial) throw new DeliveryError('交付清单或摘要无效，没有执行 GitHub 推送');
   // 沟通和未完成步骤只交工作台，不把试做内容推进任务分支。
   const unfinished=initial.outcome==='blocked'||initial.outcome==='needs_input';
+  validateChecks(scope,initial,unfinished);
+  if(unfinished&&scope.input.workDraft){
+    const draft=await (scope.savedWork??=saveWorkDraft(scope.home,scope));
+    if(draft.saved){
+      initial.checks??={kind:'draft',passed:false,summary:draft.summary,restored:!!scope.restored};
+      initial.checks.saved=true;
+    }
+  }
   const readOnly=scope.input.kickoff||unfinished;
   const github=readOnly?scope.repos?.map(r=>[r.before,r.before]):await planPush(scope,initial.files);
   if(!readOnly&&scope.input.codeDelivery===1){
@@ -366,10 +401,10 @@ export async function deliver(scope,summary,uploadFiles,signal) {
   return proof;
 }
 
-export async function prepareDevelopment(home,job){
+export async function prepareDevelopment(home,job,draftWorker,workerSignal){
   const {launchSettings,prepareJob}=await import('./worker-runtime.mjs');
   const {cwd}=await prepareJob(launchSettings(home),job.rule.cwd,{codexIsolation:false});
-  return prepareGithub({...isolate(cwd,job),home},job);
+  return prepareGithub({...isolate(cwd,job),home,draftWorker,workerSignal},job);
 }
 
 export const saveDraft=scope=>checkpoint(scope,permitted,sensitive);

@@ -26,7 +26,7 @@ async function inventory(root){
 }
 
 export async function captureInputs(scope){
-  if(scope.input.kickoff||scope.input.branchPolicy?.cleanupVersion===1){
+  if(scope.input.kickoff||scope.verification?.plan.kind==='java'||scope.input.branchPolicy?.cleanupVersion===1){
     scope.originalFiles=await inventory(scope.cwd).catch(()=>null);
   }
 }
