@@ -1,0 +1,107 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {createHash} from 'node:crypto';
+import {mkdtemp,mkdir,realpath,writeFile,symlink,readdir,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {git} from '../steer-engine-management/development-github.mjs';
+import {captureInputs} from '../steer-engine-management/rd-draft.mjs';
+import {prepareChecks,validateChecks,EnvironmentUnavailable} from '../steer-engine-management/rd-checks.mjs';
+import {preparationFailure,withDraftNote} from '../steer-engine-management/worker-mqtt-bridge.mjs';
+
+const exec=promisify(execFile);
+const ok=async()=>({ok:true,summary:'隔离实测'});
+const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
+async function fixture(t,java=false){
+  const base=await realpath(await mkdtemp(join(tmpdir(),'steer-checks-')));
+  const cwd=join(base,'workspace'),prefix=java?'code/example/app':'docs/example/design';
+  const r={prefix,dir:join(cwd,prefix),meta:join(base,'meta'),kind:java?'code':'docs'};
+  const scope={cwd,repos:[r],input:{config:{type:'rd.role',stepType:java?'rd.develop':'rd.design',key:java?8:58},
+    githubDelivery:true,handoff:{version:'1'}}};
+  t.after(async()=>{scope.verification?.close();await rm(base,{recursive:true,force:true});});
+  await mkdir(r.dir,{recursive:true});
+  if(java){
+    await mkdir(r.meta);
+    await writeFile(join(r.dir,'pom.xml'),'pom');
+    await git(r,'init','--template=');await git(r,'add','-A');
+  }
+  const job={rule:{prompt:''}};
+  const run=(...args)=>exec('/bin/sh',['.steer-verify.sh',...args],{cwd,timeout:8000});
+  return {scope,job,r,run};
+}
+
+test('缺工具在模型启动前停止，同一事件不自动重派，非研发与只读任务不触发',async t=>{
+  const {scope,job}=await fixture(t);
+  const drivers={probeBrowser:async()=>({ok:false,summary:'节点没有浏览器。'})};
+  await assert.rejects(prepareChecks(scope,job,{drivers}),error=>{
+    assert.ok(error instanceof EnvironmentUnavailable);
+    const result=preparationFailure(scope.input,error);
+    assert.equal(result.outcome,'cancelled');
+    assert.match(result.summary,/环境检查未通过。节点没有浏览器。.*未启动 AI/);
+    return true;
+  });
+  assert.equal(job.rule.prompt,'');
+  assert.deepEqual(await readdir(scope.cwd),['docs']);
+  for(const key of ['analysis','deliveryOnly','authorizedAction','kickoff','migration','alignment']){
+    assert.equal(await prepareChecks({...scope,input:{...scope.input,[key]:true}},job,{drivers}),undefined);
+  }
+});
+
+test('只能在本轮读取普通文件，拒绝假回执和实测后改稿，实测结果不残留工作区',async t=>{
+  const {scope,job,r,run}=await fixture(t);
+  const name=r.prefix+'/第一版.html',html='<p>example</p>';
+  const drivers={probeBrowser:ok,checkBrowser:async(body,{path})=>{
+    assert.equal(body,html);assert.deepEqual(path,['查看','记录']);return ok();
+  }};
+  scope.verification=await prepareChecks(scope,job,{drivers});
+  await writeFile(join(scope.cwd,name),html);
+  await symlink(join(scope.cwd,name),join(r.dir,'link.html'));
+  const initial={files:[{name,sha256:hash(html)}],checks:{kind:'browser',passed:true}};
+  assert.throws(()=>validateChecks(scope,initial,false),/实测未通过/);
+  for(const raw of [r.prefix+'/link.html','docs/../other.html']){
+    await assert.rejects(run(raw),e=>/未通过/.test(e.stdout));
+  }
+  assert.match((await run(name,'查看','记录')).stdout,/通过 隔离实测/);
+  scope.verification.close();
+  validateChecks(scope,initial,false);
+  assert.equal(initial.checks.passed,true);
+  assert.deepEqual((await readdir(scope.cwd)).sort(),['.steer-verify.sh','docs']);
+  initial.files[0].sha256=hash('changed');
+  assert.throws(()=>validateChecks(scope,initial,false),/实测未通过/);
+  initial.summary='本轮仍缺测试';
+  validateChecks(scope,initial,true);
+  assert.equal(initial.checks.passed,false);
+  assert.equal(initial.checks.summary,initial.summary);
+});
+
+test('自定义流程不依赖自动清理资格，必须核对 Maven 仓库全部源码',async t=>{
+  const {scope,job,r,run}=await fixture(t,true);
+  const files=new Map([['pom.xml',hash('pom')],['App.java',hash('class App{}')]]);
+  const drivers={probeJava:ok,checkJava:async dir=>{
+    assert.equal(dir,r.dir);
+    return {ok:true,files,summary:'本轮通过 3 项'};
+  }};
+  scope.verification=await prepareChecks(scope,job,{drivers});
+  await captureInputs(scope);
+  assert.equal(scope.originalFiles.get(r.prefix+'/pom.xml'),hash('pom'));
+  assert.ok(scope.originalFiles.has('.steer-verify.sh'));
+  await writeFile(join(r.dir,'App.java'),'class App{}');
+  const initial={files:[{name:r.prefix+'/App.java',sha256:files.get('App.java')}]};
+  assert.throws(()=>validateChecks(scope,initial,false),/实测未通过/);
+  await run(r.prefix);
+  validateChecks(scope,initial,false);
+  assert.equal(initial.checks.passed,true);
+  files.set('Undeclared.java',hash('ignored'));
+  assert.throws(()=>validateChecks(scope,initial,false),/实测未通过/);
+});
+
+test('草稿说明保留仅重试交付所需的失败后缀',()=>{
+  for(const ending of ['有未列入清单的修改或删除，未推送','网络重试已达上限，请核对远端后再交付']){
+    const message=withDraftNote('交付待核对，仓库 '+ending);
+    assert.ok(message.startsWith('交付待核对，已保留本轮草稿。'));
+    assert.ok(message.endsWith(ending));
+  }
+  assert.match(withDraftNote('交付待核对，实测未通过。'),/已保留本轮草稿。$/);
+});

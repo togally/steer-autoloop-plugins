@@ -1,3 +1,5 @@
+import {EnvironmentUnavailable} from './rd-checks.mjs';
+import {saveWorkDraft} from './rd-draft.mjs';
 import {discussionTopics,discussionHandler} from './live-discussion.mjs';
 import {cleanupHandler} from './branch-cleanup.mjs';
 import {exhausted} from './development-handoff.mjs';
@@ -36,13 +38,21 @@ export async function recoverRun(rpc,job,scope,signal){
   return response?.status===200;
 }
 
+// 仅重试交付沿用服务端精确匹配的故障后缀。
+export function withDraftNote(summary){
+  const message=String(summary||'').slice(0,440);
+  if(message.endsWith('有未列入清单的修改或删除，未推送')||message.endsWith('网络重试已达上限，请核对远端后再交付'))
+    return message.replace(/^交付待核对，/,'交付待核对，已保留本轮草稿。');
+  return message+' 已保留本轮草稿。';
+}
+
 export function preparationFailure(input,error) {
   // 同一事件的仓库版本已冻结，重复领取无法消除冲突。交回平台核对，保留显式重试。
   if(input?.deliveryOnly){
     return {outcome:'cancelled',summary:'交付待核对，仅重试交付已停止。'+(error instanceof DeliveryError?
       error.message.slice(0,380):'请核对原 Worker、文件和归档，未启动模型')};
   }
-  if(input?.handoff && (error instanceof BranchConflictError||error instanceof SkillUnavailable||
+  if(input?.handoff && (error instanceof EnvironmentUnavailable||error instanceof BranchConflictError||error instanceof SkillUnavailable||
       input.kickoff&&error instanceof DeliveryError)){
     return {outcome:'cancelled',summary:'交付待核对，'+error.message.slice(0,430)};
   }
@@ -147,6 +157,16 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     if(kind==='work'){packet.handoffVersion=1;packet.developmentVersion=1;packet.agentDefaultsVersion=1;packet.githubVersion=1;packet.migrationVersion=1;}
     const run=Number(req.url.split('/')[3]);
     const active=scopes.get(run);
+    const finishing=kind==='run'&&req.url.endsWith('/result')&&active&&active.token===token;
+    if(finishing)active.verification?.close();
+    if(finishing&&active.input.workDraft&&(payload?.outcome==='failed'||exhausted(payload))){
+      active.savedWork??=saveWorkDraft(home,active);
+      // 有可接续源码时结束本次领取。原生自动重派相同事件将失去新的草稿身份。
+      if((await active.savedWork).saved&&payload?.outcome==='failed'&&!exhausted(payload)){
+        packet.payload={outcome:'cancelled',summary:'交付待核对，执行器中断，请检查运行记录后重试当前步骤。'};
+        packet.expiresAt=new Date(Date.now()+timeout).toISOString();
+      }
+    }
     if(kind==='run'&&req.url.endsWith('/result')&&active?.input.handoff&&active.token===token&&exhausted(payload)){
       // 原生 failed 会再次调度同一模型。终止本次领取，由平台保留待核对和显式重试入口。
       let note='没有可传递的文本草稿，请核对原工作区';
@@ -176,6 +196,10 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
         if(!proof&&scope.input.handoff)throw new DeliveryError('未取得可核对的成果或交接记录');
         packet.proof=proof;
       }catch(error){
+        if(finishing&&active.input.workDraft){
+          active.savedWork??=saveWorkDraft(home,active);
+          await active.savedWork;
+        }
         if(scopes.get(run)?.input.handoff&&!(error instanceof DeliveryError)){
           packet.payload={outcome:'cancelled',summary:'交付待核对，文件或归档校验中断，请核对原工作区和远端提交'};
         }else if(scopes.get(run)?.input.handoff&&error instanceof DeliveryError){
@@ -187,23 +211,33 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
       }
       packet.expiresAt=new Date(Date.now()+timeout).toISOString();
     }
+    if(finishing&&active.savedWork&&packet.payload?.outcome==='cancelled'&&(await active.savedWork).saved){
+      packet.payload.summary=withDraftNote(packet.payload.summary);
+    }
     const answer = await rpc.request(packet,{timeout,signal:cancel.signal});
     if (cancel.signal.aborted) return;
     if (answer?.type !== 'WORKER_RPC_RESULT' || !Number.isInteger(answer.status) ||
         answer.status < 200 || answer.status > 599) return reply(res,503,{error:'Worker MQTT 通道未就绪'});
     if (kind === 'work' && answer.status === 200) {
       authenticated();
+      for(const id of answer.payload?.cancel||[])scopes.get(Number(id))?.verification?.close();
       isolateMailTriage(answer.payload?.job?.context);
       const job=answer.payload?.job;
       if(job?.development){
         try{
           await download(rpc,job,cancel.signal);
-          const scope=await prepareDevelopment(home,job);
+          const {engineId,workerKey,clientId}=connection;
+          const scope=await prepareDevelopment(home,job,{engineId,workerKey,clientId},signal);
+          if(cancel.signal.aborted){scope.verification?.close();return;}
           if(job.development.deliveryOnly){
             answer.payload.job=null;
             if(!await recoverRun(rpc,job,scope,AbortSignal.any([signal,cancel.signal])))
               return reply(res,503,{error:'交付回执未确认，请核对原运行'});
-          }else scopes.set(job.run,{...scope,token:job.token});
+          }else{
+            scopes.get(job.run)?.verification?.close();
+            scope.token=job.token;
+            scopes.set(job.run,scope);
+          }
         }catch(error){
           const failure=runtimeEnvelope('POST','/v1/runs/'+job.run+'/result',
             {token:job.token,payload:preparationFailure(job.development,error)});
