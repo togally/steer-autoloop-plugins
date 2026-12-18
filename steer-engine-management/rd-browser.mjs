@@ -1,3 +1,5 @@
+import {exercise,routes} from './rd-interactions.mjs';
+export const maxHtml=12*1024*1024;
 import {existsSync} from 'node:fs';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {createRequire} from 'node:module';
@@ -9,14 +11,14 @@ const source='https://rd-preview.invalid/page';
 const fixedTools=join(homedir(),'.agent-autoloop','steer-node','rd-tools','node_modules','playwright-core');
 const sizes=[[1280,800],[375,667]];
 const shell='<!doctype html><style>body{margin:0}iframe{display:block;width:100vw;height:100vh;border:0}</style>'+
-  '<iframe sandbox="allow-scripts" allow="camera \'none\'; microphone \'none\'; geolocation \'none\'" src="'+source+'"></iframe>';
+  '<iframe sandbox="allow-scripts allow-forms" allow="camera \'none\'; microphone \'none\'; geolocation \'none\'" src="'+source+'"></iframe>';
 const headers={
   'content-type':'text/html; charset=utf-8','referrer-policy':'no-referrer','cache-control':'no-store',
   'x-dns-prefetch-control':'off','x-content-type-options':'nosniff',
   'permissions-policy':'camera=(), microphone=(), geolocation=(), display-capture=(), payment=(), usb=(), serial=(), '+
     'clipboard-read=(), clipboard-write=(), local-fonts=(), fullscreen=(), web-share=(), hid=(), bluetooth=()',
 };
-const contentPolicy="sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "+
+const contentPolicy="sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "+
   "img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; connect-src 'none'";
 const shellPolicy="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src "+source;
 const failure=summary=>({ok:false,summary});
@@ -65,7 +67,7 @@ function isolate(){
 // 检查实际尺寸及可滚动性。允许表格等局部横向滚动，整页不能超宽。
 function layout(insideDialog){
   const root=insideDialog?document.querySelector('dialog:modal'):document.scrollingElement;
-  if(!root || self.origin!=='null' || !document.body || !document.body.childElementCount) return -1;
+  if(!root || self.origin!=='null' || !document.body || (!document.body.childElementCount&&!document.body.innerText.trim())) return -1;
   if(root.scrollWidth>root.clientWidth+1 || (insideDialog && root.getBoundingClientRect().width>innerWidth+1)) return -2;
   const nodes=root.querySelectorAll('*');
   if(nodes.length>6000) return -3;
@@ -150,14 +152,15 @@ async function modal(frame,page,index,openedByName) {
   return {scrolls,trigger:opened==='trigger',focus:opened!=='open'};
 }
 
-async function inspect(browser,html,width,height,path) {
-  const context=await browser.newContext({viewport:{width,height},offline:true,acceptDownloads:false,
+async function inspect(browser,html,width,height,path,route,disabled=false) {
+  const context=await browser.newContext({viewport:{width,height},javaScriptEnabled:!disabled,offline:true,acceptDownloads:false,
     serviceWorkers:'block',permissions:[],bypassCSP:false,locale:'zh-CN',timezoneId:'UTC',reducedMotion:'reduce'});
   let blocked=false,broken=false;
   try{
     context.setDefaultTimeout(1500);
     await context.addInitScript(isolate);
-    const allowed=new Map([[root,[shell,shellPolicy]],[source,[html,contentPolicy]]]);
+    const entry=route?.hash?shell.replace(source,source+route.hash):shell;
+    const allowed=new Map([[root,[entry,shellPolicy]],[source,[html,contentPolicy]]]);
     await context.route('**/*',async route=>{
       const req=route.request(),url=req.url(),entry=allowed.get(url);
       if(!entry || !req.isNavigationRequest() || req.method()!=='GET'){
@@ -179,6 +182,23 @@ async function inspect(browser,html,width,height,path) {
     await page.goto(root,{waitUntil:'load',timeout:3000});
     const frame=page.frames().find(f=>f.url().split('#')[0]===source);
     if(!frame || allowed.size) return failure('未能打开隔离原型。');
+    if(disabled){
+      // 管理台不执行页面脚本。只核对静态预览首屏，不为此推断真实页面的交互能力。
+      const rendered=await frame.evaluate(()=>{
+        if(self.origin!=='null'||!document.body)return false;
+        const inside=rect=>rect.width>1&&rect.height>1&&rect.bottom>0&&rect.right>0&&rect.top<innerHeight&&rect.left<innerWidth;
+        const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+        for(let node=walker.nextNode();node;node=walker.nextNode()){
+          if(!node.textContent.trim()||node.parentElement.closest('script,style,template')||
+             !node.parentElement.checkVisibility({opacityProperty:true,visibilityProperty:true}))continue;
+          const range=document.createRange();range.selectNodeContents(node);
+          if([...range.getClientRects()].some(inside))return true;
+        }
+        return [...document.querySelectorAll('img,svg,input,textarea,select,button')].some(node=>
+          node.checkVisibility({opacityProperty:true,visibilityProperty:true})&&inside(node.getBoundingClientRect()));
+      });
+      return rendered&&!blocked?{ok:true}:failure('禁用脚本时首屏为空，请提供可直接预览的静态内容。');
+    }
     await page.waitForTimeout(90);
     const trouble=async()=>blocked || await frame.evaluate(()=>window.__rdBlocked===true)
       ?failure(unsafe):broken?failure('原型运行时出现脚本错误。'):null;
@@ -189,6 +209,11 @@ async function inspect(browser,html,width,height,path) {
     if(scrolls<0){
       const reasons=['页面为空或未正确隔离。','整页出现横向溢出。','页面元素过多，未执行交互检查。','内容超出屏幕且不能滚动。'];
       return failure(reasons[-scrolls-1]||'页面布局检查失败。');
+    }
+    if(route){
+      const result=await exercise(frame,page,route.steps,layout,trouble);
+      if(!result.ok)return result;
+      return await trouble()||{...result,width,height,scrolls,dialogs:0,triggers:0,focusReturns:0};
     }
     let dialogs=0,triggers=0,focusReturns=0;
     const opened=path.length?await openByName(frame,path).catch(()=>null):null;
@@ -210,11 +235,15 @@ async function inspect(browser,html,width,height,path) {
   }finally{await context.close().catch(()=>{});}
 }
 
-export async function checkBrowser(html,{signal,playwright,path=[]}={}){
-  if(!Array.isArray(path)||path.length>3||path.some(name=>typeof name!=='string'||!name.trim()||name.length>90))
+export async function checkBrowser(html,{signal,playwright,path=[],staticView=false}={}){
+  let cases;
+  if(Array.isArray(path)&&path[0]==='--steps'){
+    try{cases=routes(path.slice(1));}catch{return failure('请用 --help 核对路径和参数，每次最多 8 条路径、96 步。');}
+  }
+  if(!cases&&(!Array.isArray(path)||path.length>3||path.some(name=>typeof name!=='string'||!name.trim()||name.length>90)))
     return failure('最多提供三个按钮的无障碍名称。');
   if(signal?.aborted) return failure(cancelled);
-  if(typeof html!=='string' || !html.trim() || Buffer.byteLength(html)>1024*1024) return failure('原型不能为空或超过 1 MB。');
+  if(typeof html!=='string' || !html.trim() || Buffer.byteLength(html)>maxHtml) return failure('原型不能为空或超过 12 MiB。');
   // 仅允许协调器提供已加载的测试依赖，绝不从原型所在项目解析 Playwright。
   let chromium=playwright?.chromium;
   if(!playwright){
@@ -231,23 +260,36 @@ export async function checkBrowser(html,{signal,playwright,path=[]}={}){
     if(signal?.aborted) return failure(cancelled);
     if(!browser) return failure(unavailable);
     const stop=new Promise(resolve=>{
-      timer=setTimeout(()=>resolve(failure(timeout)),path.length?23000:10000);
+      timer=setTimeout(()=>resolve(failure(timeout)),cases?65000:path.length?23000:10000);
       abort=()=>resolve(failure(cancelled));
       signal?.addEventListener('abort',abort,{once:true});
     });
+    if(staticView)for(const [width,height] of sizes){
+      const checked=await Promise.race([inspect(browser,html,width,height,[],null,true),stop]);
+      if(!checked.ok)return failure(width+'×'+height+' '+checked.summary);
+    }
     const viewports=[];
-    for(const [width,height] of sizes){
-      const checked=await Promise.race([inspect(browser,html,width,height,path),stop]);
-      if(!checked.ok) return failure(width+'×'+height+' '+checked.summary);
+    for(const [i,route] of (cases||[null]).entries())for(const [width,height] of sizes){
+      const checked=await Promise.race([inspect(browser,html,width,height,path,route),stop]);
+      if(!checked.ok)return failure(width+'×'+height+(cases?' 路径 '+(i+1):'')+' '+checked.summary);
       viewports.push(checked);
     }
+    const preview=staticView?'禁用脚本时首屏可见。':'';
     const total=key=>viewports.reduce((sum,view)=>sum+view[key],0);
+    if(cases){
+      const summary=preview+'1280×800、375×667 各完成 '+cases.length+' 条路径，每种宽度核对 '+total('layouts')/2+' 步布局与控件遮挡。'+
+        (total('keys')?'每种宽度实按 '+total('keys')/2+' 次键盘，其中 Tab 或反向 Tab '+total('tabs')/2+' 次、回车 '+total('enters')/2+' 次。':'')+
+        (total('assertions')?'每种宽度核对 '+total('assertions')/2+' 项预期，其中焦点 '+total('focus')/2+' 项、禁用 '+total('disabled')/2+' 项。':'')+
+        (viewports.some(v=>v.simulated)?'联网标志为模拟，未访问网络。':'');
+      return {ok:true,summary,viewports};
+    }
     const dialogs=total('dialogs');
-    const summary='隔离浏览器已检查 1280×800 和 375×667，整页无横向溢出。'+
+    const summary=preview+'隔离浏览器已检查 1280×800 和 375×667，整页无横向溢出。'+
       (path.length?'已沿指定按钮路径打开弹窗。':'')+
       (total('scrolls')?'可滚动区域检查通过。':'')+
       (dialogs?'原生弹窗 Tab、Esc 检查通过。'+(total('focusReturns')?'已核对焦点返回。':'')+
-        (total('triggers')<dialogs?'未关联按钮的弹窗仅检查原生行为。':''):'未检测到可检查的原生弹窗。');
+        (total('triggers')<dialogs?'未关联按钮的弹窗仅检查原生行为。':''):'未检测到可检查的原生弹窗。')+
+      (path.length?'':'仅基础检查。整页、链接和表单请加 --steps 实测。');
     return {ok:true,summary,viewports};
   }catch{return failure(signal?.aborted?cancelled:'节点未能完成隔离浏览器检查。');}
   finally{
@@ -265,5 +307,14 @@ export async function probeBrowser(options={}){
   if(!result.viewports.every(view=>view.scrolls>0 && view.triggers===1 && view.focusReturns===1)){
     return failure('浏览器未完成弹窗与滚动自检。');
   }
-  return {...result,summary:'Chrome 或 Chromium 已通过隔离启动、布局、滚动、Tab、Esc 和焦点返回自检。'};
+  // 真按键进入内页并提交表单。只试启动浏览器无法发现沙箱在事件到达页面前就拦截提交。
+  const navigation=await checkBrowser('<!doctype html><a href="#form">进入</a><section hidden>'+
+    '<form><input aria-label="内容"><button disabled>提交</button><button type="button">返回</button></form></section>'+
+    '<script>const input=document.querySelector("input");onhashchange=()=>{document.querySelector("section").hidden=false;input.focus()};'+
+    'input.oninput=()=>input.form.querySelector("button").disabled=false;'+
+    'input.form.onsubmit=e=>{e.preventDefault();document.querySelector("section").textContent="已接收"}</script>',
+    {...options,path:['--steps','Tab','focus:进入','Enter','focus:内容','disabled:提交','Tab','focus:返回',
+      'Shift+Tab','focus:内容','fill:内容=示例','Enter','text:已接收']});
+  if(!navigation.ok)return failure('浏览器内页与表单自检未通过。'+navigation.summary);
+  return {...result,summary:'隔离浏览器已通过内页导航、键盘、表单、滚动和弹窗焦点自检。'};
 }

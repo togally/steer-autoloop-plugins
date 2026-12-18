@@ -105,3 +105,63 @@ test('草稿说明保留仅重试交付所需的失败后缀',()=>{
   }
   assert.match(withDraftNote('交付待核对，实测未通过。'),/已保留本轮草稿。$/);
 });
+
+test('首页成功不能冲掉内页失败，重跑后交付仅接受最终内容',async t=>{
+  const {scope,job,r,run}=await fixture(t);
+  const name=r.prefix+'/展示.html',html='<button>详情</button>';
+  let pass=false;
+  const drivers={probeBrowser:ok,checkBrowser:async(body,{path})=>{
+    assert.equal(body,html);
+    if(!path.length)return ok();
+    assert.deepEqual(path,['--steps','Tab','Enter','text:详情']);
+    return {ok:pass,summary:pass?'已验证内页':'第 3 步未找到正文'};
+  }};
+  scope.verification=await prepareChecks(scope,job,{drivers});
+  assert.match((await run('--help')).stdout,/Shift\+Tab/);
+  assert.match(job.rule.prompt,/--steps/);
+  await writeFile(join(scope.cwd,name),html);
+  const result={files:[{name,sha256:hash(html)}]};
+  const verify=()=>run(name,'--steps','Tab','Enter','text:详情');
+  await assert.rejects(verify(),e=>/第 3 步/.test(e.stdout));
+  await assert.rejects(run(name),e=>/仍有未通过/.test(e.stdout));
+  assert.throws(()=>validateChecks(scope,result,false),/实测未通过/);
+  pass=true;
+  await verify();
+  await run(name);
+  validateChecks(scope,result,false);
+  assert.match(result.checks.summary,/已验证内页/);
+});
+
+test('原型评审绑定上游文件而非报告，发现问题时可照常提交退回意见',async t=>{
+  const {scope,job,run}=await fixture(t);
+  scope.input.config={key:52,type:'rd.plan'};
+  scope.input.previous=[{event:'7'}];
+  const file={name:'首页.html',sha256:hash('<p>原型</p>')};
+  const relative='.steer-input-abcdef/7/'+file.name;
+  const local=join(scope.cwd,relative);
+  await mkdir(join(scope.cwd,'.steer-input-abcdef/7'),{recursive:true});
+  await writeFile(local,'<p>原型</p>');
+  scope.readSet={index:[{event:'7',files:[file]}],files:[{local,sha256:file.sha256}]};
+  const drivers={probeBrowser:ok,checkBrowser:async(_,options)=>{assert.equal(options.staticView,true);return ok();}};
+  scope.verification=await prepareChecks(scope,job,{drivers});
+  assert.ok(job.rule.prompt.includes(relative));
+  const review={files:[],evidence:JSON.stringify({gate:{blockers:[],question:''}})};
+  assert.throws(()=>validateChecks(scope,review,false),/实测未通过/);
+  validateChecks(scope,{files:[],evidence:JSON.stringify({gate:{blockers:['不能打开原型']}})},false);
+  await run(relative);
+  validateChecks(scope,review,false);
+  assert.equal(review.checks.passed,true);
+});
+
+test('同版的第二条路径不能冲掉第一条失败记录，明确修正后重测',async t=>{
+  const {scope,job,r,run}=await fixture(t);
+  const name=r.prefix+'/示例.html',html='<main>列表</main>';
+  const drivers={probeBrowser:ok,checkBrowser:async(_,{path})=>path.includes('text:拼写错误')?
+    {ok:false,summary:'没有看到内容'}:ok()};
+  scope.verification=await prepareChecks(scope,job,{drivers});
+  await writeFile(join(scope.cwd,name),html);
+  await assert.rejects(run(name,'--steps','text:拼写错误'),e=>e.stdout.includes('--correct 1'));
+  await assert.rejects(run(name,'--steps','Tab','Enter'),e=>e.stdout.includes('仍有未通过'));
+  await run(name,'--correct','1','--steps','text:列表');
+  validateChecks(scope,{files:[{name,sha256:hash(html)}]},false);
+});
