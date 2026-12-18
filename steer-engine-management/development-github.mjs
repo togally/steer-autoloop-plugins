@@ -329,9 +329,13 @@ export async function publish(scope,signal) {
   const completed=[];
   try {
     for (const r of scope.repos) {
-      await scope.checkActive?.();
+      if(!scope.input.repair)await scope.checkActive?.();
       try{
-        await pushWithReadback(r,remote,repo=>git(repo,'push','--no-follow-tags',repo.url,repo.after+':'+repo.ref),signal);
+        await pushWithReadback(r,remote,async repo=>{
+          // 每次网络重试也重新查询取消状态，不允许早先的授权快照代替当前状态。
+          if(scope.input.repair)await scope.checkActive?.();
+          await git(repo,'push','--no-follow-tags',repo.url,repo.after+':'+repo.ref);
+        },signal);
       }catch(error){
         if(error instanceof NetworkFailure)throw new DeliveryError(r.path+' · 网络重试已达上限，请核对远端后再交付');
         if(error instanceof DeliveryError||signal?.aborted)throw error;

@@ -173,3 +173,22 @@ test('恢复草稿后请专家协助，给原执行者追加复测建议，限�
   assert.equal(held.scope.repairFiles,undefined);
   assert.doesNotMatch(held.job.rule.prompt,/DO-NOT-LEAK/);
 });
+
+test('自动修复在推送前重新核对停止与绝对时限，状态不明时暂停',async()=>{
+  const {deliveryGuard}=await import('../steer-engine-management/worker-mqtt-bridge.mjs');
+  const controller=new AbortController();
+  let calls=0,cancel=[];
+  const rpc={request:async packet=>{
+    assert.match(packet.path,/capacity=0&running=42&wait=0/);
+    calls++;
+    return {status:200,payload:{cancel}};
+  }};
+  const active=deliveryGuard(rpc,42,controller.signal,Date.now()+10000);
+  await active();
+  cancel=[42];
+  await assert.rejects(active(),/已暂停交付/);
+  await assert.rejects(deliveryGuard(rpc,42,controller.signal,Date.now()-1000)(),/已超时/);
+  controller.abort();
+  await assert.rejects(active(),{name:'AbortError'});
+  assert.equal(calls,2);
+});
