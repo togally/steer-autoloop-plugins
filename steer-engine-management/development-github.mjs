@@ -158,6 +158,7 @@ export async function checkout(scope) {
       return [name,hash];
     }));
     r.remote=tips.get(r.ref)||'';
+    if(scope.repairAgent&&r.kind==='code')r.migrationBase=tips.get(baseRef);
     const pos=scope.repos.length;
     const pin=saved?.[pos];
     if (saved && (saved.length!==input.repositories.length || pin?.prefix!==prefix ||
@@ -165,6 +166,8 @@ export async function checkout(scope) {
     const pair=policy?.heads?.[pos];
     const initial=pair?.[1] || pin?.head;
     if(input.deliveryOnly&&(!pair||!r.remote||r.remote!==initial))throw new BranchConflictError(row.path);
+    // 返工只接续已存在的同一任务分支。禁止在核对草稿前补建或接受其他提交。
+    if(input.repair&&(!r.remote||!initial||r.remote!==initial))throw new BranchConflictError(row.path);
     if (policy && (!tips.has(baseRef) || (!r.remote && pair && pair[0]!==pair[1]))) {
       throw new DeliveryError(row.path+' · 基准或已修改的任务分支缺失');
     }

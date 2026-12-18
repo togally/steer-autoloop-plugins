@@ -1,10 +1,15 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
-import {randomUUID} from 'node:crypto';
+import {execFileSync,execFile} from 'node:child_process';
+import {randomUUID,createHash} from 'node:crypto';
 import {existsSync,linkSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,statSync,symlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
+import {promisify} from 'node:util';
+import {prepareChecks,validateChecks} from '../steer-engine-management/rd-checks.mjs';
+import {configureRepair,prepareRepair} from '../steer-engine-management/rd-repair.mjs';
+import {deliver} from '../steer-engine-management/development-work.mjs';
+import {preparationFailure} from '../steer-engine-management/worker-mqtt-bridge.mjs';
 import {captureInputs,saveWorkDraft,restoreWorkDraft} from '../steer-engine-management/rd-draft.mjs';
 
 function fixture(t,prototype=false){
@@ -194,4 +199,158 @@ test('未开通草稿和只读派单保持原有快照规则，不初始化本�
     assert.equal((await saveWorkDraft(home,scope)).saved,false);
   }
   assert.equal(existsSync(join(home,'steer-node/work-drafts')),false);
+});
+
+function automatic(t){
+  const {round,put,prefix,relative,home}=fixture(t,true);
+  const name=prefix+'/'+relative;
+  const html='<button>内容</button>';
+  const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
+  const open=(n=1,mutate=()=>{})=>round(n,(scope,i)=>{
+    i.mode='auto';i.autoRepair=1;i.ledger=[];i.handoff={version:'1'};
+    if(n>1)i.branchPolicy.skill='@role/steer-check-repair';
+    if(n>1)i.repair={kind:'browser',phase:'AUTO_REPAIR',attempt:1,code:'TEST_MISSING',summary:'请补查',history:'',
+      deadline:Date.now()+300000};
+    scope.doc=join(home,'record');
+    if(!existsSync(scope.doc))mkdirSync(scope.doc);
+    scope.name='steer-result-5-'+n+'.json';
+    scope.readSet={index:[],files:[]};
+    scope.job={rule:{prompt:''},attempt:1,agent:{use:'codex',id:'agent',access:'edit'},development:i};
+    scope.verification={evidence:new Map(),failures:new Map(),plan:{kind:'browser'},last:()=>null};
+    mutate(i,scope.job);
+    configureRepair(scope,scope.job);
+  });
+  async function submit(scope,outcome='completed',payload={},summary='已经完成'){
+    put(scope.cwd,name,html);
+    put(scope.cwd,scope.name,JSON.stringify({task:scope.task,event:scope.event,outcome,handoff:[],
+      evidence:'本轮原型已经完成所有实测',checks:{passed:true,fingerprint:'伪造'},files:[{name,sha256:hash(html)}]}));
+    const proof=await deliver(scope,summary,()=>assert.fail(),undefined,payload);
+    const data=JSON.parse(proof.output);
+    assert.equal(hash(proof.output),proof.hash);
+    assert.equal(data.summary,proof.summary);
+    assert.deepEqual(data.github,[[scope.repos[0].before,scope.repos[0].before]]);
+    return data;
+  }
+  return {open,submit,name,html,home};
+}
+
+test('真实改动缺测时不推送，回执、交接和台账均记受阻，同一模型可严格接续并限时复测',async t=>{
+  const {open,submit,name,html,home}=automatic(t);
+  const first=await open();
+  const data=await submit(first);
+  assert.equal(data.outcome,'blocked');
+  assert.equal(data.checks.saved,true);
+  assert.equal(data.checks.passed,false);
+  assert.equal(data.checks.repairCode,'TEST_MISSING');
+  assert.match(data.checks.fingerprint,/^[a-f0-9]{64}$/);
+  assert.match(data.summary,/实测未通过/);
+  assert.match(readFileSync(join(first.doc,'progress.xml'),'utf8'),/state="blocked"/);
+  assert.equal(JSON.parse(readFileSync(join(first.doc,'read-11.json'))).outcome,'blocked');
+  const changed=await open(2,(_,job)=>job.agent.model='other');
+  changed.restored=(await restoreWorkDraft(home,changed)).restored;
+  await assert.rejects(prepareRepair(changed,changed.job),/草稿/);
+  const second=await open(2);
+  second.restored=(await restoreWorkDraft(home,second)).restored;
+  await prepareRepair(second,second.job);
+  assert.equal(second.input.branchPolicy.skill,'@role/steer-branch-management');
+  assert.equal(readFileSync(join(second.cwd,name),'utf8'),html);
+  assert.ok(second.job.agent.timeout>0&&second.job.agent.timeout<=5);
+  assert.match(second.job.rule.prompt,/重跑/);
+  const again=await submit(second);
+  assert.equal(again.checks.restored,true);
+  assert.equal(again.checks.fingerprint,data.checks.fingerprint);
+});
+
+test('授权、只读、旧任务、其他执行器、过期或重复的原生领取一律禁止自动重派',async t=>{
+  const {open}=automatic(t);
+  for(const change of [
+    i=>delete i.autoRepair,i=>i.mode='manual',i=>i.authorizedAction=true,i=>i.alignment={},i=>i.review={},
+    i=>i.migration={},i=>i.kickoff=true,i=>i.config.key=52,(_,j)=>j.agent.use='command',(_,j)=>j.agent.access='read',
+    i=>i.branchPolicy.skill='@role/steer-branch-management',
+    (_,j)=>j.attempt=2,i=>i.repair.deadline=Date.now()-1,i=>i.repair.attempt=9,i=>i.repair.kind='java'
+  ]){
+    await assert.rejects(open(2,change),error=>{
+      const result=preparationFailure({repair:{}},error);
+      assert.equal(result.outcome,'cancelled');
+      return result.summary.startsWith('交付待核对，');
+    });
+  }
+});
+
+test('需要本人、要求原生提问、跨范围文件、没有保存成功的草稿均不派工',async t=>{
+  for(const type of ['needs_input','ask','pending','partial','failed']){
+    const {open,submit}=automatic(t);
+    const scope=await open();
+    if(type==='partial')writeFileSync(join(scope.repos[0].dir,'private.txt'),'hidden');
+    if(type==='failed')scope.savedWork=Promise.resolve({saved:false});
+    const result=await submit(scope,type==='needs_input'?type:'blocked',type==='ask'?{ask:[{title:'确认'}]}:{},
+      type==='pending'?'待你处理：范围':'缺少条件');
+    assert.equal(result.checks.passed,false);
+    assert.equal(result.checks.repairCode,undefined);
+    assert.equal(result.checks.fingerprint,undefined);
+  }
+});
+
+test('原型整改仅接续同一份评审意见，不能改为评审或换问题',async t=>{
+  const {open,submit,home}=automatic(t);
+  const revise=i=>{
+    i.config.key=53;
+    i.review={mode:'revise',items:['补齐详情交互'],parent:'3'};
+  };
+  const source=await open(1,revise);
+  assert.equal((await submit(source)).checks.repairCode,'TEST_MISSING');
+  const altered=await open(2,i=>{revise(i);i.review.items[0]='修改背景';});
+  assert.equal((await restoreWorkDraft(home,altered)).restored,false);
+  const restored=await open(2,revise);
+  assert.equal((await restoreWorkDraft(home,restored)).restored,true);
+  await assert.rejects(open(2,i=>{revise(i);i.review.mode='verify';}),/来源不匹配/);
+});
+
+test('失败操作随草稿加密，漏跑、跨文件复测和删断言均不能交付，修正参数须留下依据',async t=>{
+  const {open,submit,name,html,home}=automatic(t);
+  const path=['--steps','Tab','focus:打开','Enter','text:这里是原始操作'];
+  const drivers={probeBrowser:async()=>({ok:true}),checkBrowser:async(_,options)=>{
+    if(options.path.includes(path.at(-1)))return {ok:false,repairable:true,summary:'没有看到预期内容'};
+    const view={interactive:true,keys:2,tabs:1,focus:1,assertions:2};
+    return {ok:true,summary:'核验通过',viewports:[view,view]};
+  }};
+  const scoped=async n=>{
+    const scope=await open(n);
+    scope.verification=await prepareChecks(scope,scope.job,{drivers});
+    t.after(()=>scope.verification.close());
+    scope.run=(...args)=>promisify(execFile)('/bin/sh',['.steer-verify.sh',...args],{cwd:scope.cwd,timeout:8000});
+    return scope;
+  };
+  const first=await scoped(1);
+  writeFileSync(join(first.cwd,name),html);
+  await assert.rejects(first.run(name,...path),e=>e.stdout.includes('没有看到预期内容'));
+  first.verification.close();
+  const blocked=await submit(first);
+  assert.equal(blocked.checks.repairCode,'TEST_FAILED');
+  assert.ok(!JSON.stringify(blocked).includes(path.at(-1)));
+  assert.ok(!readFileSync(join(home,'steer-node/work-drafts/11.draft')).includes(path.at(-1)));
+  const second=await scoped(2);
+  second.restored=(await restoreWorkDraft(home,second)).restored;
+  await prepareRepair(second,second.job);
+  assert.ok(second.job.rule.prompt.includes('--replay'));
+  assert.ok(!second.job.rule.prompt.includes(path.at(-1)));
+  const initial={files:[{name,sha256:createHash('sha256').update(html).digest('hex')}]};
+  const verify=()=>validateChecks(second,initial,false);
+  await assert.rejects(second.run('docs/team/notes/其他.html','--replay','101'));
+  await second.run(name,...path.slice(0,-1),'text:首页');
+  assert.throws(verify,/实测未通过/);
+  await assert.rejects(second.run(name,'--replay','101'),e=>e.stdout.includes('--correct 101'));
+  await assert.rejects(second.run(name,'--correct','101',...path.slice(0,-1)),e=>e.stdout.includes('不能删除'));
+  assert.throws(verify,/实测未通过/);
+  await second.run(name,'--correct','101',...path.slice(0,-1),'text:修正操作');
+  verify();
+  assert.match(initial.checks.summary,/复测原失败路径 1 条，修正参数 1 条/);
+  const updated=html+'<p>新稿</p>';
+  writeFileSync(join(second.cwd,name),updated);
+  initial.files[0].sha256=createHash('sha256').update(updated).digest('hex');
+  await second.run(name,...path.slice(0,-1),'text:首页');
+  assert.throws(verify,/实测未通过/);
+  await second.run(name,'--replay','101');
+  verify();
+  assert.equal(initial.checks.passed,true);
 });

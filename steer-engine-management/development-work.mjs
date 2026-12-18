@@ -1,4 +1,5 @@
-import {prepareChecks,validateChecks,EnvironmentUnavailable} from './rd-checks.mjs';
+import {configureRepair,prepareRepair} from './rd-repair.mjs';
+import {prepareChecks,validateChecks,markRepair,EnvironmentUnavailable} from './rd-checks.mjs';
 import {captureInputs,restoreWorkDraft,saveWorkDraft} from './rd-draft.mjs';
 import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
 import {permitted,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,
@@ -193,7 +194,7 @@ with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as z:
   } catch { return false; }
 }
 
-function snapshot(scope,summary){
+function snapshot(scope,summary,verify){
   const manifest=JSON.parse(file(join(scope.cwd,scope.name),65536));
   if(manifest.event!==scope.event||manifest.task!==scope.task||typeof manifest.evidence!=='string'||
       manifest.evidence.trim().length<8||!Array.isArray(manifest.files)||!manifest.files.length||manifest.files.length>160)return;
@@ -235,7 +236,9 @@ function snapshot(scope,summary){
     }
     files.push({name:entry.name,sha256:entry.sha256,content:bytes.toString(binary?'base64':'utf8'),binary});
   }
-  const handoff=confirmHandoff(scope,manifest,files,outcome);
+  const data={summary,outcome,githubLogin:scope.githubLogin,evidence:manifest.evidence,files,skillHash:scope.skillHash,base:scope.base};
+  verify?.(data,manifest);
+  data.handoff=confirmHandoff(scope,manifest,files,data.outcome);
   const copy=directory(scope.doc,scope.event);
   for(const entry of files){
     let parent=copy;
@@ -245,8 +248,8 @@ function snapshot(scope,summary){
     if(!existsSync(dest))writeFileSync(dest,Buffer.from(entry.content,entry.binary?'base64':'utf8'),{mode:0o400,flag:'wx'});
     if(hash(file(dest,12*1024*1024,true))!==entry.sha256)throw Error('送审快照已变化');
   }
-  const ledgerHash=writeLedger(scope,files,outcome);
-  return {summary,outcome,handoff,githubLogin:scope.githubLogin,evidence:manifest.evidence,files,skillHash:scope.skillHash,base:scope.base,ledgerHash};
+  data.ledgerHash=writeLedger(scope,files,data.outcome);
+  return data;
 }
 
 export function prove(scope,summary){
@@ -270,6 +273,7 @@ function receipt(scope,data,github){
 }
 
 export async function prepareGithub(scope,job) {
+  configureRepair(scope,job);
   await prepareMigration(scope,job);
   await checkout(scope);
   job.rule.cwd=scope.cwd;
@@ -344,6 +348,7 @@ export async function prepareGithub(scope,job) {
       const recovery=await restoreWorkDraft(scope.home,scope);
       if(recovery.summary)job.rule.prompt+='\n'+recovery.summary;
       scope.restored=!!recovery.restored;
+      await prepareRepair(scope,job);
     }
   }catch(error){
     scope.verification?.close();
@@ -353,19 +358,26 @@ export async function prepareGithub(scope,job) {
   return scope;
 }
 
-export async function deliver(scope,summary,uploadFiles,signal) {
+export async function deliver(scope,summary,uploadFiles,signal,payload) {
   // 先归档并检验全部字节，再生成仓库回执。重复上报同一轮不得创建额外提交。
   if(scope.input.kickoff&&!await kickoffUnchanged(scope))throw new DeliveryError('只读沟通期间项目或交接材料发生修改，未推送');
-  const initial=snapshot(scope,summary);
+  // 需要本人处理的首行、提问、后续安排和其他原生操作，绝不触发下一轮自动派工。
+  let eligible=!!scope.repairAgent&&!['ask','later','events','resolve','notice'].some(k=>payload?.[k]?.length);
+  const initial=snapshot(scope,summary,eligible?(data,manifest)=>{
+    eligible=['completed','blocked'].includes(data.outcome)&&![summary,manifest.summary].some(
+      text=>typeof text==='string'&&/^待你处理[：:]/.test(text.trimStart()));
+    if(eligible)validateChecks(scope,data,data.outcome==='blocked',true);
+  }:null);
   if (!initial) throw new DeliveryError('交付清单或摘要无效，没有执行 GitHub 推送');
   // 沟通和未完成步骤只交工作台，不把试做内容推进任务分支。
   const unfinished=initial.outcome==='blocked'||initial.outcome==='needs_input';
-  validateChecks(scope,initial,unfinished);
+  if(!eligible)validateChecks(scope,initial,unfinished);
   if(unfinished&&scope.input.workDraft){
     const draft=await (scope.savedWork??=saveWorkDraft(scope.home,scope));
     if(draft.saved){
       initial.checks??={kind:'draft',passed:false,summary:draft.summary,restored:!!scope.restored};
       initial.checks.saved=true;
+      if(eligible)markRepair(scope,initial);
     }
   }
   const readOnly=scope.input.kickoff||unfinished;
@@ -401,10 +413,10 @@ export async function deliver(scope,summary,uploadFiles,signal) {
   return proof;
 }
 
-export async function prepareDevelopment(home,job,draftWorker,workerSignal){
+export async function prepareDevelopment(home,job,draftWorker,workerSignal,adviserSignal){
   const {launchSettings,prepareJob}=await import('./worker-runtime.mjs');
   const {cwd}=await prepareJob(launchSettings(home),job.rule.cwd,{codexIsolation:false});
-  return prepareGithub({...isolate(cwd,job),home,draftWorker,workerSignal},job);
+  return prepareGithub({...isolate(cwd,job),home,draftWorker,workerSignal,adviserSignal},job);
 }
 
 export const saveDraft=scope=>checkpoint(scope,permitted,sensitive);

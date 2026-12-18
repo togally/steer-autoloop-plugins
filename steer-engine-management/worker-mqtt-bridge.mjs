@@ -52,6 +52,10 @@ export function preparationFailure(input,error) {
     return {outcome:'cancelled',summary:'交付待核对，仅重试交付已停止。'+(error instanceof DeliveryError?
       error.message.slice(0,380):'请核对原 Worker、文件和归档，未启动模型')};
   }
+  if(input?.repair){
+    return {outcome:'cancelled',summary:'交付待核对，'+(error instanceof DeliveryError?
+      error.message.slice(0,430):'自动修复准备失败，请核对草稿和执行环境。')};
+  }
   if(input?.handoff && (error instanceof EnvironmentUnavailable||error instanceof BranchConflictError||error instanceof SkillUnavailable||
       input.kickoff&&error instanceof DeliveryError)){
     return {outcome:'cancelled',summary:'交付待核对，'+error.message.slice(0,430)};
@@ -188,12 +192,14 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
         if (scope.token!==token) return reply(res,401,{error:'运行凭证不匹配'});
         const proof=scope.input.githubDelivery||scope.input.kickoff ?
           await (scope.delivery??=deliver(scope,payload.summary,
-            transfer=>upload(rpc,{run,token},cancel.signal,transfer),cancel.signal)) : prove(scope,payload.summary);
+            transfer=>upload(rpc,{run,token},cancel.signal,transfer),cancel.signal,payload)) : prove(scope,payload.summary);
         if(proof?.transfer){
           await upload(rpc,{run,token},cancel.signal,proof.transfer);
           delete proof.transfer;
         }
         if(!proof&&scope.input.handoff)throw new DeliveryError('未取得可核对的成果或交接记录');
+        // 降为 blocked 时，用实测结论同步原生摘要，否则引擎无法核对同一份回执。
+        if(proof&&proof.summary!==payload.summary)packet.payload={...packet.payload,summary:proof.summary};
         packet.proof=proof;
       }catch(error){
         if(finishing&&active.input.workDraft){
@@ -227,7 +233,8 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
         try{
           await download(rpc,job,cancel.signal);
           const {engineId,workerKey,clientId}=connection;
-          const scope=await prepareDevelopment(home,job,{engineId,workerKey,clientId},signal);
+          const scope=await prepareDevelopment(home,job,{engineId,workerKey,clientId},signal,
+            AbortSignal.any([signal,cancel.signal]));
           if(cancel.signal.aborted){scope.verification?.close();return;}
           if(job.development.deliveryOnly){
             answer.payload.job=null;

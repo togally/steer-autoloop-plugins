@@ -43,7 +43,8 @@ function binding(scope){
   });
   return sha(JSON.stringify([1,task,projectId,requirementId,i.step,i.config,i.target,i.title,i.goal,i.branch,i.baseline,
     i.agreedScenario,i.userDecisions,i.deliveryGoal,i.feedback??'',i.returnToReview,i.codeReviewEvent,i.branchPolicy.version,pins,
-    w.engineId,w.workerKey,w.clientId,githubLogin]));
+    w.engineId,w.workerKey,w.clientId,githubLogin,
+    ...(scope.repairAgent?[scope.repairAgent,i.review,i.turns,i.handoff.version,scope.skillHash]:[])]));
 }
 
 async function checkCheckout(scope,clean){
@@ -164,9 +165,20 @@ export async function saveWorkDraft(home,scope){
     const nonce=randomBytes(12);
     const cipher=createCipheriv('aes-256-gcm',key,nonce);
     cipher.setAAD(aad(token,event,attempt));
-    const body=Buffer.concat([cipher.update(JSON.stringify(files)),cipher.final()]);
+    // 失败路径仅随已验证的同一份 HTML 草稿加密。路径不完整或包含敏感数据时只存文件，不发自动修复信号。
+    const paths=[];
+    for(const [name,entries] of scope.requiredPaths||[]){
+      for(const {path,corrected} of entries.values())paths.push({name,path,corrected});
+    }
+    const raw=Buffer.from(JSON.stringify(paths));
+    const complete=paths.length<=12&&raw.length<=32768&&safeText(raw)&&
+      paths.every(p=>files.some(([name])=>name===p.name));
+    const draft=paths.length&&complete?{files,paths}:files;
+    const body=Buffer.concat([cipher.update(JSON.stringify(draft)),cipher.final()]);
     const handle=await open(pathFor(dir,event),'wx',0o600);
     try{await handle.writeFile(Buffer.concat([nonce,cipher.getAuthTag(),body]));}finally{await handle.close();}
+    // 只有确实写入同一草稿的变更，才可作为后续自动返工的依据。摘要不进入任务回执。
+    if(scope.repairAgent&&complete&&files.length===names.length)scope.savedFiles=new Map(files.map(([name,b64])=>[name,sha(Buffer.from(b64,'base64'))]));
     return {saved:true,count:files.length,summary:'本机已保留 '+files.length+' 个未完成文件，未推送。'};
   }catch{return skipped('本轮草稿未保存，请核对原工作区。');}
 }
@@ -229,7 +241,7 @@ async function apply(scope,{path,name,bytes,info}){
 export async function restoreWorkDraft(home,scope){
   const source=scope?.input?.workDraft?.resumeFrom;
   if(source===undefined)return skipped('');
-  let plan;
+  let plan,paths;
   try{
     const {token,event,attempt}=prepared(home,scope);
     if(!eventId(source)||BigInt(source)>=BigInt(event)||attempt<2||
@@ -239,14 +251,37 @@ export async function restoreWorkDraft(home,scope){
     const cipher=createDecipheriv('aes-256-gcm',key,bytes.subarray(0,12));
     cipher.setAuthTag(bytes.subarray(12,28));
     cipher.setAAD(aad(token,source,attempt-1));
-    const files=JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)),cipher.final()]));
+    const draft=JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)),cipher.final()]));
+    const files=Array.isArray(draft)?draft:draft.files;
+    paths=draft.paths;
     await checkCheckout(scope,true);
     plan=await preflight(scope,files);
+    if(paths&&(!scope.repairAgent||!Array.isArray(paths)||paths.length>12||!paths.every(p=>
+      Array.isArray(p.path)&&p.path.length<=107&&p.path.every(arg=>typeof arg==='string')&&
+      plan.some(f=>f.name===p.name&&f.name.endsWith('.html')))))invalid();
   }catch{return result();}
   try{
     for(const entry of plan)await apply(scope,entry);
   }catch{
     throw new DeliveryError('草稿接续时工作区变化，已停止本轮，未推送。');
+  }
+  if(paths){
+    scope.requiredPaths=new Map();
+    for(const [i,{name,path,corrected}] of paths.entries()){
+      if(!scope.requiredPaths.has(name))scope.requiredPaths.set(name,new Map());
+      scope.requiredPaths.get(name).set(sha(JSON.stringify(path)),{path,number:101+i,corrected});
+    }
+  }
+  if(scope.repairAgent&&['SPECIALIST','LEAD'].includes(scope.input.repair?.phase)){
+    // 仅向同一执行器提供已经通过路径、敏感数据和密文校验的有限片段，不给诊断进程工作区访问权。
+    const first=file=>/\.(html|java)$/.test(file.name)?0:1;
+    const files=plan.sort((a,b)=>first(a)-first(b)).slice(0,12);
+    let remaining=8000;
+    scope.repairFiles=files.map(({name,bytes},i)=>{
+      const content=bytes.toString('utf8').slice(0,Math.floor(remaining/(files.length-i)));
+      remaining-=content.length;
+      return {name,content};
+    });
   }
   return {restored:true,count:plan.length,summary:'已恢复本机 '+plan.length+' 个未完成文件，仍需核对并验证。'};
 }
