@@ -18,6 +18,17 @@ export async function frontendKey(dir){
   return digest([process.platform,process.arch,process.versions.modules,digest(manifest),digest(lock)].join('/'));
 }
 
+// 测试岗位使用模板键与分支策略配对，和流程中的显示序号无关。三种离线工具共用这份映射。
+export function verificationStep(i){
+  const c=i.config;
+  if((c?.stepType||c?.type)!=='rd.verify'||i.authorizedAction!==false||i.authorization||
+      i.readOnly||i.rerunOf||i.returnToReview!=null||i.review||i.codeReview||i.repair||
+      i.documentationDelivery!=null||i.quality?.documentScope||i.codeDelivery!=null)return false;
+  const policy=i.branchPolicy?.skill;
+  return [10,11].includes(c.key)&&policy==='@role/steer-branch-management'||
+    [12,14,22,23].includes(c.key)&&policy==='@role/steer-branch-integration';
+}
+
 export async function supplyFrontend(scope,job){
   const i=scope.input;
   if(scope.draftWorker&&process.platform==='darwin'&&i.config?.key===9&&i.githubDelivery&&i.handoff&&
@@ -27,7 +38,8 @@ export async function supplyFrontend(scope,job){
       '对实际 App 源码分别执行 Debug（-Onone -D DEBUG）和 Release（-O）编译与链接，独立复测纯逻辑。仅依据真实运行结果报告；链接不代表启动、签名、登录、推送或真机通过。';
   }
   if(!scope.draftWorker||!i.githubDelivery||!i.handoff||i.kickoff||i.analysis||i.migration||i.alignment||
-      i.authorizedAction||i.deliveryOnly||i.documentationDelivery||![24,32,13,10,11,12,14].includes(i.config?.key))return;
+      i.authorizedAction||i.deliveryOnly||i.documentationDelivery||i.quality?.documentScope||scope.inquiry||
+      ![24,32,13].includes(i.config?.key)&&!verificationStep(i))return;
   // 依赖包是沙箱输入，不在 Git 工作树内，在拍摄只读基线前写入。未命中不能当成构建通过。
   for(const repo of scope.repos||[]){
     if(repo.kind!=='code'||repo.dir!==join(scope.cwd,repo.prefix)||!/^code\/[\w.-]+\/[\w.-]+$/.test(repo.prefix)||

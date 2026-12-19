@@ -5,6 +5,7 @@ import {lstat,open,realpath,unlink} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {checkBrowser,maxHtml} from './rd-browser.mjs';
 import {routes,usage} from './rd-interactions.mjs';
+import {verificationStep} from './rd-frontend.mjs';
 
 const page='.steer-ui.html',tool='.steer-ui.sh',maxRequest=65536,maxRuns=16;
 const invalid='请核对工作区根的 .steer-ui.html，须为非空、无链接的 UTF-8 单文件，最多 12 MiB。';
@@ -53,10 +54,8 @@ function allowed(scope,job){
     i.readOnly||i.rerunOf||i.repair||i.review||scope.inquiry||!c||typeof job?.rule?.prompt!=='string'||
     !['edit','full'].includes(job.agent?.access))return false;
   const type=c.stepType||c.type;
-  if(i.branchPolicy?.skill!=='@role/steer-branch-management'&&
-      !(i.branchPolicy?.skill==='@role/steer-branch-integration'&&type==='rd.verify'&&[12,14].includes(c.key)))return false;
-  if(!(type==='rd.develop'&&c.key===24&&i.codeDelivery===1||
-      type==='rd.verify'&&[10,11,12,14].includes(c.key)))return false;
+  const develop=type==='rd.develop'&&c.key===24&&i.codeDelivery===1&&i.branchPolicy?.skill==='@role/steer-branch-management';
+  if(!develop&&!verificationStep(i))return false;
   const {task,cwd,baseDir}=scope;
   return task===i.task&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(task)&&
     /^round-[A-Za-z0-9]{6}$/.test(basename(dirname(cwd)))&&

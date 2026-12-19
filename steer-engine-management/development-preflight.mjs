@@ -191,6 +191,12 @@ export function qualityRules(input){
       (input.config?.stepType||input.config?.type)!=='rd.verify'||![10,11,12,14,22,23].includes(input.config.key)||
       qa.some(t=>!Number.isSafeInteger(t?.step)||t.step<0||t.step>=input.step||!text(t.name))||
       new Set(qa.map(t=>t.step)).size!==qa.length))throw Error('测试返工目标不属于本轮允许的上游步骤');
+  // 原排期和独立复测分开计数。复测只认平台从已提交缺陷回执保留的编号。
+  const extra=Array.isArray(q.due)?q.due.filter(d=>d?.repairRetest===true).length:0;
+  const capacity=8+extra;
+  if(extra>2||extra&&((input.config?.stepType||input.config?.type)!=='rd.verify'||
+      ![10,11,12,14,22,23].includes(input.config?.key)||q.kind!=='general'))
+    throw Error('独立复测清单只能跟随原测试步骤');
   const design=q.design===true;
   const development=q.development===true;
   const kind=v=>['browser','java','general'].includes(v);
@@ -208,12 +214,13 @@ export function qualityRules(input){
         input.review||input.repair||input.returnToReview!=null||input.rerunOf||input.codeDelivery!=null||
         input.documentationDelivery!=null||!input.repositories?.some(r=>r.kind==='docs')||
         !['@role/steer-branch-management','@role/steer-branch-integration'].includes(input.branchPolicy?.skill))||
-      q.due.length>8||q.carry!=null&&typeof q.carry!=='string'||
+      q.due.length>capacity||q.carry!=null&&typeof q.carry!=='string'||
       q.targets.some(t=>!Number.isSafeInteger(t?.step)||t.step<=input.step||!text(t.name)||!text(t.role)||!kind(t.kind)||
         t.integration!==undefined&&(!design&&!development||t.integration!==true||t.kind!=='general')||
         t.remaining!==undefined&&(!Number.isSafeInteger(t.remaining)||t.remaining<1||t.remaining>8))||
       new Set(q.targets.map(t=>t.step)).size!==q.targets.length||
       q.due.some(d=>!text(d?.id)||!text(d.title)||!text(d.action)||!kind(d.kind)||
+        d.repairRetest!==undefined&&(d.repairRetest!==true||d.live||d.kind!=='general')||
         d.canSplit!==undefined&&(!design||d.canSplit!==true||d.live||d.kind!=='general')||
         d.canTransfer!==undefined&&(!development||d.canTransfer!==true||d.live||d.implementation||d.kind!=='general'||
           !text(d.evidence))||
@@ -229,7 +236,7 @@ export function qualityRules(input){
   const verify=(input.config?.stepType||input.config?.type)==='rd.verify'&&!input.repair&&!input.review&&
     input.returnToReview==null&&!input.rerunOf&&q.kind==='general';
   if(local!==undefined&&(!verify||input.config.key!==10||!Array.isArray(local)||!local.length||
-      local.length+q.due.length>8||local.some(t=>!text(t?.title)||!text(t.pairedWith)||t.live!==true||
+      local.length+q.due.length>capacity||local.some(t=>!text(t?.title)||!text(t.pairedWith)||t.live!==true||
         !Number.isInteger(t.step)||t.step<=input.step))||
       paired.some(d=>!verify||!d.live||![12,14,22,23].includes(input.config.key)||d.pairedCheck.pairedWith!==d.id||
         d.pairedCheck.step!==input.step||!text(d.pairedCheck.title)))throw Error('本轮关联核验与测试岗位不一致');
@@ -237,7 +244,7 @@ export function qualityRules(input){
   const pairKeys=paired.map(d=>[d.id,titleDigest(d.title),titleDigest(d.pairedCheck.title)]);
   return {kind:q.kind,...(localKeys&&{localKeys}),...(paired.length&&{pairKeys}),...(reserved.length&&{reserved}),...(qa&&{repairTargets:qa.map(t=>t.step)}),...(design&&{design}),...(development&&{development}),
     targets:q.targets.map(({step,kind,remaining=8,integration})=>({step,kind,remaining,...(integration&&{integration})})),
-    due:q.due.map(({id,kind,canSplit,canTransfer,live})=>({id,kind,...(canSplit&&{canSplit}),
+    due:q.due.map(({id,kind,canSplit,canTransfer,live,repairRetest})=>({id,kind,...(repairRetest&&{repairRetest}),...(canSplit&&{canSplit}),
       ...(canTransfer&&{canTransfer}),...(live&&{live})}))};
 }
 
@@ -260,7 +267,10 @@ export function qualityIssue(manifest,rules,reference){
   if(!Object.hasOwn(manifest,'outcome'))return '交接问题时必须填写本轮 outcome';
   if(explicitBlock(manifest)&&!Object.hasOwn(manifest,'quality'))return;
   const fields=(o,keys)=>o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).every(k=>keys.includes(k));
-  if(!fields(q,['version','items','repairStep'])||q.version!==1||!Array.isArray(q.items)||q.items.length>8)
+  const extra=rules.due.filter(d=>d.repairRetest).length;
+  const additional=q?.repairStep!==undefined&&q?.items?.[0]?.id===undefined;
+  const capacity=8+extra+(additional?1:0);
+  if(capacity>10||!fields(q,['version','items','repairStep'])||q.version!==1||!Array.isArray(q.items)||q.items.length>capacity)
     return '请在清单顶层填 quality，version 为 1，items 最多 8 项，无问题填空数组';
   if(Object.hasOwn(q,'repairStep')){
     const defect=q.items[0];
@@ -306,6 +316,10 @@ export function qualityIssue(manifest,rules,reference){
     }
     if(closing!==Object.hasOwn(row,'verification')||closing&&row.verification!=='INTEGRATION')
       return label+'真实核验必须有本轮联调依据并声明 verification=INTEGRATION，模拟结果不能结案';
+    if(closing&&/仅(?:做|用|有|通过)?(?:模拟|离线|替身|本地)|未(?:能|做|经|进行|完成)?(?:真机|实测|验证|联调|实盘|接入|授权)|待(?:实测|联调|验证)|(?:真机|实际|实盘|联调|真实环境)(?:仍|尚)?(?:未|待)|模拟器|模拟数据|桩服务|未执行/u.test(row.evidence))
+      return label+'缺少真实观察，请保留到期项并报告受阻';
+    if(resolved&&assigned?.repairRetest&&row.evidence.trim().length<8)
+      return label+'缺陷复测需要填写本轮输入和实际观察';
     if((designed||implemented||closing)&&row.evidence.trim().length<8)return label+'请补充可追溯的设计依据或联调实际结果';
     const text=JSON.stringify(row);
     if(sensitive.test(text)||/ghp_\w{20}|github_pat_\w{20}/i.test(text))
@@ -342,7 +356,7 @@ export function qualityIssue(manifest,rules,reference){
       return label+'受阻只列 OPEN，等待本人决定只列 DECISION，均不可结案或延期';
   }
   if(outcome==='completed'&&pending.size)return '请逐项答复本轮 due，不能漏报或重复延期';
-  if(pending.size+q.items.length>8)return '本轮已有和新增问题合计最多 8 条，请合并同类项';
+  if(pending.size+q.items.length>capacity)return '本轮已有和新增问题合计最多 8 条，请合并同类项';
   if(q.items.length||rules.due.length){
     let body;
     try{body=JSON.parse(manifest.evidence);}catch{/* 普通核验依据可以是文本 */}
@@ -383,7 +397,8 @@ export function phaseFileIssue(manifest,rules,name,content){
         return '请用 实测「主项标题」环境｜实测观察；实测「关联标题」环境｜实测观察 分别记录。缺少真实依据请如实报告受阻';
     }
     const returning=manifest.quality.repairStep!==undefined&&item===manifest.quality.items[0];
-    if(!designed&&!closing&&!returning)continue;
+    const retest=item.status==='RESOLVED'&&rules.due.some(d=>d.id===item.id&&d.repairRetest);
+    if(!designed&&!closing&&!returning&&!retest)continue;
     if(!/\.(md|txt|json)$/u.test(name||'')||!content?.includes(item.evidence)||designed&&!content.includes(item.sample))
       return '请将核验依据 evidence 和设计演算 sample（如有）原文保存在首份 md、txt 或 json 交付文件中';
   }

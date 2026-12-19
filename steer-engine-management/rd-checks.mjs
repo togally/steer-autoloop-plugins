@@ -8,6 +8,7 @@ import {renumberGuide,renamedInputs,verifiedRenumber} from './rd-renumber.mjs';
 import {migrationGuide} from './rd-migrations.mjs';
 import {usage,routes} from './rd-interactions.mjs';
 import {checkBrowser,probeBrowser,maxHtml} from './rd-browser.mjs';
+import {verificationStep} from './rd-frontend.mjs';
 import {checkJava,javaCheckSeconds,probeJava,sourceDigest,withJavaSlot} from './rd-java.mjs';
 import {DeliveryError,git} from './development-github.mjs';
 import {prototypeRequired,htmlRequired,qualityRules} from './development-preflight.mjs';
@@ -95,12 +96,8 @@ async function select(scope){
     return {kind:'browser',staticView:true,review};
   }
   // 自测、用例设计、执行测试和联调回归可以复测检出的代码。文档验证即使带了代码仓也不启用。
-  const verify=role==='rd.verify'&&i.githubDelivery===true&&i.authorizedAction===false&&
-    !i.authorization&&!i.review&&!i.repair&&!i.rerunOf&&i.returnToReview==null&&!i.readOnly&&!scope.inquiry&&
-    !i.codeReview&&i.documentationDelivery==null&&i.codeDelivery==null&&
-    i.quality?.version===1&&!i.quality.documentScope&&i.quality.kind!=='browser'&&
-    (([10,11].includes(key)&&i.branchPolicy?.skill==='@role/steer-branch-management')||
-     ([12,14,22,23].includes(key)&&i.branchPolicy?.skill==='@role/steer-branch-integration'));
+  const verify=verificationStep(i)&&i.githubDelivery===true&&!scope.inquiry&&
+    i.quality?.version===1&&i.quality.kind!=='browser';
   if(!verify&&!(role==='rd.develop'&&[8,13].includes(key))&&!(role==='rd.review'&&key===32))return;
   let required=false;
   if(verify){
@@ -118,7 +115,7 @@ async function select(scope){
   }
   if(!repos.length)return;
   if(verify)return {kind:'java',repos,verify:true,required};
-  return {kind:'java',repos};
+  return {kind:'java',repos,codeReview:role==='rd.review'&&key===32};
 }
 
 function allowedHtml(name){
@@ -211,7 +208,9 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
   if(plan.deferred)job.rule.prompt+='\n隔离库占用不是测试失败。等待验收工具返回结果，不要重复派单或因排队交回。即使只提交评审报告，给出通过结论前也必须跑本轮原件。';
   job.rule.prompt+='\n'+prompt+' 在本轮工作区根目录串行运行。验收器在沙箱外隔离执行，不能凭本地 which 结果判断缺少工具。'+
     '不访问系统浏览器、Docker、本机凭据或外部环境。'+
-    (plan.verify?'复现实现缺陷请按本轮质量规则填 blocked 交回开发修复。':'实测报错请在本轮修正，仍有缺口才填 blocked。');
+    (plan.codeReview?'审查涉及 Java 的改动时，复测本轮原件。环境就绪不代表实测通过。已发起实测就要核对结果，'+
+      '失败时复现问题并通过 gate.blockers 退回责任岗位，或说明环境缺口。不得只交报告忽略失败。':
+      plan.verify?'复现实现缺陷请按本轮质量规则填 blocked 交回开发修复。':'实测报错请在本轮修正，仍有缺口才填 blocked。');
   if(scope.repairAgent)job.rule.prompt+='\n本轮请把验收当成开发的一部分。先列出全部可验证场景，实测失败后定位原因、改正、复测，最多三轮，'+
     '同样错误不原样重复。保留可用成果，未完成时在本轮清单中列出待核验文件。不能省略测试或自行通过审批。'+
     '必测项未完成或实测失败时，将 outcome 填 blocked 并交回本轮清单。漏测或缺少最终版本记录时说明“尚未完成实测”和待补项，'+
@@ -220,6 +219,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     (browser?coverage:'仅可在原有范围内修正代码和用例，迁移编号冲突先查明基线，不得改写已有迁移或动真实数据库。');
   await writeFile(join(scope.cwd,'.steer-verify.sh'),requestTool(token,browser,scope.repairAgent),{flag:'wx',mode:0o400});
   const evidence=new Map(),attempts=new Map(),failures=new Map();
+  const originalOnly=plan.verify||plan.codeReview;
   let count=0,inFlight=false,last;
   async function run(name,path){
     if(++count>(browser?24:maxRuns))return fail('本轮验收次数已用完，请保留未完成成果。');
@@ -302,7 +302,6 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     }
     const repo=plan.repos.find(r=>r.prefix===name);
     if(path.length||!repo||repo.dir!==join(scope.cwd,name)||await realpath(repo.dir)!==repo.dir)return fail(invalid);
-    if(plan.verify&&!failures.has(name))failures.set(name,{summary:'未取得完整实测结果。',missing:true});
     const result=await withJavaSlot(()=>drivers.checkJava(repo.dir,
       {signal:lifetime,...(repo.migrationBase?{migrationRepo:repo}:{})}),lifetime,javaQueueMs);
     // 未取得独占环境不算一次实测。保留之前的失败定位，不让占用变成一次伪造的成功。
@@ -311,7 +310,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
       if(!failures.has(name))failures.set(name,{summary:message(result),repairable:false});
       return result;
     }
-    if(plan.verify&&result.ok&&(!(result.files instanceof Map)||!sameInputs(scope,repo,[],{files:result.files}))){
+    if(originalOnly&&result.ok&&(!(result.files instanceof Map)||!sameInputs(scope,repo,[],{files:result.files}))){
       const summary='实测文件与本轮检出内容不一致，请复测原件。';
       failures.set(name,{summary,missing:true});
       return fail(summary);
@@ -336,6 +335,8 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
       const [id,name,...path]=raw.toString('utf8').split('\n');
       if(!/^[1-9][0-9]{0,9}$/.test(id)||!name||path.pop()!==''||path.length>107)return;
       evidence.delete(name);
+      if(originalOnly&&!failures.has(name)&&plan.repos.some(repo=>repo.prefix===name))
+        failures.set(name,{summary:'未取得完整实测结果。',missing:true});
       last=await run(name,path).catch(()=>fail(invalid));
       if(lifetime.aborted)return;
       await writeFile(join(scope.cwd,token+'.'+id+'.out'),(last.ok?'通过 ':last.code==='BUSY'?'未执行 ':'未通过 ')+message(last)+'\n',
@@ -405,8 +406,8 @@ export function validateChecks(scope,initial,blocked,allowRepair=false){
         continue;
       }
       if(!changed){
-        // 仅报告的审查也不能把推迟预检当成通过。已有明确阻断可先交回开发。
-        if(plan.deferred&&scope.input.config.key===32){
+        // 审查报告不覆盖已发起的实测。明确阻断可交回开发，未涉及的仓库不凭环境就绪写通过。
+        if(plan.codeReview&&(plan.deferred||record||failure)){
           let blockedReview=false;
           try{
             const gate=JSON.parse(initial.evidence)?.gate;

@@ -15,7 +15,8 @@ function group(names,dir){
   const values=new Map();
   for(const path of names){
     if(!path.startsWith(dir+'/'))continue;
-    const id=version(path.slice(dir.length+1));
+    // 同一迁移根下的子目录也共享版本空间，保留完整路径来区分不同脚本。
+    const id=version(path.slice(path.lastIndexOf('/')+1));
     if(!id)continue;
     if(!values.has(id))values.set(id,new Set());
     values.get(id).add(path);
@@ -121,6 +122,33 @@ export async function checkParallel(repo,signal,lookup=migrationPeers){
     throw new DeliveryError('未能复核并行任务的数据库迁移编号，未推送');
   }
   if(conflicts.size)throw new DeliveryError('并行任务已占用数据库迁移版本 V'+[...conflicts].slice(0,6).join('、V')+'，未推送');
+
+  // 测试后主线仍可能前进。只在新增迁移时随任务分支复读主线，按确切提交复用已核实的目录。
+  // 普通提交遇到无关更新可以继续。换号、冲突预览的核准绑定原基准，不能自动转给新版本。
+  let checked;
+  return async head=>{
+    signal?.throwIfAborted();
+    if(!/^[a-f0-9]{40}$/.test(head))throw new DeliveryError('未能核对主线迁移版本，未推送');
+    if(head===checked)return;
+    if(head!==repo.migrationBase&&(prior||repo.base||await git(repo,'diff','--name-only','-z',
+        '--no-renames','--diff-filter=D',repo.before,repo.after,'--',...locations)))
+      throw new DeliveryError('主线已更新，需按新基准复核迁移及合并许可，未推送');
+    let current;
+    try{
+      current=await baseline(head===repo.migrationBase?repo:{...repo,migrationBase:head,migrationFiles:undefined},signal);
+    }catch{
+      signal?.throwIfAborted();
+      throw new DeliveryError('未能核对主线迁移版本，未推送');
+    }
+    const occupied=new Set();
+    for(const dir of locations){
+      const main=group(current,dir);
+      for(const id of group(added,dir).keys())if(main.has(id))occupied.add(id);
+    }
+    if(occupied.size)throw new DeliveryError('主线已占用数据库迁移版本 V'+[...occupied].slice(0,6).join('、V')+
+      '，未推送。仅可为本任务尚未应用的草稿换号并重新实测');
+    checked=head;
+  };
 }
 
 // 提前告知真实基准的版本上界，不能把推荐当成版本预留，最终仍以隔离验收为准。

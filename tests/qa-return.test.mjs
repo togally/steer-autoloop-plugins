@@ -37,3 +37,26 @@ test('已排期的核验不占用剩余名额，也不能代替本轮到期项',
   assert.match(qualityGuide(input),/不得重复填/);
   assert.ok(qualityIssue({outcome:'completed',quality:{version:1,items:[]}},qualityRules(input)));
 });
+
+test('仓储盘点排满八个真实检查也能退回缺陷，原件和九个编号要分别复测',()=>{
+  const checks=Array.from({length:8},(_,i)=>({id:'stock'+i,title:'仓储检查'+i,action:'盘点实物',kind:'general',live:true}));
+  const input={...scope,config:{...scope.config,key:22},quality:{...scope.quality,due:checks}};
+  const rules=qualityRules(input);
+  assert.equal(qualityIssue(packet,rules),undefined);
+  assert.ok(qualityIssue({...packet,quality:{version:1,items:[defect]}},rules));
+  assert.ok(qualityIssue({...packet,quality:{...packet.quality,items:[defect,{...defect,title:'超出数量'}]}},rules));
+  checks.push({id:'fix',kind:'general',title:'修复复核',action:'补测双击',repairRetest:true});
+  const after=qualityRules(input);
+  const items=checks.map(({id,title,kind,live})=>({id,title,kind,status:'RESOLVED',
+    ...(live&&{verification:'INTEGRATION'}),evidence:live?'仓库逐台扫描后记录增加一次':'连续双击提交仅产生一笔单据'}));
+  const done={outcome:'completed',quality:{version:1,items},evidence:'盘点完成'};
+  assert.equal(qualityIssue(done,after),undefined);
+  assert.ok(phaseFileIssue(done,after,'check.txt',items[0].evidence));
+  assert.equal(phaseFileIssue(done,after,'check.txt',items.map(d=>d.evidence).join('\n')),undefined);
+  items[0].evidence='仅用模拟器验证，未实测';
+  assert.ok(qualityIssue(done,after));
+  items.shift();
+  assert.ok(qualityIssue(done,after));
+  checks[8].live=true;
+  assert.throws(()=>qualityRules(input));
+});

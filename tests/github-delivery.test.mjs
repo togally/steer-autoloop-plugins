@@ -6,7 +6,7 @@ import {mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import {join,dirname} from 'node:path';
 import {tmpdir} from 'node:os';
 import {isolate,prepareGithub,deliver} from '../steer-engine-management/development-work.mjs';
-import {preparationFailure,recoverRun} from '../steer-engine-management/worker-mqtt-bridge.mjs';
+import {deliverRun,preparationFailure,recoverRun} from '../steer-engine-management/worker-mqtt-bridge.mjs';
 import {BranchConflictError} from '../steer-engine-management/development-github.mjs';
 import {amendAgent} from '../steer-engine-management/agent-config.mjs';
 
@@ -15,6 +15,94 @@ test('Astra 新推理档位与旧模型隔离',()=>{
     implementation:'codex',maxActive:1,createIfMissing:true};
   assert.equal(amendAgent({agents:{}},patch).agents['steer-1'].effort,'persistent');
   assert.throws(()=>amendAgent({agents:{}},{...patch,model:'gpt-6.2-sol'}));
+});
+
+test('普通交付与返工逐次核对取消，新增 SQL 复读最新主线，不误拦无关变更',async t=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'steer-guard-')));
+  const saved=process.env.PATH,real=execFileSync('which',['git'],{encoding:'utf8'}).trim();
+  t.after(()=>{process.env.PATH=saved;rmSync(root,{recursive:true,force:true});});
+  const git=(...args)=>execFileSync(real,['-C',root,'-c','user.name=Test','-c','user.email=dev@example.org',...args],
+    {encoding:'utf8',stdio:'pipe'}).trim();
+  const repo={kind:'code',branch:'develop',path:'other/catalog'};
+  const bare=repo.path+'.git',pushes=join(root,'pushes'),offline=join(root,'offline');
+  git('init','-b',repo.branch,'seed');
+  writeFileSync(join(root,'seed','a.txt'),'seed');
+  git('-C','seed','add','.');
+  git('-C','seed','commit','-m','seed');
+  git('clone','--bare','seed',bare);
+  writeFileSync(join(root,'gh'),'#!/bin/sh\n[ "$4" = user ] && echo fixture\n',{mode:0o700});
+  writeFileSync(join(root,'git'),[
+    '#!/bin/sh','export GIT_ALLOW_PROTOCOL=file',
+    'case " $* " in *" push "*) if [ -f "'+offline+'" ]; then',
+    'echo push >> "'+pushes+'"; echo "Connection reset" >&2; exit 1; fi ;; esac',
+    'exec "'+real+'" -c "url.file://'+root+'/.insteadOf=https://github.com/" "$@"',''
+  ].join('\n'),{mode:0o700});
+  process.env.PATH=root+':'+saved;
+  const open=async checkBranchWrite=>{
+    const job={rule:{},context:{events:[{id:'steer-123'}]},development:{
+      task:randomUUID(),step:0,attempt:1,previous:[],githubDelivery:true,repositories:[repo],
+      branchPolicy:{skill:'@role/steer-branch-management',version:'1'},config:{type:'rd.develop',key:8}}};
+    const scope=await prepareGithub({...isolate(root,job),home:root,draftWorker:{checkBranchWrite}},job);
+    return scope;
+  };
+  const send=(scope,path,rpc)=>{
+    const name=scope.repos[0].prefix+'/'+path,content='select 1;\n';
+    mkdirSync(dirname(join(scope.cwd,name)),{recursive:true});
+    writeFileSync(join(scope.cwd,name),content);
+    const files=[{name,sha256:createHash('sha256').update(content).digest('hex')}];
+    writeFileSync(join(scope.cwd,scope.name),JSON.stringify({files,task:scope.task,event:scope.event,evidence:'已核对本次交付原文与测试'}));
+    return deliverRun(rpc,17,scope,{summary:'本轮核验已完成'},new AbortController().signal,new AbortController().signal);
+  };
+  await assert.rejects(open(()=>{throw Error('取消建分支');}),/取消建分支/);
+  assert.equal(git('-C',bare,'for-each-ref','refs/heads/steer/'),'');
+  for(const repair of [false,true]){
+    const scope=await open();
+    if(repair)scope.input.repair={deadline:Date.now()+60000};
+    writeFileSync(offline,'1');writeFileSync(pushes,'');
+    let calls=0;
+    const rpc={request:async packet=>{
+      assert.match(packet.path,/capacity=0&running=17&wait=0/);
+      return {status:200,payload:{cancel:++calls===3?[17]:[]}};
+    }};
+    await assert.rejects(send(scope,'service.ts',rpc),/已暂停交付/);
+    assert.equal(calls,3);
+    assert.equal(readFileSync(pushes,'utf8'),'push\n');
+    assert.equal(git('-C',bare,'rev-parse',scope.repos[0].ref),scope.repos[0].before);
+    rmSync(offline);
+  }
+  const dir='src/main/resources/db/migration/';
+  const advance=name=>{
+    mkdirSync(dirname(join(root,'seed',name)),{recursive:true});
+    writeFileSync(join(root,'seed',name),'update');
+    git('-C','seed','add','.');
+    git('-C','seed','commit','-m','parallel change');
+    git('-C','seed','push',join(root,bare),repo.branch);
+  };
+  const run=async conflict=>{
+    const scope=await open();
+    advance(conflict?dir+'V8__upstream.sql':'a.txt');
+    const reply=send(scope,dir+'sub/V0'+(conflict?8:9)+'_0__feature.sql',
+      {request:async()=>({status:200,payload:{cancel:[]}})});
+    if(conflict){
+      await assert.rejects(reply,/主线已占用数据库迁移版本 V8/);
+      assert.equal(git('-C',bare,'rev-parse',scope.repos[0].ref),scope.repos[0].before);
+    }else{
+      const proof=await reply;
+      assert.equal(git('-C',bare,'rev-parse',scope.repos[0].ref),JSON.parse(proof.output).github[0][1]);
+    }
+  };
+  await run(true);
+  await run(false);
+  // 远端在第一次写入时前进，断线后的第二次写入必须从最新基准重新判断。
+  const retry=await open();
+  writeFileSync(offline,'1');writeFileSync(pushes,'');
+  let requests=0;
+  await assert.rejects(send(retry,dir+'V10__feature.sql',{request:async()=>{
+    if(++requests===2)advance(dir+'sub/V10__parallel.sql');
+    return {status:200,payload:{cancel:[]}};
+  }}),/主线已占用数据库迁移版本 V10/);
+  assert.equal(readFileSync(pushes,'utf8'),'push\n');
+  assert.equal(git('-C',bare,'rev-parse',retry.repos[0].ref),retry.repos[0].before);
 });
 
 test('真实 Git 分仓交付、换机接续、空变更、冲突、未声明修改与失败恢复',async t=>{

@@ -67,12 +67,21 @@ export async function git(r, ...args) {
   }
 }
 
-export async function remote(r) {
-  const data = await git(r, 'ls-remote', '--refs', r.url, r.ref);
-  if (!data) return '';
-  const [hash, ref] = data.split('\t');
-  if (ref !== r.ref || !oid.test(hash)) throw new DeliveryError(r.path + ' · 远端分支异常');
-  return hash;
+export async function remote(r,checkBase) {
+  // 新增迁移时，随同原有的远端读回一起读取基准，网络重试也使用最新一对提交。
+  const baseRef='refs/heads/'+r.branch;
+  const names=checkBase?[r.ref,baseRef]:[r.ref];
+  const data=await git(r,'ls-remote','--refs',r.url,...names);
+  const tips=new Map();
+  for(const line of data.split('\n').filter(Boolean)){
+    const [hash,ref,...rest]=line.split('\t');
+    if(rest.length||!names.includes(ref)||!oid.test(hash)||tips.has(ref))throw new DeliveryError(r.path+' · 远端分支异常');
+    tips.set(ref,hash);
+  }
+  const head=tips.get(r.ref)||'';
+  // 上次推送已落地时只核对结果，不能把读回期间的主线变化误报成未推送。
+  if(checkBase&&head!==r.after&&head===r.remote)await checkBase(tips.get(baseRef));
+  return head;
 }
 
 // 本地讨论也用独立快照。Git 元数据留在沙箱外，不挂载原仓库或复用之前的开发工作树。
@@ -268,6 +277,7 @@ export async function checkout(scope) {
     }
     for (const r of scope.repos) {
       if(r.remote)continue;
+      await scope.draftWorker?.checkBranchWrite?.();
       await git(r,'push','--no-follow-tags','--force-with-lease='+r.ref+':',r.url,r.before+':'+r.ref);
       r.remote=r.before;
       await verify(r);
@@ -401,7 +411,9 @@ export async function documentRepository(scope,files,github){
 }
 
 export async function publish(scope,signal) {
-  const developer=scope.draftWorker&&scope.input.branchPolicy?.skill==='@role/steer-branch-management'&&
+  const policy=scope.input.branchPolicy?.skill;
+  const developer=scope.draftWorker&&(policy==='@role/steer-branch-management'||
+    scope.input.deliveryOnly&&policy==='@role/steer-delivery-recovery')&&
     [8,13].includes(scope.input.config.key);
   if(developer)return serialPublish(scope.repos,signal,()=>publishChecked(scope,signal,true));
   return publishChecked(scope,signal,false);
@@ -412,8 +424,9 @@ async function publishChecked(scope,signal,developer){
   if (active?.login!==scope.githubLogin || active.method!==scope.repos[0].method) {
     throw new DeliveryError('Worker GitHub 身份已变化，请检查本机登录');
   }
+  const migrationChecks=new Map();
   for (const r of scope.repos) {
-    if(developer)await checkParallel(r,signal||new AbortController().signal);
+    if(developer)migrationChecks.set(r,await checkParallel(r,signal||new AbortController().signal));
     if (r.base && await remote({...r,ref:r.baseRef})!==r.base) throw new DeliveryError(r.path+' · 集成时基准更新，请重新测试');
   }
   const proposal=draftRequest(scope.input);
@@ -424,12 +437,12 @@ async function publishChecked(scope,signal,developer){
   const completed=[];
   try {
     for (const r of scope.repos) {
-      if(!scope.input.repair)await scope.checkActive?.();
       try{
-        await pushWithReadback(r,remote,async repo=>{
-          // 每次网络重试也重新查询取消状态，不允许早先的授权快照代替当前状态。
-          if(scope.input.repair)await scope.checkActive?.();
+        await pushWithReadback(r,repo=>remote(repo,migrationChecks.get(repo)),async repo=>{
+          // 无改动、仅回读的仓库不轮询，普通写入和网络重试都必须重新核对。
+          await scope.checkActive?.();
           await checkPermit(scope,repo);
+          signal?.throwIfAborted();
           await git(repo,'push','--no-follow-tags',repo.url,repo.after+':'+repo.ref);
         },signal);
       }catch(error){
