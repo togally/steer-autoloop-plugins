@@ -254,7 +254,7 @@ function externalCheck(row){
 }
 
 // 沙箱预检和最终交付共用相同校验。实测结果只在最终交付时从 Worker 进程读取。
-export function qualityIssue(manifest,rules){
+export function qualityIssue(manifest,rules,reference){
   if(!rules)return;
   const {quality:q,outcome}=manifest;
   if(!Object.hasOwn(manifest,'outcome'))return '交接问题时必须填写本轮 outcome';
@@ -348,8 +348,8 @@ export function qualityIssue(manifest,rules){
     try{body=JSON.parse(manifest.evidence);}catch{/* 普通核验依据可以是文本 */}
     if(body?.implementation==='notApplicable')return '有待办或交接问题时不能声明本岗位不涉及';
   }
-  const note=JSON.stringify({evidence:manifest.evidence,quality:q});
-  if(note.length>7000||Buffer.byteLength(note)>15000)return '核验依据和问题记录过长，请压缩文字，保留交接和文件索引空间';
+  const note=JSON.stringify({evidence:reference||manifest.evidence,quality:q});
+  if(tooLarge(note))return '核验依据和问题记录过长，请压缩文字，保留交接和文件索引空间';
 }
 
 // 对照本轮首份已验摘要的文本。模型声明本身不能替代有据可查的实测记录。
@@ -389,7 +389,28 @@ export function phaseFileIssue(manifest,rules,name,content){
   }
 }
 
-function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,documentation,correction,codeReview,kickoff,canBlock,choices,quality,prototype,inquiry}){
+// 只有普通核验可以复用附件。关联自测要逐字核对原文，评审、开发或审批绝不能用引用代替。
+export function verifyText(input){
+  const type=input.config?.stepType||input.config?.type;
+  return type==='rd.verify'&&[10,11,12,14,22,23].includes(input.config.key)&&
+    input.githubDelivery===true&&!!input.handoff&&input.quality?.kind==='general'&&
+    !input.quality.pairedChecks&&!input.quality.due?.some(d=>d.pairedCheck)&&
+    !input.review&&!input.codeReview&&!input.codeDelivery&&!input.documentationDelivery&&!input.repair&&
+    !input.rerunOf&&input.returnToReview==null&&!input.authorization&&!input.authorizedAction&&!input.deliveryOnly;
+}
+
+// 预检先核对清单摘要，最终交付再对照真实字节和已校验的分片。只引用完全相同的普通文本。
+export function textReference(enabled,evidence,file){
+  if(!enabled||!file||!(/^[^/]+\.(txt|md)$/u.test(file.name))||typeof evidence!=='string'||
+      sensitive.test(evidence)||/^[\[{]/u.test(evidence.trimStart())||
+      createHash('sha256').update(evidence).digest('hex')!==file.sha256)return;
+  try{JSON.parse(evidence);return;}catch{/* 仅普通文本 */}
+  return '完整核验依据见本轮原件 '+file.name+'，SHA-256 '+file.sha256;
+}
+
+export const tooLarge=output=>output.length>7000||Buffer.byteLength(output)>15000;
+
+function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,documentation,correction,codeReview,kickoff,canBlock,choices,quality,prototype,inquiry,verify}){
 
   const cwd=realpathSync(process.cwd());
   function read(name,max){
@@ -405,7 +426,8 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
        manifest.evidence.trim().length<8)throw Error();
   }catch{return ['请核对结果 JSON、任务、事件、证据及 64 KiB 限制'];}
   const issues=manifestIssues(manifest.files,result,repos,handoff,documentation);
-  const qualityError=qualityIssue(manifest,quality);
+  const reference=textReference(verify,manifest.evidence,manifest.files?.[0]);
+  const qualityError=qualityIssue(manifest,quality,reference);
   if(qualityError)issues.push(qualityError);
   const blocked=canBlock&&explicitBlock(manifest);
   if(inquiry){
@@ -453,6 +475,16 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
     }
   }
   if(issues.length)return issues;
+  if(quality){
+    // 预留最终生成的交接、版本和分片索引。附加文件仍独立验签，不计入正文预算。
+    const files=manifest.files.slice(0,4).map(({name,sha256})=>({name,sha256}));
+    const preview={files,summary:manifest.summary,quality:manifest.quality,resolution:manifest.resolution,
+      evidence:reference||manifest.evidence};
+    const reserve=1150+repos.length*90;
+    if(tooLarge(JSON.stringify(preview)+' '.repeat(reserve)))
+      issues.push('回执过长。保留全部问题编号、实测结论和必要结构，长日志另存附件，精简摘要与重复说明。'+
+        (verify?'普通文本可将 evidence 与首份根目录 txt 完全对齐，包括末尾换行。':''));
+  }
   const general=quality&&manifest.quality?.items.some(row=>row.kind==='general'&&row.status==='RESOLVED');
   let bytes=0,hasEvidence=false,hasBody=false;
   for(const [index,entry] of manifest.files.entries()){
@@ -489,6 +521,7 @@ export function installPreflight({cwd,name,event,task,repos=[],input,readSet}){
   options.codeReview=input.codeReview===1;
   options.choices=restartChoices(input);
   options.quality=qualityRules(input);
+  options.verify=verifyText(input);
   if(readSet)options.inputs=readSet.index.map(row=>row.event);
   if(input.handoff&&((input.config?.key===51&&input.review?.mode==='revise')||
     (input.config?.key===50&&input.review?.mode==='verify'))){
@@ -500,5 +533,6 @@ export function installPreflight({cwd,name,event,task,repos=[],input,readSet}){
   writeFileSync(join(cwd,'.steer-check.mjs'),script,{mode:0o400,flag:'wx'});
   const check='结果 JSON 写好后在本轮工作区运行 node .steer-check.mjs。按提示在本轮修正文件格式、引用及摘要，再次预检。不得修改或交付预检工具，不得改名伪装不支持的文件。';
   if(options.inquiry)return check+'预检无法完成时说明缺口。';
+  if(options.verify)return check+'核验正文保存在首份根目录 txt，evidence 可与它完全同文，包含末尾换行。回执太长时由节点自动引用完整原件。预检无法完成时说明缺口。';
   return check+'差异和校验表等纯文本请用 .txt，保留原件。resolution.open 只列本轮诉求中的缺口，任何未解决项须对应待落实答复。历史状态和范围外的限制应完整保留在正文及依据。预检无法完成时说明缺口。';
 }

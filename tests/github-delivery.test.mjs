@@ -344,6 +344,7 @@ test('Java 多仓任务只装入所需规范，拒绝报告、旧文件和明确
     {encoding:'utf8',stdio:'pipe'}).trim();
   const seed=join(root,'seed');
   git('init','-b','main',seed);
+  writeFileSync(join(seed,'pom.xml'),'<project/>');
   writeFileSync(join(seed,'App.java'),'class App {}');
   git('-C',seed,'add','.');git('-C',seed,'commit','-m','before');
   const before=git('-C',seed,'rev-parse','HEAD');
@@ -380,6 +381,21 @@ test('Java 多仓任务只装入所需规范，拒绝报告、旧文件和明确
       const entry=job.rule.prompt.split('列入交付：').at(-1).split('\n')[0];
       assert.ok(entry.startsWith(scope.cwd+'/'));
       assert.equal(readFileSync(join(dirname(entry),'references/coding.md'),'utf8'),'coding');
+    }
+  }
+  for(const [patch,expected] of [[{},true],[{skill:''},false],[{javaStandards:false},false]]){
+    const job={rule:{},context:{events:[{id:'steer-98'}]},development:{task:randomUUID(),
+      branchPolicy:{skill:'@role/steer-branch-management',version:'1'},step:19,attempt:1,githubDelivery:true,
+      config:{type:'rd.role.qa',stepType:'rd.verify',key:10,skill:patch.skill??null},authorizedAction:false,
+      handoff:{version:'1'},previous:[],ledger:[],quality:{version:1,kind:'general',due:[],targets:[]},
+      repositories:[{kind:'code',path:'team/api',branch:'main'}],javaStandards:patch.javaStandards}};
+    const scope=await prepareGithub({...isolate(root,job),home:root},job);
+    assert.equal(!!scope.skillHash,expected);
+    if(expected){
+      const entry=job.rule.prompt.split('列入交付：').at(-1).split('\n')[0];
+      assert.equal(job.rule.skill,'java-development-standards');
+      assert.ok(entry.startsWith(scope.cwd+'/'));
+      assert.equal(readFileSync(join(dirname(entry),'references/testing-and-design.md'),'utf8'),'testing-and-design');
     }
   }
   const send=async (changes,implementation='implemented',preflight=0)=>{

@@ -70,6 +70,14 @@ grep -q '^通过 ' "$key.out"
 `;
 }
 
+// 只有同一派单、已校验的仓库和测试岗位具备 Java 实测能力时，才随工具加载节点规范。
+export async function javaTestGuide(scope){
+  const i=scope.input;
+  if((i.config.stepType||i.config.type)!=='rd.verify'||i.javaStandards===false||
+     i.config.skill!=null||i.effectiveSkill||i.skillAdvice)return false;
+  return (await select(scope))?.verify===true;
+}
+
 async function select(scope){
   const i=scope.input;
   if(!scope.repos?.length||!i.handoff||!i.githubDelivery||i.kickoff||i.migration||i.analysis||

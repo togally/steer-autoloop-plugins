@@ -141,3 +141,17 @@ test('主动使用后 Java 失败不能靠无代码清单蒙混，保留失败�
   validateChecks(scope,result,false);
   assert.equal(result.checks.passed,true);
 });
+
+test('节点仅为可实测 Java 的测试岗位提供规范，保留明确选择、排除文档和非 Java 项目',async t=>{
+  const {javaTestGuide}=await import('../steer-engine-management/rd-checks.mjs');
+  for(const key of [10,11,12,14,22,23]){
+    const {scope,repo,input}=await fixture(t,key);
+    assert.equal(await javaTestGuide(scope),true);
+    for(const patch of [{javaStandards:false},{effectiveSkill:'custom'},{config:{...input.config,skill:''}},
+      {authorization:true},{quality:{...input.quality,documentScope:true}},{deliveryOnly:'37'},
+      {quality:{...input.quality,due:[{}]}},{review:{mode:'verify'}},{repair:{}}])
+      assert.equal(await javaTestGuide({...scope,input:{...input,...patch}}),false);
+    await git(repo,'rm','--cached','pom.xml');
+    assert.equal(await javaTestGuide(scope),false);
+  }
+});

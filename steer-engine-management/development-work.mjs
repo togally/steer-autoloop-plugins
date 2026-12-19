@@ -4,10 +4,10 @@ import {configureRepair,prepareRepair} from './rd-repair.mjs';
 import {taskPrompt} from './development-guidance.mjs';
 import {confirmQuality,qualityGuide} from './rd-quality.mjs';
 import {referenceGuide} from './rd-reference.mjs';
-import {prepareChecks,validateChecks,markRepair,EnvironmentUnavailable} from './rd-checks.mjs';
+import {javaTestGuide,prepareChecks,validateChecks,markRepair,EnvironmentUnavailable} from './rd-checks.mjs';
 import {captureInputs,restoreWorkDraft,saveWorkDraft} from './rd-draft.mjs';
 import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
-import {permitted,sensitive,fileIssue,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
+import {verifyText,textReference,tooLarge,permitted,sensitive,fileIssue,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
   explicitBlock,missingSummary,prototypeRequired,htmlRequired,inquiryIssue,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
 import {git,prepareMigration,checkout,instructions,planPush,documentRepository,publish,DeliveryError,KICKOFF_POLICY} from './development-github.mjs';
@@ -52,17 +52,25 @@ function readSkill(base,skill){
 // 检出后由可信进程只检查代码仓已跟踪的文件名。显式关闭、指定手册及非 Java 项目不改变选择。
 async function selectJavaSkill(scope,job){
   const {input,baseDir}=scope;
-  if(!input.javaStandards||!input.githubDelivery||input.deliveryOnly||job.rule.skill||
-     input.config.skill!=null||![8,13,32].includes(input.config.key))return;
-  for(const repo of scope.repos){
-    if(repo.kind!=='code')continue;
-    const tracked=await git(repo,'ls-files','-z');
-    if(!tracked.split('\0').some(name=>/\.java$|(?:^|\/)pom\.xml$/i.test(name)))continue;
-    scope.skillHash=readSkill(baseDir,javaSkill);
-    scope.skillPath=join(baseDir,'.agents','skills',javaSkill);
-    job.rule.skill=javaSkill;
-    return;
+  if(!input.githubDelivery||input.deliveryOnly||job.rule.skill||input.config.skill!=null)return;
+  if(await javaTestGuide(scope)){
+    // 复用节点已安装的手册，不依赖测试任务另行指定开发角色，也不改动平台派单。
+    // 未安装可选规范的节点仍可执行原有非 Java 检查。显式要求或已有安装不完整则必须报错。
+    if(!input.javaStandards&&!existsSync(join(baseDir,'.agents','skills',javaSkill)))return;
+    scope.verifyJavaSkill=true;
+  }else{
+    if(!input.javaStandards||![8,13,32].includes(input.config.key))return;
+    let found=false;
+    for(const repo of scope.repos){
+      if(repo.kind!=='code')continue;
+      const tracked=await git(repo,'ls-files','-z');
+      if(tracked.split('\0').some(name=>/\.java$|(?:^|\/)pom\.xml$/i.test(name))){found=true;break;}
+    }
+    if(!found)return;
   }
+  scope.skillHash=readSkill(baseDir,javaSkill);
+  scope.skillPath=join(baseDir,'.agents','skills',javaSkill);
+  job.rule.skill=javaSkill;
 }
 
 // 只有平台冻结的显式授权才进入多仓交付。任务文字不能指定 Git 目标。
@@ -304,7 +312,15 @@ function receipt(scope,data,github){
     result.files=files.slice(0,github?4:16).map(({name,sha256})=>({name,sha256}));
     output=JSON.stringify(result);
   }
-  if(output.length>7000||Buffer.byteLength(output)>15000||sensitive.test(output))return;
+  if(transfer&&tooLarge(output)&&files[0]?.content===data.evidence){
+    // 分片保留原文，回执只去掉重复副本。核验状态、问题编号和基线均不能裁剪。
+    const ref=textReference(verifyText(scope.input),data.evidence,files[0]);
+    if(ref){
+      result.evidence=ref;
+      output=JSON.stringify(result);
+    }
+  }
+  if(tooLarge(output)||sensitive.test(output))return;
   return {event:scope.event,summary,hash:hash(output),output,transfer};
 }
 
@@ -354,7 +370,7 @@ export async function prepareGithub(scope,job) {
       if(error instanceof DeliveryError)throw new SkillUnavailable(error.message);
       throw new SkillUnavailable('无法读取 Skill 包，请核对文件与权限');
     }
-    if(job.rule.skill===javaSkill&&scope.input.javaStandards){
+    if(job.rule.skill===javaSkill&&(scope.input.javaStandards||scope.verifyJavaSkill)){
       for(const name of javaReferences){
         try{
           if(!file(join(local,'references',name+'.md'),512000).trim())throw Error();
