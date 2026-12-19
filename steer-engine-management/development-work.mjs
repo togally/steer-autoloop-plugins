@@ -5,7 +5,7 @@ import {referenceGuide} from './rd-reference.mjs';
 import {prepareChecks,validateChecks,markRepair,EnvironmentUnavailable} from './rd-checks.mjs';
 import {captureInputs,restoreWorkDraft,saveWorkDraft} from './rd-draft.mjs';
 import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
-import {permitted,sensitive,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
+import {permitted,sensitive,fileIssue,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
   explicitBlock,missingSummary,prototypeRequired,htmlRequired,inquiryIssue,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
 import {git,prepareMigration,checkout,instructions,planPush,documentRepository,publish,DeliveryError,KICKOFF_POLICY} from './development-github.mjs';
@@ -260,8 +260,9 @@ function snapshot(scope,summary,verify){
     if(issue)throw new DeliveryError(issue);
     if(entry.name.endsWith('.docx') && !validWord(bytes))throw new DeliveryError('Word 文档验证失败，请核对文档内容及 Worker Python 3 环境');
     size+=bytes.length;
-    if(size>12*1024*1024||hash(bytes)!==entry.sha256||sensitive.test(bytes.toString('utf8'))){
-      if(scope.repos)throw new DeliveryError('清单第 '+names.size+' 项'+(size>12*1024*1024?'累计超过 12 MiB':hash(bytes)!==entry.sha256?'摘要不符':'内容需核对')+'，未推送');
+    const unsafe=fileIssue(entry.name,bytes.toString('utf8'),names.size-1);
+    if(size>12*1024*1024||hash(bytes)!==entry.sha256||unsafe){
+      if(scope.repos)throw new DeliveryError((unsafe||'清单第 '+names.size+' 项'+(size>12*1024*1024?'累计超过 12 MiB':'摘要不符'))+'，未推送');
       return;
     }
     files.push({name:entry.name,sha256:entry.sha256,content:bytes.toString(binary?'base64':'utf8'),binary});
@@ -295,7 +296,7 @@ function receipt(scope,data,github){
   const {summary,files}=data;
   const result={...data,github,migration:scope.migration};
   let output=JSON.stringify(result),transfer;
-  if(output.length>6000||Buffer.byteLength(output)>13000||files.some(f=>f.binary)){
+  if(output.length>6000||Buffer.byteLength(output)>13000||files.some(f=>f.binary||sensitive.test(f.content))){
     transfer=pack(files);
     result.bundle={id:transfer.id,parts:transfer.parts,event:scope.event,count:files.length};
     result.files=files.slice(0,github?4:16).map(({name,sha256})=>({name,sha256}));

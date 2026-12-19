@@ -451,3 +451,39 @@ test('首条本人补充可以恢复没有历史意见的开发草稿',async t=>
   });
   assert.equal((await restoreWorkDraft(home,next)).restored,true);
 });
+
+test('Java 判空、动态标识和键前缀可以恢复，敏感字面量仍不保存，遗漏明确报告',async t=>{
+  const {home,round,put}=fixture(t);
+  const first=await round(),root=first.repos[0].dir;
+  const safe=['state, secret == null ? null : vault.lookup(secret)',
+    'var token = UUID.randomUUID().toString().replace("-", "");','String digest = vault.lookup("notice-token:" + token);'];
+  const blocked=['String secret = "dummy";','var token = "literal";',
+    'String secret = "example"; if (secret == null) return;',
+    'var token = UUID.randomUUID().toString(); String password = "stop";'];
+  for(const [i,body] of [...safe,...blocked].entries())put(root,'src/Class'+i+'.java',body);
+  const saved=await saveWorkDraft(home,first);
+  assert.equal(saved.count,safe.length);
+  assert.equal(saved.omitted,blocked.length);
+  const second=await round(2);
+  const result=await restoreWorkDraft(home,second);
+  assert.match(result.summary,/另有 4 个变动/);
+  for(const [i,body] of safe.entries())
+    assert.equal(readFileSync(join(second.repos[0].dir,'src/Class'+i+'.java'),'utf8'),body);
+  for(const i of blocked.keys())assert.equal(existsSync(join(second.repos[0].dir,'src/Class'+(safe.length+i)+'.java')),false);
+});
+
+test('仅客户端岗位接续项目描述，仍排除普通环境配置和包含敏感值的项目文件',async t=>{
+  const {home,round,put}=fixture(t);
+  const client=(_,i)=>{i.config.key=9;};
+  const first=await round(1,client);
+  put(first.repos[0].dir,'iPhone/project.yml','name: Example');
+  put(first.repos[0].dir,'iPhone/config.yml','name: Other');
+  put(first.repos[0].dir,'tools/project.yml','password: blocked');
+  assert.equal((await saveWorkDraft(home,first)).count,1);
+  const second=await round(2,client);
+  assert.equal((await restoreWorkDraft(home,second)).count,1);
+  assert.equal(readFileSync(join(second.repos[0].dir,'iPhone/project.yml'),'utf8'),'name: Example');
+  const other=await round(3);
+  put(other.repos[0].dir,'iPhone/project.yml','name: Example');
+  assert.equal((await saveWorkDraft(home,other)).saved,false);
+});

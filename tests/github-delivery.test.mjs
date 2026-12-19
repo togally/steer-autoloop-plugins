@@ -420,3 +420,32 @@ test('代码审查预检要求逐条指派开发岗位',async t=>{
   for(const invalid of [undefined,[8],[8,9,5]])assert.match(run(invalid).stderr,/ownerKeys/);
   assert.equal(run([8,9,9]).status,0);
 });
+
+test('预检和最终检查均定位到行，判空不误拦，也不回显敏感内容',async t=>{
+  const {spawnSync}=await import('node:child_process');
+  const {installPreflight,fileIssue}=await import('../steer-engine-management/development-preflight.mjs');
+  const cwd=realpathSync(mkdtempSync(join(tmpdir(),'steer-guard-')));
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+  const scope={cwd,task:randomUUID(),event:'87',input:{},name:'steer-result-3-7.json',
+    repos:[{kind:'code',prefix:'code/team/app'}]};
+  mkdirSync(join(cwd,'code/team/app'),{recursive:true});
+  installPreflight(scope);
+  const name='code/team/app/Inbox.java';
+  const run=body=>{
+    writeFileSync(join(cwd,name),body);
+    const files=[{name,sha256:createHash('sha256').update(body).digest('hex')}];
+    writeFileSync(join(cwd,scope.name),JSON.stringify({event:'87',task:scope.task,files,evidence:'已在隔离环境核对原代码'}));
+    return spawnSync(process.execPath,['.steer-check.mjs'],{cwd,encoding:'utf8'});
+  };
+  const java='int x = 0;\nString id = secret == null ? null : get(secret);';
+  assert.equal(run(java).status,0);
+  assert.ok(fileIssue('docs/team/spec/note.md',java,0));
+  for(const issue of ['String secret = "example";','password: example','apiKey=example','Bearer example']){
+    const body=java+'\n'+issue;
+    const local=run(body);
+    assert.equal(local.status,1);
+    assert.match(local.stderr,/清单第 1 项第 3 行/);
+    assert.doesNotMatch(local.stderr,/example|Inbox/);
+    await assert.rejects(deliver(scope,'交付',()=>assert.fail()),/清单第 1 项第 3 行.*未推送/);
+  }
+});

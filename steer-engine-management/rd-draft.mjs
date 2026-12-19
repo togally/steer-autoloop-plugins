@@ -5,7 +5,7 @@ import {lstat,mkdir,open,realpath} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {captureInputs as captureRound} from './branch-rounds.mjs';
 import {changedFiles,DeliveryError,git,validate} from './development-github.mjs';
-import {permitted} from './development-preflight.mjs';
+import {permitted,sourceForScan} from './development-preflight.mjs';
 
 const state=Symbol('local work draft');
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -127,13 +127,20 @@ function eligible(scope,name){
   if([3,53,54,58].includes(scope.input.config.key))
     return /\.(?:html|css)$/.test(file)||r.kind==='docs'&&/\.(?:md|txt)$/.test(file)||
       r.kind==='code'&&/\.(?:tsx?|jsx?|mjs|vue|scss)$/.test(file);
+  if(r.kind==='code'&&scope.input.config.key===9&&/(^|\/)project\.yml$/.test(file))return true;
   return r.kind==='code'&&/\.(?:java|tsx?|jsx?|mjs|swift|kt|kts|vue|scss|css|html|go|rs|py|rb|cpp|c|h|sql)$/.test(file);
 }
 
-function safeText(bytes){
+function safeText(bytes,name=''){
   if(!bytes.length||bytes.length>maxFile||bytes.includes(0))return false;
   const text=bytes.toString('utf8');
-  return Buffer.from(text).equals(bytes)&&!sensitive.test(text);
+  let scan=sourceForScan(name,text);
+  if(name.startsWith('code/')&&name.endsWith('.java')){
+    // 动态生成的随机标识和空的查找前缀没有包含实际令牌。仍扫描整份文件中的字面值。
+    scan=scan.replace(/\b((?:String|var)\s+token)\s*=\s*UUID\.randomUUID\(\)\.toString\(\)/g,'$1')
+      .replace(/("[A-Za-z0-9_-]*token):"\s*\+\s*token\b/g,'$1" + token');
+  }
+  return Buffer.from(text).equals(bytes)&&!sensitive.test(scan);
 }
 
 // 认证数据还包括本次来源事件和轮次。使用其他草稿、错配身份或修改密文都无法解密。
@@ -160,7 +167,7 @@ export async function saveWorkDraft(home,scope,preparing){
       if(!eligible(scope,name))continue;
       try{
         const bytes=await regular(join(scope.cwd,name),Math.min(maxFile,maxBytes-total));
-        if(!safeText(bytes)||scope.originalFiles?.get(name)===sha(bytes))continue;
+        if(!safeText(bytes,name)||scope.originalFiles?.get(name)===sha(bytes))continue;
         files.push([name,bytes.toString('base64')]);
         total+=bytes.length;
       }catch{/* 已删除的文件、链接或超限文件只留在原工作区，不生成删除指令。 */}
@@ -178,14 +185,15 @@ export async function saveWorkDraft(home,scope,preparing){
     const raw=Buffer.from(JSON.stringify(paths));
     const complete=paths.length<=12&&raw.length<=32768&&safeText(raw)&&
       paths.every(p=>files.some(([name])=>name===p.name));
-    const draft=paths.length&&complete?{files,paths}:files;
+    const omitted=names.length-files.length;
+    const draft=omitted||paths.length&&complete?{files,omitted,...(paths.length&&complete?{paths}:{})}:files;
     const body=Buffer.concat([cipher.update(JSON.stringify(draft)),cipher.final()]);
     preparing?.throwIfAborted();
     const handle=await open(pathFor(dir,event),'wx',0o600);
     try{await handle.writeFile(Buffer.concat([nonce,cipher.getAuthTag(),body]));}finally{await handle.close();}
     // 只有确实写入同一草稿的变更，才可作为后续自动返工的依据。摘要不进入任务回执。
     if(scope.repairAgent&&complete&&files.length===names.length)scope.savedFiles=new Map(files.map(([name,b64])=>[name,sha(Buffer.from(b64,'base64'))]));
-    return {saved:true,count:files.length,summary:'本机已保留 '+files.length+' 个未完成文件，未推送。'};
+    return {saved:true,count:files.length,omitted,summary:'本机已保留 '+files.length+' 个未完成文件，未推送。'};
   }catch{return skipped('本轮草稿未保存，请核对原工作区。');}
 }
 
@@ -198,7 +206,7 @@ async function preflight(scope,files){
     seen.add(name);
     const bytes=Buffer.from(data,'base64');
     total+=bytes.length;
-    if(total>maxBytes||!safeText(bytes))invalid();
+    if(total>maxBytes||!safeText(bytes,name))invalid();
     const path=join(scope.cwd,name);
     const info=await lstat(path).catch(e=>{if(e.code!=='ENOENT')throw e;});
     const original=scope.originalFiles?.get(name);
@@ -263,7 +271,7 @@ function draftOrigin(scope,source,attempt,token){
 export async function restoreWorkDraft(home,scope){
   const source=scope?.input?.workDraft?.resumeFrom;
   if(source===undefined)return skipped('');
-  let plan,paths;
+  let plan,paths,omitted;
   try{
     const {token,event,attempt}=prepared(home,scope);
     if(!eventId(source)||BigInt(source)>=BigInt(event)||attempt<2||
@@ -277,6 +285,8 @@ export async function restoreWorkDraft(home,scope){
     const draft=JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)),cipher.final()]));
     const files=Array.isArray(draft)?draft:draft.files;
     paths=draft.paths;
+    omitted=draft.omitted??0;
+    if(!Number.isSafeInteger(omitted)||omitted<0)invalid();
     await checkCheckout(scope,true);
     plan=await preflight(scope,files);
     if(paths&&(!scope.repairAgent||!Array.isArray(paths)||paths.length>12||!paths.every(p=>
@@ -307,5 +317,6 @@ export async function restoreWorkDraft(home,scope){
     });
   }
   return {restored:true,count:plan.length,summary:'已恢复本机 '+plan.length+' 个未完成文件，仍需核对并验证。'+
+    (omitted?'另有 '+omitted+' 个变动因文件类型、安全检查或容量限制未随草稿恢复。核对依赖和编译结果，补齐缺失的实现和测试，不得降低验收标准。':'')+
     (scope.input.workDraft.supplement?'按最新补充逐项复查原草稿，修正冲突，切勿把已恢复文件当作已经完成。':'')};
 }
