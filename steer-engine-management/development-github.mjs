@@ -160,7 +160,10 @@ export async function checkout(scope) {
       return [name,hash];
     }));
     r.remote=tips.get(r.ref)||'';
-    if(scope.repairAgent&&r.kind==='code')r.migrationBase=tips.get(baseRef);
+    // 迁移校验依赖本轮远端基准，与旧任务是否开通自动返工无关。仓库输入不能注入缓存。
+    delete r.migrationFiles;
+    delete r.migrationBase;
+    if(r.kind==='code'&&tips.has(baseRef))r.migrationBase=tips.get(baseRef);
     const pos=scope.repos.length;
     const pin=saved?.[pos];
     if (saved && (saved.length!==input.repositories.length || pin?.prefix!==prefix ||

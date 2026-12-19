@@ -3,6 +3,7 @@ import {createHash,randomBytes} from 'node:crypto';
 import {constants} from 'node:fs';
 import {lstat,open,realpath,unlink,writeFile} from 'node:fs/promises';
 import {join,relative} from 'node:path';
+import {migrationGuide} from './rd-migrations.mjs';
 import {usage,routes} from './rd-interactions.mjs';
 import {checkBrowser,probeBrowser,maxHtml} from './rd-browser.mjs';
 import {checkJava,javaCheckSeconds,probeJava,sourceDigest,withJavaSlot} from './rd-java.mjs';
@@ -145,6 +146,13 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
   const session=new AbortController();
   const lifetime=AbortSignal.any([session.signal,AbortSignal.timeout(taskLife),...(signal?[signal]:[])]);
   const token='.steer-verify-'+randomBytes(8).toString('hex');
+  if(!browser){
+    for(const repo of plan.repos){
+      const guide=await migrationGuide(repo,lifetime);
+      lifetime.throwIfAborted();
+      if(guide)job.rule.prompt+='\n'+repo.prefix+' '+guide;
+    }
+  }
   const prompt=browser?
     '浏览器已在隔离环境中启动。运行 sh .steer-verify.sh "docs/实际仓库/实际文件.html"（替换为工作区内的真实相对路径）。'+
     '基础检查只看首页与原生弹窗。先用 sh .steer-verify.sh --help 读用法。交付的每份 HTML 都需实测，修改后重测。'+
@@ -251,7 +259,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     const repo=plan.repos.find(r=>r.prefix===name);
     if(path.length||!repo||repo.dir!==join(scope.cwd,name)||await realpath(repo.dir)!==repo.dir)return fail(invalid);
     const result=await withJavaSlot(()=>drivers.checkJava(repo.dir,
-      {signal:lifetime,...(scope.repairAgent?{migrationRepo:repo}:{})}),lifetime,javaQueueMs);
+      {signal:lifetime,...(repo.migrationBase?{migrationRepo:repo}:{})}),lifetime,javaQueueMs);
     // 未取得独占环境不算一次实测。保留之前的失败定位，不让占用变成一次伪造的成功。
     if(result.code==='BUSY'){
       count--;
