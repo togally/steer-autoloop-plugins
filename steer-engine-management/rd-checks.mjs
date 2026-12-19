@@ -10,7 +10,7 @@ import {usage,routes} from './rd-interactions.mjs';
 import {checkBrowser,probeBrowser,maxHtml} from './rd-browser.mjs';
 import {checkJava,javaCheckSeconds,probeJava,sourceDigest,withJavaSlot} from './rd-java.mjs';
 import {DeliveryError,git} from './development-github.mjs';
-import {prototypeRequired,htmlRequired} from './development-preflight.mjs';
+import {prototypeRequired,htmlRequired,qualityRules} from './development-preflight.mjs';
 
 export class EnvironmentUnavailable extends DeliveryError {}
 const tools={checkBrowser,probeBrowser,checkJava,probeJava};
@@ -84,14 +84,31 @@ async function select(scope){
     const review=copy&&{name:relative(scope.cwd,copy.local),sha256:file.sha256};
     return {kind:'browser',staticView:true,review};
   }
-  if(!((role==='rd.develop'&&[8,13].includes(key))||(role==='rd.review'&&key===32)))return;
+  // 自测、用例设计、执行测试和联调回归可以复测检出的代码。文档验证即使带了代码仓也不启用。
+  const verify=role==='rd.verify'&&i.githubDelivery===true&&i.authorizedAction===false&&
+    !i.authorization&&!i.review&&!i.repair&&!i.rerunOf&&i.returnToReview==null&&!i.readOnly&&!scope.inquiry&&
+    !i.codeReview&&i.documentationDelivery==null&&i.codeDelivery==null&&
+    i.quality?.version===1&&!i.quality.documentScope&&i.quality.kind!=='browser'&&
+    (([10,11].includes(key)&&i.branchPolicy?.skill==='@role/steer-branch-management')||
+     ([12,14,22,23].includes(key)&&i.branchPolicy?.skill==='@role/steer-branch-integration'));
+  if(!verify&&!(role==='rd.develop'&&[8,13].includes(key))&&!(role==='rd.review'&&key===32))return;
+  let required=false;
+  if(verify){
+    // 沿用正式派单校验，缺失或不合规的到期项不能开启工具或被默认为可选。
+    try{
+      const rules=qualityRules(i);
+      required=rules.kind==='java'||rules.due.some(d=>d.kind==='java');
+    }catch{return;}
+  }
   const repos=[];
   for(const r of scope.repos){
     if(r.kind!=='code')continue;
     const tracked=(await git(r,'ls-files','-z')).split('\0');
     if(tracked.includes('pom.xml'))repos.push(r);
   }
-  if(repos.length)return {kind:'java',repos};
+  if(!repos.length)return;
+  if(verify)return {kind:'java',repos,verify:true,required};
+  return {kind:'java',repos};
 }
 
 function allowedHtml(name){
@@ -143,12 +160,15 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
   const plan=await select(scope);
   if(!plan)return;
   const browser=plan.kind==='browser';
-  const ready=await preflight(browser,drivers,signal,scope.adviserSignal);
-  if(!ready?.ok)throw new EnvironmentUnavailable('环境检查未通过。'+message(ready)+' 本轮未启动 AI。');
+  // 可选工具只在调用时占用隔离数据库。驱动每次执行都会检查离线依赖和连接。
+  if(!plan.verify||plan.required){
+    const ready=await preflight(browser,drivers,signal,scope.adviserSignal);
+    if(!ready?.ok)throw new EnvironmentUnavailable('环境检查未通过。'+message(ready)+' 本轮未启动 AI。');
+  }
   const session=new AbortController();
   const lifetime=AbortSignal.any([session.signal,AbortSignal.timeout(taskLife),...(signal?[signal]:[])]);
   const token='.steer-verify-'+randomBytes(8).toString('hex');
-  if(!browser){
+  if(!browser&&!plan.verify){
     for(const repo of plan.repos){
       const guide=await migrationGuide(repo,lifetime);
       const move=await renumberGuide(scope,repo);
@@ -167,11 +187,17 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     (plan.staticView?'管理台禁用脚本，原型首屏须有可见的静态内容。':'')+
     (plan.review?'本轮评审原型相对路径为 '+JSON.stringify(plan.review.name)+'。发现问题请按评审规则列入 blockers。':'')+
     '弹窗优先用 aria-controls 关联。需先进入页面或已有弹窗依赖业务按钮时，在路径后依次追加最多三个带引号的按钮无障碍名称（优先 aria-label），最后一个打开弹窗。不要把未测的业务动作称为通过。':
+    plan.verify?
+    (plan.required?'本轮要求 Java 实测，请依次验证以下仓库。':'涉及后端验证时可按需选用 Java 实测。')+
+    plan.repos.map(r=>'sh .steer-verify.sh "'+r.prefix+'"').join('、')+
+    '。使用 JDK 21、离线 Maven 和临时 PostgreSQL。只测本轮检出原件（含已合并的内容），不得修改源码或测试。'+
+    '逐个等待结果。未执行或失败不得写通过，离线测试不能替代真实联调、真机或实盘。':
     'JDK 21、离线 Maven 和独立 PostgreSQL 已就绪。在工作区执行 '+plan.repos.map(r=>'sh .steer-verify.sh "'+r.prefix+'"').join(' 或 ')+
     '，只传实际仓库相对目录。验收器忙时会自动排队，等待结束仍占用不扣次数。等待脚本给出结果，勿重复启动。'+
     '交付变更前每个改动的 Java 仓库都需通过，修改后请再测。';
   job.rule.prompt+='\n'+prompt+' 在本轮工作区根目录串行运行。验收器在沙箱外隔离执行，不能凭本地 which 结果判断缺少工具。'+
-    '不访问系统浏览器、Docker、本机凭据或外部环境。实测报错请在本轮修正，仍有缺口才填 blocked。';
+    '不访问系统浏览器、Docker、本机凭据或外部环境。'+
+    (plan.verify?'复现实现缺陷请按本轮质量规则填 blocked 交回开发修复。':'实测报错请在本轮修正，仍有缺口才填 blocked。');
   if(scope.repairAgent)job.rule.prompt+='\n本轮请把验收当成开发的一部分。先列出全部可验证场景，实测失败后定位原因、改正、复测，最多三轮，'+
     '同样错误不原样重复。保留可用成果，未完成时在本轮清单中列出待核验文件。不能省略测试或自行通过审批。'+
     '必测项未完成或实测失败时，将 outcome 填 blocked 并交回本轮清单。漏测或缺少最终版本记录时说明“尚未完成实测”和待补项，'+
@@ -262,6 +288,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     }
     const repo=plan.repos.find(r=>r.prefix===name);
     if(path.length||!repo||repo.dir!==join(scope.cwd,name)||await realpath(repo.dir)!==repo.dir)return fail(invalid);
+    if(plan.verify&&!failures.has(name))failures.set(name,{summary:'未取得完整实测结果。',missing:true});
     const result=await withJavaSlot(()=>drivers.checkJava(repo.dir,
       {signal:lifetime,...(repo.migrationBase?{migrationRepo:repo}:{})}),lifetime,javaQueueMs);
     // 未取得独占环境不算一次实测。保留之前的失败定位，不让占用变成一次伪造的成功。
@@ -269,6 +296,11 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
       count--;
       if(!failures.has(name))failures.set(name,{summary:message(result),repairable:false});
       return result;
+    }
+    if(plan.verify&&result.ok&&(!(result.files instanceof Map)||!sameInputs(scope,repo,[],{files:result.files}))){
+      const summary='实测文件与本轮检出内容不一致，请复测原件。';
+      failures.set(name,{summary,missing:true});
+      return fail(summary);
     }
     if(result.ok&&result.files instanceof Map){
       failures.delete(name);
@@ -350,8 +382,15 @@ export function validateChecks(scope,initial,blocked,allowRepair=false){
     for(const f of html)verify(f);
   }else{
     for(const r of plan.repos){
-      if(!initial.files.some(f=>f.name.startsWith(r.prefix+'/')&&scope.originalFiles?.get(f.name)!==f.sha256))continue;
+      const changed=initial.files.some(f=>f.name.startsWith(r.prefix+'/')&&scope.originalFiles?.get(f.name)!==f.sha256);
       const record=evidence.get(r.prefix),failure=failures?.get(r.prefix);
+      if(plan.verify){
+        // 验证岗位通常只交报告。已用的工具仍须校验原件，不能靠省略代码清单消除失败。
+        if(!plan.required&&!record&&!failure)continue;
+        requireProof(!changed&&sameInputs(scope,r,[],record),record,sameInputs(scope,r,[],failure)?failure:null);
+        continue;
+      }
+      if(!changed)continue;
       const valid=sameInputs(scope,r,initial.files,record);
       verifiedRenumber(r,valid&&!blocked);
       verifiedReconcile(r,valid&&!blocked);

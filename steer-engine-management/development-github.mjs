@@ -286,44 +286,12 @@ async function documentProof(r,base,pair){
     const relation=hash=>hash===head?'同一提交':parents.has(hash)?'已核实为截止提交的祖先':'祖先关系未知';
     evidence.push('上轮回执起点 '+pair[0]+'（'+relation(pair[0])+'），基准（'+relation(base)+'）。');
     if(r.tree)evidence.push('本次检出的是合并预览树 '+r.tree+'，尚无合并提交。');
-    const blobs=async hash=>{
-      const map=new Map();
-      for(const row of (await git(r,'ls-tree','-rz',hash)).split('\0')){
-        const file=/^100(?:644|755) blob ([0-9a-f]{40})\t([^\r\n]+)$/.exec(row);
-        if(file&&!file[2].includes('\uFFFD'))map.set(file[2],file[1]);
-      }
-      return map;
-    };
-    // 只解析固定到本仓提交的 blob 链接。路径仅用于比对 Git 树中的普通文件，不作命令参数。
-    const pattern='https://github[.]com/'+r.path.replaceAll('.','[.]')+'/blob/[0-9a-f]{40}/[^#?<>[:space:]()]+';
-    const matches=await git(r,'grep','-IhoE','-e',pattern,tree,'--');
-    const groups=new Map();
-    let unreadable=0;
-    for(const url of matches.split('\n').filter(Boolean)){
-      const [,hash,path]=/\/blob\/([a-f0-9]{40})\/(.+)$/.exec(url)||[];
-      if(!hash){unreadable++;continue;}
-      let decoded;
-      try{decoded=decodeURIComponent(path);}catch{unreadable++;continue;}
-      if(!groups.has(hash))groups.set(hash,new Set());
-      groups.get(hash).add(decoded);
-    }
-    if(unreadable)evidence.push('另有 '+unreadable+' 处引用无法解析。');
-    const files=groups.size?await blobs(tree):null;
-    let checked=0;
-    for(const [hash,paths] of groups){
-      if(!parents.has(hash)||checked>=8)continue;
-      const source=await blobs(hash);
-      const existing=[...paths].filter(path=>source.has(path));
-      const same=existing.filter(path=>source.get(path)===files.get(path));
-      evidence.push('本仓固定引用 '+hash+'（'+relation(hash)+'），去重 '+paths.size+' 个路径，原版普通文件 '+
-        existing.length+' 个，其中检出树同路径内容相同 '+same.length+' 个。');
-      checked++;
-    }
-    if(checked<groups.size)evidence.push('另有 '+(groups.size-checked)+' 个引用版本未核实。');
+    const {documentEvidence}=await import('./rd-document-proof.mjs');
+    evidence.push(...await documentEvidence(git,r,tree,parents,relation));
   }catch{
     evidence.push('历史或固定引用证据不全，未列项未知。');
   }
-  return evidence.join('')+'仅核对所列 Git 对象，正文、行号、归档摘要和实际访问须另验。';
+  return evidence.join('')+'仅核对上述 Git 对象与已列项目。正文含义、附件显示、网页访问及未核项须另验，不能用此摘要替代真实联调。';
 }
 
 export function instructions(scope) {
