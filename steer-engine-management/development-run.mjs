@@ -39,6 +39,17 @@ export function attachInput(home,worker,job){
   job.context.waiting=[];
 }
 
+// 接单后准备工作区期间中断，原生租约只会变为 unknown。没有启动回执也不能断言原进程已停。
+// 仅允许常规开发回到人工核对，保留原生记录，不重跑已授权的外部操作或自动修复。
+function missingLaunch(run,p){
+  const i=p.development,c=i.config;
+  return run.attempts===0&&run.session===null&&run.link===null&&run.last_result===null&&
+    c?.type===p.type&&(c.stepType||c.type)==='rd.develop'&&[8,9,24].includes(c.key)&&
+    i.handoff&&i.githubDelivery===true&&i.codeDelivery===1&&i.authorizedAction===false&&
+    i.branchPolicy?.skill==='@role/steer-branch-management'&&!i.authorization&&!i.deliveryOnly&&
+    !i.analysis&&!i.kickoff&&!i.alignment&&!i.migration&&!i.repair&&!i.readOnly;
+}
+
 export function readProgress(home,id,p){
   const db=new DatabaseSync(join(home,'hub.db'),{readOnly:true});
   try{
@@ -61,7 +72,7 @@ export function readProgress(home,id,p){
     const result={nativeEvent:p.nativeEvent,runId:String(run.id),worker,agent:run.agent,status:'RUNNING'};
     // 租约失联不代表进程停止。仅交回核对，不自动创建下一轮或覆盖已有成果。
     if(run.state==='unknown' && !run.finished_at && !p.stop && !run.cancel_at &&
-        [32,51].includes(p.development.config?.key)){
+        ([32,51].includes(p.development.config?.key)||missingLaunch(run,p))){
       try{
         lstatSync(join(home,'steer-node','development','proof-'+run.id+'.json'));
       }catch(error){

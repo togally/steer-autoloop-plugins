@@ -1,3 +1,4 @@
+import {verifiedReconcile} from './rd-reconcile.mjs';
 // 由 Worker 决定可用验收项。任务只能交文件，不能指定宿主命令、依赖、URL、镜像或容器参数。
 import {createHash,randomBytes} from 'node:crypto';
 import {constants} from 'node:fs';
@@ -353,6 +354,7 @@ export function validateChecks(scope,initial,blocked,allowRepair=false){
       const record=evidence.get(r.prefix),failure=failures?.get(r.prefix);
       const valid=sameInputs(scope,r,initial.files,record);
       verifiedRenumber(r,valid&&!blocked);
+      verifiedReconcile(r,valid&&!blocked);
       requireProof(valid,record,sameInputs(scope,r,initial.files,failure)?failure:null);
     }
   }

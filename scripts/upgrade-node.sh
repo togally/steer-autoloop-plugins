@@ -28,6 +28,28 @@ if ! mkdir "$lock" 2>/dev/null; then
   exit 1
 fi
 trap 'rmdir "$lock"' EXIT
+# 先锁住接单，再等正在进行的长轮询退出。检查准备标记必须早于 entry，避免刚落盘时漏查。
+if [[ "$role" != engine ]]; then
+  shopt -s nullglob
+  pid=""
+  if [[ -e "$home/up.pid" ]]; then
+    pid=$(cat "$home/up.pid")
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || { echo '不能确认 Worker 进程，已停止升级。' >&2; exit 1; }
+  fi
+  for ((n=0; n<=65; n++)); do
+    preparing=("$node_dir/worker-preparing/$pid"-*.json)
+    entries=("$home"/worker/runs/*/entry.json)
+    if (( ${#entries[@]} )); then
+      echo 'Worker 仍有任务执行，已停止升级。' >&2
+      exit 1
+    fi
+    (( ${#preparing[@]} )) || break
+    (( n < 65 )) || { echo 'Worker 正在准备派单，已停止升级。' >&2; exit 1; }
+    sleep 1
+  done
+  [[ "$pid" == "$(cat "$home/up.pid" 2>/dev/null || true)" ]] ||
+    { echo 'Worker 进程变更，已停止升级。' >&2; exit 1; }
+fi
 # 安装模式由已保存的 Worker 配置决定，终端中留存的安装变量不参与升级。
 unset STEER_WORKER_RUNTIME
 printf '升级 Steer 节点（%s）%s\n' "$role" "$home"

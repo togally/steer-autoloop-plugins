@@ -1,3 +1,4 @@
+import {preparationGate} from './worker-preparation.mjs';
 import {EnvironmentUnavailable} from './rd-checks.mjs';
 import {saveWorkDraft} from './rd-draft.mjs';
 import {discussionTopics,discussionHandler} from './live-discussion.mjs';
@@ -110,6 +111,7 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
   if (!connection) return;
   const worker = config.worker;
   const scopes = new Map();
+  const preparations=preparationGate(home);
   if (config.url !== 'http://127.0.0.1' || worker?.name !== connection.workerKey ||
       typeof worker.key !== 'string' || !TOKEN.test(worker.key) || !connection.clientId ||
       !connection.password || connection.username !== 'steer-managed-'+connection.clientId) {
@@ -241,47 +243,62 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     if(finishing&&active.savedWork&&packet.payload?.outcome==='cancelled'&&(await active.savedWork).saved){
       packet.payload.summary=withDraftNote(packet.payload.summary);
     }
-    const answer = await rpc.request(packet,{timeout,signal:cancel.signal});
-    if (cancel.signal.aborted) return;
-    if (answer?.type !== 'WORKER_RPC_RESULT' || !Number.isInteger(answer.status) ||
-        answer.status < 200 || answer.status > 599) return reply(res,503,{error:'Worker MQTT 通道未就绪'});
-    if (kind === 'work' && answer.status === 200) {
-      authenticated();
-      for(const id of answer.payload?.cancel||[])closeChecks(scopes.get(Number(id)));
-      isolateMailTriage(answer.payload?.job?.context);
-      const job=answer.payload?.job;
-      if(job?.development){
-        try{
-          await download(rpc,job,cancel.signal);
-          const {engineId,workerKey,clientId}=connection;
-          const scope=await prepareDevelopment(home,job,{engineId,workerKey,clientId},signal,
-            AbortSignal.any([signal,cancel.signal]));
-          if(cancel.signal.aborted){closeChecks(scope);return;}
-          if(job.development.deliveryOnly){
+    let poll;
+    try{
+      if(kind==='work')poll=preparations.begin(packet);
+      const answer = await rpc.request(packet,{timeout,signal:cancel.signal});
+      if (cancel.signal.aborted) return;
+      if (answer?.type !== 'WORKER_RPC_RESULT' || !Number.isInteger(answer.status) ||
+          answer.status < 200 || answer.status > 599) return reply(res,503,{error:'Worker MQTT 通道未就绪'});
+      if (kind === 'work' && answer.status === 200) {
+        authenticated();
+        for(const id of answer.payload?.cancel||[])closeChecks(scopes.get(Number(id)));
+        isolateMailTriage(answer.payload?.job?.context);
+        const job=answer.payload?.job;
+        if(job){
+          if(!poll)return reply(res,503,{error:'Worker 心跳不能领取任务'});
+          poll.claimed(job);
+        }else poll?.release();
+        if(job?.development){
+          try{
+            await download(rpc,job,cancel.signal);
+            const {engineId,workerKey,clientId}=connection;
+            const scope=await prepareDevelopment(home,job,{engineId,workerKey,clientId},signal,
+              AbortSignal.any([signal,cancel.signal]));
+            if(cancel.signal.aborted){closeChecks(scope);return;}
+            if(job.development.deliveryOnly){
+              answer.payload.job=null;
+              if(!await recoverRun(rpc,job,scope,AbortSignal.any([signal,cancel.signal])))
+                return reply(res,503,{error:'交付回执未确认，请核对原运行'});
+              poll.release();
+            }else{
+              closeChecks(scopes.get(job.run));
+              scope.token=job.token;
+              scopes.set(job.run,scope);
+            }
+          }catch(error){
+            const failure=runtimeEnvelope('POST','/v1/runs/'+job.run+'/result',
+              {token:job.token,payload:preparationFailure(job.development,error)});
+            const receipt=await rpc.request(failure.packet,{timeout:failure.timeout,signal:cancel.signal});
+            if(receipt?.status!==200)return reply(res,503,{error:'准备结果未确认，请核对原运行'});
+            poll.release();
             answer.payload.job=null;
-            if(!await recoverRun(rpc,job,scope,AbortSignal.any([signal,cancel.signal])))
-              return reply(res,503,{error:'交付回执未确认，请核对原运行'});
-          }else{
-            closeChecks(scopes.get(job.run));
-            scope.token=job.token;
-            scopes.set(job.run,scope);
           }
-        }catch(error){
-          const failure=runtimeEnvelope('POST','/v1/runs/'+job.run+'/result',
-            {token:job.token,payload:preparationFailure(job.development,error)});
-          await rpc.request(failure.packet,{timeout:failure.timeout,signal:cancel.signal});
-          answer.payload.job=null;
         }
+      }else if(kind==='run'&&req.url.endsWith('/result')&&answer.status===200){
+        scopes.delete(run);
+        preparations.settled(run,token);
       }
-    }else if(kind==='run'&&req.url.endsWith('/result')&&answer.status===200){
-      scopes.delete(run);
-    }
-    reply(res,answer.status,answer.payload);
+      reply(res,answer.status,answer.payload);
+    }catch{
+      if(!res.headersSent&&!res.destroyed)reply(res,503,{error:'Worker 领取状态未确认，请稍后重试'});
+    }finally{poll?.end();}
   });
   const stop = () => {
     clearInterval(probeTimer);
     server.close();
     server.closeAllConnections();
+    preparations.close();
     try {rmSync(descriptor,{force:true});} catch {}
   };
   try {

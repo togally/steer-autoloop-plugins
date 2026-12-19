@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createHash,createHmac,randomBytes,randomUUID} from 'node:crypto';
 import {execFile,execFileSync} from 'node:child_process';
 import {once} from 'node:events';
-import {cpSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {cpSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
@@ -74,6 +74,8 @@ try {
   const installer = new URL('../../steer-engine-management/install-worker-runtime.mjs',import.meta.url);
   const env = {...process.env,STEER_AUTOLOOP_APP_HOME:app};
   for (let count=0;count<2;count++) execFileSync(process.execPath,[installer.pathname],{env,stdio:'ignore'});
+  execFileSync(process.execPath,[installer.pathname],{env:{...env,AGENT_AUTOLOOP_HOME:workerHome,
+    STEER_WORKER_RUNTIME:'minimax'},stdio:'ignore'});
   const load = file=>import(pathToFileURL(join(app,file)).href);
   native = await load('host/runtime.ts');
   native.keepKeyHash('worker','worker-a',hash(keyA));
@@ -94,7 +96,19 @@ try {
     }
   };
   boundRuntime = bindWorkerRuntime({settings,send,signal:stop.signal});
-  const hub = workerMqttHub({home,native,handle:nativeHandle,settings,client:engineMqtt,send,signal:stop.signal,
+  let dropWork,slowWork=false;
+  const handle=async(request,identity)=>{
+    const response=await nativeHandle(request,identity);
+    if(new URL(request.url).searchParams.get('claim')==='worker-a-stable-claim'){
+      if(dropWork){
+        dropWork.abort();
+        dropWork=null;
+        await delay(100);
+      }else if(slowWork)await delay(31200);
+    }
+    return response;
+  };
+  const hub = workerMqttHub({home,native,handle,settings,client:engineMqtt,send,signal:stop.signal,
     log:error=>failures.push(error)});
   await engineMqtt.subscribeAsync(hub.subscription,{qos:1});
   engineMqtt.on('message',(topic,body,packet)=>hub.message(topic,body,packet));
@@ -217,10 +231,37 @@ try {
   assert.equal((await request('/v1/steer/worker-runtime')).revision,'9');
   await request('/v1/state',{status:404});
   native.execute('ingest',['fixture',{id:'mqtt-job',type:'fixture.test',subject:'fixture-application',summary:'测试'}]);
+  const lock=join(workerHome,'steer-node','upgrade.lock');
+  const pending=()=>readdirSync(join(workerHome,'steer-node','worker-preparing'));
+  mkdirSync(lock);
+  assert.equal((await request(workPath)).job,null);
+  assert.deepEqual(pending(),[]);
+  assert.equal(native.db.prepare('SELECT state FROM runs').get().state,'queued');
+  rmSync(lock,{recursive:true});
+  // 原生已派出，Worker 回环连接在响应前断开。只能同 claim 重领，同一时刻仅保留一份准备占用。
+  dropWork=new AbortController();
+  await assert.rejects(fetch(origin+workPath,{headers:{authorization:'Bearer '+keyA},signal:dropWork.signal}),
+    {name:'AbortError'});
+  await delay(200);
+  assert.equal(pending().length,1);
   const same = await request(workPath);
+  assert.equal(pending().length,1);
+  assert.equal(JSON.parse(readFileSync(join(workerHome,'steer-node','worker-preparing',pending()[0]))).run,same.job.run);
   await restartWorker();
-  const retransmitted = await request(workPath);
+  assert.deepEqual(pending(),[]);
+  // 可选长测模拟已持有其他任务时超过 31 秒的实际领取，必须由安装后的原生 Client 完成。
+  slowWork=process.env.STEER_TEST_LONG_CLAIM==='1';
+  const hubClient=(await load('protocol/client.ts')).hubClient(origin,keyA,true);
+  const before=Date.now();
+  const retransmitted = await hubClient.work({claim:'worker-a-stable-claim',wait:1,running:[],capacity:true});
+  if(slowWork){
+    assert.ok(Date.now()-before>=31200);
+    console.log('实际原生接单超过 31 秒后可完成，原生领取编号不变。');
+    slowWork=false;
+  }
   const {run,token} = retransmitted.job;
+  assert.equal(pending().length,1);
+  assert.notEqual(token,same.job.token);
   assert.deepEqual({...retransmitted.job,token:null},{...same.job,token:null});
   assert.equal(native.db.prepare('SELECT count(*) AS n FROM runs').get().n,1);
 
@@ -242,6 +283,7 @@ try {
   assert.equal((await b.request(guessed.packet)).status,401);
   await request('/v1/runs/'+run+'/started',{method:'POST',token,payload:{}});
   const completed = await request(path,{method:'POST',token,payload:done});
+  assert.deepEqual(pending(),[]);
   await restartWorker();
   assert.deepEqual(await request(path,{method:'POST',token,payload:done}),{...completed,duplicate:true});
   assert.equal(native.db.prepare('SELECT state FROM runs WHERE id=?').get(run).state,'done');

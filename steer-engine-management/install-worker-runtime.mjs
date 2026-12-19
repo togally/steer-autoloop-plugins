@@ -52,6 +52,12 @@ const mqttWorkerLaunch = `    const mqttSettings = (config as typeof config & { 
     const url = mqttBridge ? await mqttBridge.startWorkerMqttBridge({home:HOME, config, signal:stop.signal, log:say}) : config.url;
     const worker = createWorker({ hub: hubClient(url, key), name, capacity, unreachable, log: say });`;
 
+// 通过本机桥领取时，还要在返回前完成受管仓库的检出和核验。仅为有容量的这一条请求增加预算。
+const previousMqttLaunch = mqttWorkerLaunch;
+const budgetedLaunch = previousMqttLaunch.replace('hubClient(url, key)', 'hubClient(url, key, !!mqttBridge)');
+const clientSignature = 'export function hubClient(url: string, key: string) {';
+const workRequest = 'return call("GET", `/v1/work?${new URLSearchParams(query)}`, { timeout: wait + 30 });';
+
 function replace(content, anchor, replacement, file) {
   if (content.includes(replacement)) return content;
   const candidates = Array.isArray(anchor) ? anchor : [anchor];
@@ -166,12 +172,15 @@ if (settings.worker) {
       shellHook.replace('steerCodex','steerCodex || steerManagedCommand')],shellHook.replace('steerCodex','policy.direct')]);
   patch('host/up.ts',[
     'import path from "node:path";','import path from "node:path";\nimport { pathToFileURL } from "node:url";',
-  ],[watchAnchor,watchHook],[originalWorkerLaunch,mqttWorkerLaunch]);
+  ],[watchAnchor,watchHook],[[originalWorkerLaunch,previousMqttLaunch],budgetedLaunch]);
+  patch('protocol/client.ts',
+    [clientSignature,clientSignature.replace('key: string)', 'key: string, steerBridge = false)')],
+    [workRequest,workRequest.replace('wait + 30','wait + (steerBridge && capacity ? 120 : 30)')]);
 }
 if (!settings.hub && !settings.worker) throw new Error('Autoloop 实例没有引擎或 Worker');
 
 for (const name of ['worker-launch.cjs','codex-update.mjs','github-account.mjs','worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','minimax-cli.mjs','glm-cli.mjs','glm-provider.mjs','model-provider.mjs','directory-operations.mjs','workers.mjs',
-  'worker-mqtt-bridge.mjs','worker-mqtt-transport.mjs']) {
+  'worker-mqtt-bridge.mjs','worker-mqtt-transport.mjs','worker-preparation.mjs']) {
   const source = join(import.meta.dirname,name);
   const dest = join(home,'plugins','steer-engine-management',name);
   if (source !== dest) write(dest,readFileSync(source));
