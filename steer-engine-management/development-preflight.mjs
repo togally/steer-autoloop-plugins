@@ -87,6 +87,25 @@ export function kickoffIssue(manifest,outcome,choices){
     return 'restart 须填写 alignment.options 中的一个整数 index，从 0 开始';
 }
 
+// 只有原型定稿需要交回可打开的 HTML。纯答疑沿用隔离记录，不触发交付或验收。
+export function prototypeRequired(input){
+  return input.config?.key===54&&(input.config.stepType||input.config.type)==='rd.design'&&
+    !input.analysis&&!input.migration&&!input.kickoff&&!input.authorizedAction&&!input.alignment;
+}
+
+export const htmlRequired='请把定稿 .html 和所需资源列入本轮清单，未改动的原型也要列出并复测。';
+
+export function inquiryIssue(manifest,count){
+  if(manifest.files?.length!==1||manifest.files[0]?.name!=='steer-answer.txt')
+    return '只读答疑只列一份根目录 steer-answer.txt';
+  let body;
+  try{body=JSON.parse(manifest.evidence);}catch{return '请在 evidence 中填写逐项答复的 JSON 字符串';}
+  if(typeof body?.detail!=='string'||!body.detail.trim()||!Array.isArray(body.answers)||body.answers.length!==count||
+    body.answers.some((v,n)=>v?.id!==n+1||!['已答复','待落实','未采纳'].includes(v.status)||
+      typeof v.reply!=='string'||!v.reply.trim()||v.reply.length>600))
+    return '只读答疑须填写 detail 和按原编号逐项回答的 answers，不能标为已修改';
+}
+
 // 复用交接校验的约束。历史文档的状态与当前被要求完成的工作分开记录。
 export function resolutionIssue(manifest,count,feedback){
   const info=manifest.resolution;
@@ -229,7 +248,7 @@ export function phaseFileIssue(manifest,rules,name,content){
   }
 }
 
-function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,correction,codeReview,kickoff,canBlock,choices,quality}){
+function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,correction,codeReview,kickoff,canBlock,choices,quality,prototype,inquiry}){
 
   const cwd=realpathSync(process.cwd());
   function read(name,max){
@@ -248,6 +267,11 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
   const qualityError=qualityIssue(manifest,quality);
   if(qualityError)issues.push(qualityError);
   const blocked=canBlock&&explicitBlock(manifest);
+  if(inquiry){
+    const issue=inquiryIssue(manifest,inquiry);
+    if(issue)issues.push(issue);
+  }
+  if(prototype&&!blocked&&!issues.length&&!manifest.files.some(f=>f.name.endsWith('.html')))issues.push(htmlRequired);
   if(!blocked&&!issues.length&&codeDelivery){
     const issue=implementationIssue(manifest,repos,correction);
     if(issue)issues.push(issue);
@@ -311,6 +335,8 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
 export function installPreflight({cwd,name,event,task,repos=[],input,readSet}){
   const options={result:name,event,task,handoff:!!input.handoff,kickoff:input.kickoff===true,canBlock:canReportBlock(input),
     repos:repos.map(({kind,prefix})=>({kind,prefix}))};
+  options.prototype=prototypeRequired(input);
+  if(input.review?.userInquiry===true)options.inquiry=input.review.items.length;
   options.codeDelivery=input.codeDelivery===1;
   options.correction=Number.isInteger(input.returnToReview);
   options.codeReview=input.codeReview===1;

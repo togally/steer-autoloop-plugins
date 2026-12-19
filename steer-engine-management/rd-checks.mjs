@@ -8,6 +8,7 @@ import {usage,routes} from './rd-interactions.mjs';
 import {checkBrowser,probeBrowser,maxHtml} from './rd-browser.mjs';
 import {checkJava,probeJava,sourceDigest} from './rd-java.mjs';
 import {DeliveryError,git} from './development-github.mjs';
+import {prototypeRequired,htmlRequired} from './development-preflight.mjs';
 
 export class EnvironmentUnavailable extends DeliveryError {}
 const tools={checkBrowser,probeBrowser,checkJava,probeJava};
@@ -302,53 +303,52 @@ function sameInputs(scope,repo,files,proof){
 export function validateChecks(scope,initial,blocked,allowRepair=false){
   const check=scope.verification;
   if(!check)return;
-  const {plan,evidence}=check;
-  const results=[];
-  const requireProof=(valid,record)=>{
-    if(!valid){
-      if(blocked)return;
-      const last=check.last();
-      const tip=last&&!last.ok?message(last):'最终文件缺少对应的实测结果，请用节点验收工具验证最新内容。';
-      if(!allowRepair)throw new DeliveryError('实测未通过。'+tip);
-      // 交付前重算状态，交接记录、台账与仓库都保持未完成。模型的完成声明不能盖过实测。
-      initial.outcome='blocked';
-      initial.summary='实测未通过。'+tip;
-      initial.evidence=initial.summary;
-      blocked=true;
-      return;
-    }
-    results.push(record.summary);
+  const {plan,evidence,failures}=check;
+  const results=[],failed=[],missing=[];
+  // 业务未完成与实测结果分开。只使用最终交付字节对应的节点证据，不把模型的说明当作测试错误。
+  delete initial.checks;
+  const requireProof=(valid,record,failure)=>{
+    if(valid)results.push(record.summary);
+    else if(failure&&!failure.missing)failed.push(failure.summary);
+    else missing.push(failure?.summary||'最终文件缺少对应的实测结果，请用节点验收工具验证最新内容。');
   };
   if(plan.kind==='browser'){
+    const verify=({name,sha256})=>{
+      const record=evidence.get(name),failure=failures?.get(name);
+      requireProof(record?.hash===sha256,record,failure?.hash===sha256?failure:null);
+    };
     if(plan.review){
       let gate;
       try{gate=JSON.parse(initial.evidence)?.gate;}catch{/* 非结构化结论不能跳过实测 */}
       const findings=Array.isArray(gate?.blockers)&&gate.blockers.length>0;
-      if(!findings&&!gate?.question){
-        const record=evidence.get(plan.review.name);
-        requireProof(record?.hash===plan.review.sha256,record);
-      }
+      if(!findings&&!gate?.question)verify(plan.review);
     }
     for(const name of scope.requiredPaths?.keys()||[]){
       if(!initial.files.some(f=>f.name===name))requireProof(false);
     }
-    for(const f of initial.files.filter(f=>/\.html$/i.test(f.name))){
-      const record=evidence.get(f.name);
-      requireProof(record?.hash===f.sha256,record);
-    }
+    const html=initial.files.filter(f=>/\.html$/i.test(f.name));
+    if(!blocked&&prototypeRequired(scope.input)&&!html.length)missing.push(htmlRequired);
+    for(const f of html)verify(f);
   }else{
     for(const r of plan.repos){
       if(!initial.files.some(f=>f.name.startsWith(r.prefix+'/')&&scope.originalFiles?.get(f.name)!==f.sha256))continue;
-      const record=evidence.get(r.prefix);
-      requireProof(sameInputs(scope,r,initial.files,record),record);
+      const record=evidence.get(r.prefix),failure=failures?.get(r.prefix);
+      requireProof(sameInputs(scope,r,initial.files,record),record,sameInputs(scope,r,initial.files,failure)?failure:null);
     }
   }
-  if(results.length||blocked){
-    initial.checks={kind:plan.kind,passed:!blocked&&results.length>0,
-      summary:blocked?(check.last()?.ok===false?message(check.last()):String(initial.summary||'本轮尚未完成。').slice(0,300)):
-        results.length?[...new Set(results)].join(' ').slice(0,300):'本轮没有需要验证的变更。',
-      restored:!!scope.restored,saved:false};
+  const issue=failed.length||missing.length;
+  if(!issue&&!results.length)return;
+  const summary=[...new Set(failed.length?failed:missing.length?missing:results)].join(' ').slice(0,300);
+  if(issue&&!blocked){
+    const tip=(failed.length?'实测未通过。':'尚未完成实测。')+summary;
+    if(!allowRepair)throw new DeliveryError(tip);
+    // 交付前重算状态，交接记录、台账与仓库都保持未完成。模型的完成声明不能盖过实测。
+    initial.outcome='blocked';
+    initial.summary=tip;
+    initial.evidence=tip;
   }
+  initial.checks={kind:plan.kind,passed:!issue,summary,...(!failed.length&&missing.length&&{missing:true}),
+    restored:!!scope.restored,saved:false};
 }
 
 // 只有协调器实际加密保存的文件才有资格重新派工。未提交清单、过期结果和环境故障不能伪装成测试失败。
@@ -397,5 +397,7 @@ export function markRepair(scope,initial){
   const repairCode=pending.some(p=>p.failure&&!p.failure.missing)?'TEST_FAILED':'TEST_MISSING';
   // 不将文件名、草稿正文、工具参数或用户输入传出节点。症状相同的重复错误由平台升级处理。
   const fingerprint=sha(JSON.stringify([kind,repairCode,summary]));
-  Object.assign(initial.checks,{repairCode,fingerprint,summary});
+  Object.assign(initial.checks,{kind,passed:false,repairCode,fingerprint,summary});
+  if(repairCode==='TEST_MISSING')initial.checks.missing=true;
+  else delete initial.checks.missing;
 }

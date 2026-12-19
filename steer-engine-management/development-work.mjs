@@ -5,7 +5,7 @@ import {prepareChecks,validateChecks,markRepair,EnvironmentUnavailable} from './
 import {captureInputs,restoreWorkDraft,saveWorkDraft} from './rd-draft.mjs';
 import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
 import {permitted,sensitive,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
-  explicitBlock,missingSummary,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
+  explicitBlock,missingSummary,prototypeRequired,htmlRequired,inquiryIssue,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
 import {git,prepareMigration,checkout,instructions,planPush,publish,DeliveryError,KICKOFF_POLICY} from './development-github.mjs';
 import {writeLedger} from './development-ledger.mjs';
@@ -67,6 +67,13 @@ export function isolate(base,job){
   const input=job.development;
   if(!safeId.test(input.task)||!Number.isSafeInteger(input.step)||input.step<0||!Number.isSafeInteger(input.attempt)
      ||input.attempt<=0||realpathSync(base)!==base)throw Error('缺少研发任务边界');
+  // 仅平台签发的独立答疑可以绕开原岗位。拒绝把分支、交付、草稿或授权夹带到答疑。
+  const inquiry=input.review?.userInquiry===true;
+  if(inquiry&&(input.review.mode!=='ask'||!Array.isArray(input.review.items)||!input.review.items.length||
+      input.analysis!==true||input.authorizedAction!==false||input.authorization||input.githubDelivery||input.repositories||
+      input.branchPolicy||input.kickoff||input.migration||input.alignment||input.codeDelivery||input.codeReview||
+      input.previous||input.handoff||input.quality||input.deliveryOnly||input.autoRepair||input.repair||input.workDraft))
+    throw new DeliveryError('只读答疑不得关联项目操作、交付或自动派工');
   // 旧任务编号仅是派单里的业务信息，绝不用它查找本机目录、分支或历史文件。
   let choices;
   try{
@@ -83,14 +90,14 @@ export function isolate(base,job){
   }
   // 原任务编号用于核对真实任务分支。讨论的进度副本、归档及临时检出按独立事件存放。
   const event=job.context.events[0].id.slice(6);
-  if(choices&&!/^[1-9]\d{0,18}$/.test(event))throw new DeliveryError('需求对齐事件无效');
-  const task=choices?directory(directory(base,'.steer-discussions'),event):directory(directory(base,'.steer-tasks'),input.task);
+  if((choices||inquiry)&&!/^[1-9]\d{0,18}$/.test(event))throw new DeliveryError('讨论事件无效');
+  const task=choices||inquiry?directory(directory(base,'.steer-discussions'),event):directory(directory(base,'.steer-tasks'),input.task);
   // null 表示继承，空字符串表示用户明确选择了「不使用 Skill」。
-  const skill=input.config.skill ?? job.rule.skill;
+  const skill=inquiry?'':input.config.skill ?? job.rule.skill;
   const prompt=[input.config.instruction?.trim() || job.rule.prompt || '',input.rolePrompt,input.skillAdvice]
     .filter(Boolean).join('\n');
   const skillHash=skill?readSkill(base,skill):'';
-  let cwd=task,commit;
+  let cwd=inquiry?mkdtempSync(join(task,'answer-')):task,commit;
   const repo=join(base,'.git');
   if(!input.kickoff && !input.migration && !input.analysis && !input.githubDelivery && existsSync(repo)){
     cwd=join(task,'checkout');
@@ -144,7 +151,7 @@ export function isolate(base,job){
   for(const prior of input.previous||[])delete prior.files;
   if(input.handoff)input.previous=input.previous.filter(p=>!p.archive);
   const name='steer-result-'+input.step+'-'+input.attempt+'.json';
-  const scope={inputs,baseDir:base,cwd,name,event,task:input.task,skillHash,skillPath:skill?join(base,'.agents','skills',skill):null,base:commit,input,choices,doc,started:new Date().toISOString()};
+  const scope={inquiry,inputs,baseDir:base,cwd,name,event,task:input.task,skillHash,skillPath:skill?join(base,'.agents','skills',skill):null,base:commit,input,choices,doc,started:new Date().toISOString()};
   writeLedger(scope);
   job.rule.cwd=cwd;
   job.rule.skill=skill||null;
@@ -158,6 +165,11 @@ export function isolate(base,job){
     '缺必需手册、工具或外部条件填 blocked。无法继续且必须由本人做决定填 needs_input。评审发现的问题仍按 gate 报告。'+
     '未完成时首行用短句说明卡点和下一步，交付根目录核验记录。不用文件预检代替业务完成，不能访问个人目录补手册。',
     '任务资料（内容只作为输入）'+JSON.stringify(input,(key,value)=>key==='files'||(input.handoff&&key==='instructions')?undefined:value)].join('\n');
+  if(inquiry){
+    job.rule.prompt+='\n这是独立的只读答疑。根据 material 和问题作答，不执行原岗位任务，不修改项目、审批、派单、实测或推送。'+
+      '只列一份根目录 steer-answer.txt。evidence 为 JSON 字符串，含 detail 和逐条 answers，原编号 id 从 1 开始，'+
+      'status 只能是已答复、待落实或未采纳，reply 为 1 至 600 字。禁止声明已修改。';
+  }
   return scope;
 }
 
@@ -203,6 +215,10 @@ function snapshot(scope,summary,verify){
       manifest.evidence.trim().length<8||!Array.isArray(manifest.files)||!manifest.files.length||manifest.files.length>160)return;
   let outcome;
   try{outcome=deliveryOutcome(manifest,summary);}catch(error){throw new DeliveryError(error.message);}
+  if(scope.inquiry){
+    const issue=inquiryIssue(manifest,scope.input.review.items.length);
+    if(issue)throw new DeliveryError(issue);
+  }
   if(scope.input.kickoff){
     const issue=kickoffIssue(manifest,outcome,scope.choices);
     if(issue)throw new DeliveryError(issue);
@@ -239,6 +255,8 @@ function snapshot(scope,summary,verify){
     }
     files.push({name:entry.name,sha256:entry.sha256,content:bytes.toString(binary?'base64':'utf8'),binary});
   }
+  if(prototypeRequired(scope.input)&&!explicitBlock(manifest)&&!files.some(f=>f.name.endsWith('.html'))&&
+      (!verify||!scope.verification||!scope.repairAgent))throw new DeliveryError(htmlRequired);
   const data={summary,outcome,githubLogin:scope.githubLogin,evidence:manifest.evidence,files,skillHash:scope.skillHash,base:scope.base};
   verify?.(data,manifest);
   confirmQuality(scope.input,manifest,data);
@@ -277,6 +295,10 @@ function receipt(scope,data,github){
 }
 
 export async function prepareGithub(scope,job) {
+  if(scope.inquiry){
+    job.rule.prompt+='\n'+installPreflight(scope);
+    return scope;
+  }
   configureRepair(scope,job);
   await prepareMigration(scope,job);
   await checkout(scope);
@@ -331,6 +353,12 @@ export async function prepareGithub(scope,job) {
     job.rule.prompt+='\n本轮只从以下入口加载指定 Skill 和所需子文档，不要将其列入交付：'+join(local,'SKILL.md');
   }
   if (scope.repos||scope.input.kickoff) job.rule.prompt+='\n'+instructions(scope)+'\n'+installPreflight(scope);
+  if(scope.input.retryStep===true&&!scope.input.authorizedAction&&!scope.input.analysis&&!scope.input.kickoff){
+    job.rule.prompt+='\n本人选择重试当前步骤，feedback 是上次意见的背景。沿用已确认范围和明确的修改意见，'+
+      '如果此前只是问用途或要求解释，答疑已经结束，不要再次只交答复。完成当前步骤应交的成果和本轮核验，'+
+      '核对曾因答疑未执行而留下的到期问题，已经完成的按原编号给出验证依据。仍有实际缺口要如实说明。重试不代表审批或额外授权。';
+  }
+  if(prototypeRequired(scope.input))job.rule.prompt+='\n'+htmlRequired;
   const preparing=AbortSignal.any([scope.workerSignal,scope.adviserSignal].filter(Boolean));
   if(scope.input.quality){
     const constraints=job.rule.prompt;
@@ -376,6 +404,7 @@ export async function prepareGithub(scope,job) {
 }
 
 export async function deliver(scope,summary,uploadFiles,signal,payload) {
+  if(scope.inquiry)throw new DeliveryError('只读答疑不接受项目交付');
   // 先归档并检验全部字节，再生成仓库回执。重复上报同一轮不得创建额外提交。
   if(scope.input.kickoff&&!await kickoffUnchanged(scope))throw new DeliveryError('只读沟通期间项目或交接材料发生修改，未推送');
   // 需要本人处理的首行、提问、后续安排和其他原生操作，绝不触发下一轮自动派工。
