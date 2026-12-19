@@ -7,6 +7,21 @@ export const permitted=name=>typeof name==='string'&&/^[\p{L}\p{N}_-][\p{L}\p{N}
   !name.includes('..')&&!name.includes('/.')&&!name.includes('//');
 export const sensitive=/(?:Bearer\s+|PRIVATE KEY|(?:password|secret|api[_-]?key)\s*[=:]|\/Users\/|\/home\/|sk-[a-zA-Z0-9]{10})/i;
 
+// 只识别 Java 源码中没有值的判空表达式。文档、路径、赋值和同一行里的其他内容照常检查。
+export function sourceForScan(name,text){
+  if(!name.startsWith('code/')||!name.endsWith('.java'))return text;
+  return text.replace(/\b(password|secret|api_?key|token|authorization)[ \t]+==[ \t]+null(?=[ \t]*[?)&|;])/gi,'null');
+}
+
+// 不回显可疑内容。沙箱和最终送审使用相同规则，防止耗尽一轮后才知道第几项需要修正。
+export function fileIssue(name,text,index){
+  const scanned=sourceForScan(name,text);
+  const hit=sensitive.exec(scanned);
+  if(!hit)return '';
+  const line=scanned.slice(0,hit.index).split('\n').length;
+  return '清单第 '+(index+1)+' 项第 '+line+' 行含疑似凭据或私有路径，请核对并移除敏感内容后复验';
+}
+
 // 报错只标清单序号，不将未经核验的路径或内容写入工作台。
 export function manifestIssues(files,result,repos,handoff,documentation=false){
   if(!Array.isArray(files)||!files.length||files.length>160)return ['清单须包含 1 至 160 项'];
@@ -366,6 +381,8 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
   for(const [index,entry] of manifest.files.entries()){
     try{
       const body=read(entry.name,12*1024*1024-bytes);
+      const unsafe=fileIssue(entry.name,body.toString('utf8'),index);
+      if(unsafe)issues.push(unsafe);
       if(documentation&&index<4&&repos.some(r=>r.kind==='docs'&&entry.name.startsWith(r.prefix+'/')&&
          documentationFile(entry.name.slice(r.prefix.length+1)))&&documentationText(body.toString()))hasBody=true;
       if(general&&!hasEvidence)hasEvidence=!!body.toString().trim();
