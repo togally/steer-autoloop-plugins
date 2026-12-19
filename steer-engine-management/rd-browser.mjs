@@ -5,6 +5,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 
 const root='https://rd-check.invalid/';
 const source='https://rd-preview.invalid/page';
@@ -22,26 +23,85 @@ const contentPolicy="sandbox allow-scripts allow-forms; default-src 'none'; scri
   "img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; connect-src 'none'";
 const shellPolicy="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src "+source;
 const failure=summary=>({ok:false,summary});
+const launchBudget=12000;
 const cancelled='已取消浏览器检查。';
 const timeout='浏览器检查超时，请检查原型是否卡住。';
 const unavailable='未能启动隔离浏览器，请核对节点的 Chrome 或 Chromium 安装和沙箱权限。';
 const unsafe='已阻止原型访问外部资源、打开新窗口或跳转，请使用自包含的单页原型。';
 
-async function launch(chromium,home,signal) {
+// 只识别启动阶段的已知临时错误。Playwright 原始日志可能带参数、机器路径等，不向任务转发。
+function launchProblem(error){
+  const text=String(error?.message||'');
+  if(['EPERM','EACCES'].includes(error?.code)||/no usable sandbox|suid sandbox|without --no-sandbox|permission denied|operation not permitted/i.test(text))
+    return {summary:'节点无法在沙箱内启动浏览器，请检查浏览器执行权限和系统沙箱配置。'};
+  if(error?.code==='ENOENT'||/distribution .*not found|executable doesn't exist|executable not found/i.test(text))
+    return {summary:'未找到可用浏览器，请在节点安装 Chrome 或 Chromium。'};
+  if(error?.name==='TimeoutError'||error?.code==='ETIMEDOUT'||/timeout \d+\s*ms exceeded|timed out/i.test(text))
+    return {retry:true,summary:'隔离浏览器启动超时，请检查节点负载。'};
+  if(['EAGAIN','EBUSY','ETXTBSY','EINTR','EMFILE','ENFILE'].includes(error?.code)||
+    /resource temporarily unavailable|spawn .+ (EAGAIN|EBUSY|ETXTBSY|EMFILE|ENFILE)\b/i.test(text))
+    return {retry:true,summary:'节点资源暂时不足，请检查并发任务和进程限额。'};
+  return {summary:unavailable};
+}
+
+async function release({browser,home}={}){
+  await browser?.close().catch(()=>{});
+  if(home)await rm(home,{recursive:true,force:true,maxRetries:2}).catch(()=>{});
+}
+
+async function launch(chromium,signal) {
   const candidates=[{channel:'chrome'},...['/usr/bin/chromium','/usr/bin/chromium-browser',
     '/Applications/Chromium.app/Contents/MacOS/Chromium'].filter(path=>existsSync(path)).map(executablePath=>({executablePath}))];
-  for(const candidate of candidates){
-    if(signal?.aborted) return;
+  // 先尝试已安装的候选，再给第一个临时故障一次冷启动机会。所有候选共享预算。
+  const deadline=performance.now()+launchBudget;
+  let retry,problem;
+  while(candidates.length||retry){
+    if(signal?.aborted)return failure(cancelled);
+    const again=!candidates.length;
+    if(again)await delay(300,null,{signal});
+    const remaining=Math.floor(deadline-performance.now());
+    if(remaining<500)break;
+    const candidate=again?retry:candidates.shift();
+    const home=await mkdtemp(join(tmpdir(),'steer-rd-browser-'));
     try{
+      signal?.throwIfAborted();
       // 不使用现有用户目录、调试端口、代理凭据或项目内的依赖。沙箱失败不降级。
-      return await chromium.launch({...candidate,headless:true,chromiumSandbox:true,timeout:4500,
+      const browser=await chromium.launch({...candidate,headless:true,chromiumSandbox:true,timeout:Math.min(remaining,again?7000:4500),
         env:{HOME:home,TMPDIR:home,XDG_CONFIG_HOME:home,XDG_CACHE_HOME:home,PATH:'/usr/bin:/bin'},
         args:['--disable-extensions','--disable-sync','--disable-background-networking','--disable-component-update',
           '--disable-gpu','--disable-software-rasterizer','--no-pings','--disable-breakpad','--deny-permission-prompts',
           '--force-webrtc-ip-handling-policy=disable_non_proxied_udp','--host-resolver-rules=MAP * ~NOTFOUND',
           '--proxy-server=http://0.0.0.0:0','--proxy-bypass-list=<-loopback>','--js-flags=--max-old-space-size=96']});
-    }catch{ /* 仅尝试下一种本机安装 */ }
+      if(!browser)throw Error();
+      return {browser,home};
+    }catch(error){
+      await release({home});
+      if(signal?.aborted)return failure(cancelled);
+      const cause=launchProblem(error);
+      if(again)return failure('已自动重试一次。'+cause.summary);
+      if(cause.retry&&!retry)retry=candidate;
+      if(!problem?.retry)problem=cause;
+    }
   }
+  return failure(problem?.summary||unavailable);
+}
+
+// Playwright 的 launch 不支持 AbortSignal。取消和总时限立即生效，迟到的实例只关闭，不打开原型。
+async function startBrowser(chromium,signal){
+  const deadline=AbortSignal.timeout(launchBudget);
+  const stop=signal?AbortSignal.any([signal,deadline]):deadline;
+  let abort;
+  const interrupted=new Promise(resolve=>{
+    abort=()=>resolve(null);
+    stop.addEventListener('abort',abort,{once:true});
+  });
+  const startup=launch(chromium,stop);
+  try{
+    const opened=await Promise.race([startup,interrupted]);
+    if(opened)return opened;
+    startup.then(release,()=>{});
+    return failure(signal?.aborted?cancelled:'隔离浏览器启动超过总时限，请检查节点负载。');
+  }finally{stop.removeEventListener('abort',abort);}
 }
 
 // 在原型脚本之前安装。诊断不采集原型文字、外部地址或任何页面定义的异常。
@@ -255,12 +315,12 @@ export async function checkBrowser(html,{signal,playwright,path=[],staticView=fa
     }
   }
   if(!chromium?.launch) return failure('节点未安装可用的 Playwright Core，请先准备浏览器验收工具。');
-  let home,browser,timer,abort;
+  let opened,timer,abort;
   try{
-    home=await mkdtemp(join(tmpdir(),'steer-rd-browser-'));
-    browser=await launch(chromium,home,signal);
-    if(signal?.aborted) return failure(cancelled);
-    if(!browser) return failure(unavailable);
+    opened=await startBrowser(chromium,signal);
+    if(signal?.aborted)return failure(cancelled);
+    if(!opened.browser)return opened;
+    const {browser}=opened;
     const stop=new Promise(resolve=>{
       timer=setTimeout(()=>resolve(failure(timeout)),cases?65000:path.length?23000:10000);
       abort=()=>resolve(failure(cancelled));
@@ -300,8 +360,7 @@ export async function checkBrowser(html,{signal,playwright,path=[],staticView=fa
   finally{
     clearTimeout(timer);
     if(abort) signal?.removeEventListener('abort',abort);
-    await browser?.close().catch(()=>{});
-    if(home) await rm(home,{recursive:true,force:true}).catch(()=>{});
+    await release(opened);
   }
 }
 

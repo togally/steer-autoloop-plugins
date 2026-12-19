@@ -1,5 +1,6 @@
 import {configureRepair,prepareRepair} from './rd-repair.mjs';
 import {confirmQuality,qualityGuide} from './rd-quality.mjs';
+import {referenceGuide} from './rd-reference.mjs';
 import {prepareChecks,validateChecks,markRepair,EnvironmentUnavailable} from './rd-checks.mjs';
 import {captureInputs,restoreWorkDraft,saveWorkDraft} from './rd-draft.mjs';
 import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
@@ -330,15 +331,27 @@ export async function prepareGithub(scope,job) {
     job.rule.prompt+='\n本轮只从以下入口加载指定 Skill 和所需子文档，不要将其列入交付：'+join(local,'SKILL.md');
   }
   if (scope.repos||scope.input.kickoff) job.rule.prompt+='\n'+instructions(scope)+'\n'+installPreflight(scope);
-  if(scope.input.quality)job.rule.prompt+='\n'+qualityGuide(scope.input);
+  const preparing=AbortSignal.any([scope.workerSignal,scope.adviserSignal].filter(Boolean));
+  if(scope.input.quality){
+    const constraints=job.rule.prompt;
+    job.rule.prompt+='\n'+qualityGuide(scope.input);
+    if(scope.input.quality.design){
+      const reference=await referenceGuide(scope.input,{signal:preparing,constraints});
+      preparing.throwIfAborted();
+      if(reference)job.rule.prompt+='\n'+reference;
+    }
+  }
   if(scope.draftWorker){
     try{
       scope.verification=await prepareChecks(scope,job,{signal:scope.workerSignal});
     }catch(error){
       // 预检失败也会占用一个事件。经同样的来源检查后续存，避免连续预检切断重试链。
       if(error instanceof EnvironmentUnavailable&&scope.input.workDraft?.resumeFrom){
+        // 领取中断后同一事件可能再领，不能提前占用独占草稿文件。
+        preparing.throwIfAborted();
         await captureInputs(scope);
-        if((await restoreWorkDraft(scope.home,scope)).restored&&(await saveWorkDraft(scope.home,scope)).saved)
+        preparing.throwIfAborted();
+        if((await restoreWorkDraft(scope.home,scope)).restored&&(await saveWorkDraft(scope.home,scope,preparing)).saved)
           error.message+=' 已保留本轮草稿。';
       }
       throw error;

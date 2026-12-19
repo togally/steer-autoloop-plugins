@@ -3,6 +3,7 @@ import {createHash,randomBytes} from 'node:crypto';
 import {constants} from 'node:fs';
 import {lstat,open,realpath,unlink,writeFile} from 'node:fs/promises';
 import {join,relative} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import {usage,routes} from './rd-interactions.mjs';
 import {checkBrowser,probeBrowser,maxHtml} from './rd-browser.mjs';
 import {checkJava,probeJava,sourceDigest} from './rd-java.mjs';
@@ -111,11 +112,37 @@ function verifiedPath(path,result){
   });
 }
 
+// 领取连接关闭后不再启动预检。响应成功后连接同样会关闭，不能让它取消后续实际验收。
+async function preflight(browser,drivers,worker,request){
+  const budget=AbortSignal.timeout(browser?20000:35000);
+  const signal=AbortSignal.any([worker,request,budget].filter(Boolean));
+  const probe=browser?drivers.probeBrowser:drivers.probeJava;
+  let ready,abort;
+  const stopped=new Promise(resolve=>{
+    abort=()=>resolve(null);
+    signal.addEventListener('abort',abort,{once:true});
+  });
+  try{
+    for(const pause of [0,350,700]){
+      if(signal.aborted)break;
+      if(pause)await delay(pause,null,{signal});
+      if(signal.aborted)break;
+      // 工具收到中断后仍可能在清理独占资源，领取请求不用等清理完成。
+      ready=await Promise.race([probe({signal}),stopped]);
+      if(browser||ready?.code!=='BUSY')break;
+    }
+  }catch{ready=null;}
+  finally{signal.removeEventListener('abort',abort);}
+  if(signal.aborted)return fail(budget.aborted?'节点预检超时，请检查节点负载。':'本次环境检查已取消。');
+  if(!browser&&ready?.code==='BUSY')return fail('自动等待后，隔离数据库仍被其他验收占用。');
+  return ready;
+}
+
 export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
   const plan=await select(scope);
   if(!plan)return;
   const browser=plan.kind==='browser';
-  const ready=await (browser?drivers.probeBrowser:drivers.probeJava)({signal}).catch(()=>null);
+  const ready=await preflight(browser,drivers,signal,scope.adviserSignal);
   if(!ready?.ok)throw new EnvironmentUnavailable('环境检查未通过。'+message(ready)+' 本轮未启动 AI。');
   const session=new AbortController();
   const lifetime=AbortSignal.any([session.signal,AbortSignal.timeout(taskLife),...(signal?[signal]:[])]);

@@ -391,3 +391,18 @@ test('失败操作随草稿加密，漏跑、跨文件复测和删断言均不�
   verify();
   assert.equal(initial.checks.passed,true);
 });
+
+test('中断的预检不占用本事件草稿，下一次领取仍能写入并接续',async t=>{
+  const {home,round,put,relative}=fixture(t,true);
+  const first=await round();
+  put(first.repos[0].dir,relative,'<html>原草稿</html>');
+  const controller=new AbortController();
+  const cancelled=saveWorkDraft(home,first,controller.signal);
+  controller.abort();
+  assert.equal((await cancelled).saved,false);
+  put(first.repos[0].dir,relative,'<html>最新草稿</html>');
+  assert.ok((await saveWorkDraft(home,first)).saved);
+  const next=await round(2);
+  assert.ok((await restoreWorkDraft(home,next)).restored);
+  assert.equal(readFileSync(join(next.repos[0].dir,relative),'utf8'),'<html>最新草稿</html>');
+});
