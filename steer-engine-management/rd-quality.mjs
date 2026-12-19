@@ -6,6 +6,7 @@ import {hasGuidance} from './development-guidance.mjs';
 export function qualityGuide(input){
   if(!input.quality)return '';
   const phase=input.quality.design;
+  const development=input.quality.development;
   const live=input.quality.due.some(d=>d.live);
   const fallback=!hasGuidance(input,'report');
   return [
@@ -24,6 +25,11 @@ export function qualityGuide(input){
     '当前问题修复后仍需补测填 OPEN，outcome 填 blocked，保留成果和复现方法。只有必须本人决定才填 DECISION，outcome 填 needs_input。'+
       (fallback?'一次列全取舍和建议。':'')+
       'blocked 仅列 OPEN，needs_input 仅列 DECISION。未完成的 due 会保留，与新增项合计不超 8 条。实测失败按原验收工具和草稿流程接续。',
+    development&&'普通开发先做完本步代码和全部本地测试。阻塞时只报本步缺口，后续联调、实盘或真机验收勿重复报作本步 OPEN。'+
+      '已有 canTransfer=true 的 general 到期项在本步完成后沿用原 id，填 status=IMPLEMENTED，outcome=completed，step 选有名额的 integration=true 测试步骤。'+
+      '新发现的同类联调项用同一格式且不填 id。evidence 写清本轮清单中实际修改的实现文件名（含扩展名）与已补功能，'+
+      'sample 原文摘录开发 evidence JSON 中 detail 的本地测试方法及实际结果，各 8 至 160 字。suggestion 写后续真实验证方法和通过条件，无须另写报告。'+
+      '这只移交剩余实测，不能直接 RESOLVED。不得交出未做完的代码、失败的测试、需要本人决定的事项。缺实现、缺合法测试步骤或本步未通过时仍须如实受阻。',
     phase&&'技术资料核对。先查本项目的实际路由、接口定义、测试、手册与历史证据，比较版本，再对照节点提供的官方资料和已知样例。'+
       '缺少真实响应时，先构造最小合成样例并在本轮离线运行，覆盖正常和异常，说明依据、输入、预期、实际和未知项。'+
       '禁止用模拟结论证明真实能力。切勿申请或输出密钥、访问真实账户、扩大网络权限。已足以完成设计时，不因缺少真实账号或样本停止。',
@@ -46,6 +52,12 @@ export function confirmQuality(input,manifest,data){
   if(issue)throw new DeliveryError(issue);
   if(!manifest.quality)return;
   for(const item of manifest.quality.items){
+    if(item.status==='IMPLEMENTED'){
+      if(data.outcome!=='completed'||data.checks&&data.checks.passed!==true||
+          rules.kind==='java'&&(data.checks?.kind!=='java'||data.checks.passed!==true))
+        throw new DeliveryError('开发步骤须完成本轮代码交付并通过对应节点检查，不能转交失败的测试');
+      continue;
+    }
     if(item.status!=='RESOLVED')continue;
     if(item.kind==='general'){
       if(!data.files.some(f=>f.content.trim()))throw new DeliveryError('解决问题须提供本轮可核对的非空成果');

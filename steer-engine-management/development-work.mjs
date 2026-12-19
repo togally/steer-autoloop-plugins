@@ -8,7 +8,7 @@ import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
 import {permitted,sensitive,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
   explicitBlock,missingSummary,prototypeRequired,htmlRequired,inquiryIssue,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
-import {git,prepareMigration,checkout,instructions,planPush,publish,DeliveryError,KICKOFF_POLICY} from './development-github.mjs';
+import {git,prepareMigration,checkout,instructions,planPush,documentRepository,publish,DeliveryError,KICKOFF_POLICY} from './development-github.mjs';
 import {writeLedger} from './development-ledger.mjs';
 import {pack} from './development-bundle.mjs';
 // 研发任务只可使用已确认的规则目录，任务输入不能直接指定本机绝对路径。
@@ -68,6 +68,13 @@ export function isolate(base,job){
   const input=job.development;
   if(!safeId.test(input.task)||!Number.isSafeInteger(input.step)||input.step<0||!Number.isSafeInteger(input.attempt)
      ||input.attempt<=0||realpathSync(base)!==base)throw Error('缺少研发任务边界');
+  // 只有平台明确指定的 GitHub 开发单可用文档正文代替代码。模型输出、项目标题和历史意见都不参与判断。
+  if(input.documentationDelivery!=null&&(input.documentationDelivery!==1||input.codeDelivery!==1||
+      input.githubDelivery!==true||(input.config.stepType||input.config.type)!=='rd.develop'||
+      !input.repositories?.some(r=>r.kind==='docs')||input.kickoff||input.migration||input.analysis||
+      input.authorizedAction||input.authorization||input.codeReview||input.alignment||
+      input.branchPolicy?.skill==='@role/steer-branch-integration'))
+    throw new DeliveryError('文档开发须由平台明确指定开发岗位和文档仓库');
   // 仅平台签发的独立答疑可以绕开原岗位。拒绝把分支、交付、草稿或授权夹带到答疑。
   const inquiry=input.review?.userInquiry===true;
   if(inquiry&&(input.review.mode!=='ask'||!Array.isArray(input.review.items)||!input.review.items.length||
@@ -231,10 +238,11 @@ function snapshot(scope,summary,verify){
   if(scope.input.review&&canReportBlock(scope.input)&&explicitBlock(manifest)&&missingSummary(summary))
     throw new DeliveryError('未完成评审的最终回执须提供非空 summary');
   if(scope.repos){
-    const issues=manifestIssues(manifest.files,scope.name,scope.repos,!!scope.input.handoff);
+    const documentation=scope.input.documentationDelivery===1;
+    const issues=manifestIssues(manifest.files,scope.name,scope.repos,!!scope.input.handoff,documentation);
     if(issues.length)throw new DeliveryError(issues.slice(0,4).join('，')+'。请按交付规则修订并复核引用，未推送');
     if(scope.input.codeDelivery===1&&!(canReportBlock(scope.input)&&explicitBlock(manifest))){
-      const issue=implementationIssue(manifest,scope.repos,Number.isInteger(scope.input.returnToReview));
+      const issue=implementationIssue(manifest,scope.repos,Number.isInteger(scope.input.returnToReview),documentation);
       if(issue)throw new DeliveryError(issue);
       if(JSON.parse(manifest.evidence).implementation==='blocked'){
         throw new DeliveryError('开发受阻，未推送。'+String(summary).slice(0,200));
@@ -434,7 +442,9 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
   }
   const readOnly=scope.input.kickoff||unfinished;
   const github=readOnly?scope.repos?.map(r=>[r.before,r.before]):await planPush(scope,initial.files);
-  if(!readOnly&&scope.input.codeDelivery===1){
+  if(!readOnly&&scope.input.documentationDelivery===1){
+    initial.documentRepository=await documentRepository(scope,initial.files,github);
+  }else if(!readOnly&&scope.input.codeDelivery===1){
     // 不信任模型自报的提交或清单。只从本次制备完成的索引中查找有实际差异的实现文件。
     const completed=JSON.parse(initial.evidence).implementation==='implemented';
     for(const [i,repo] of scope.repos.entries()){
@@ -494,7 +504,7 @@ export function restoreDelivery(scope){
     manifest.outcome=read.outcome;
   }
   if(manifest.task!==task||manifest.event!==event||JSON.stringify(read.notes)!==JSON.stringify(manifest.handoff)||
-      manifestIssues(manifest.files,oldName,scope.repos,true).length)reject();
+      manifestIssues(manifest.files,oldName,scope.repos,true,input.documentationDelivery===1).length)reject();
   const archive=join(doc,event);
   const names=new Set(manifest.files.map(f=>f.name));
   function verifyTree(dir,prefix=''){

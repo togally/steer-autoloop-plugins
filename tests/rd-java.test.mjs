@@ -4,7 +4,7 @@ import {link,mkdir,mkdtemp,realpath,rm,symlink,writeFile} from 'node:fs/promises
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {checkJava,probeJava} from '../steer-engine-management/rd-java.mjs';
+import {buildFailure,checkJava,indexTestMethods,probeJava,withJavaSlot} from '../steer-engine-management/rd-java.mjs';
 
 async function fixture(t){
   const dir=await mkdtemp(join(await realpath(tmpdir()),'rd-java-test-'));
@@ -33,6 +33,62 @@ test('同一节点不并发执行，取消后释放独占锁',async t=>{
   assert.equal((await active).code,'CANCELLED');
   assert.equal((await probeJava({signal:ctrl.signal})).code,'CANCELLED');
   assert.equal((await checkJava(dir)).code,'NO_POM');
+});
+
+test('同进程按申请次序放行，已取消、已超时和超出队列上限的请求不会启动',async()=>{
+  const calls=[],worker=new AbortController(),cancel=new AbortController();
+  const {promise,resolve}=Promise.withResolvers();
+  const first=withJavaSlot(async()=>{calls.push(0);await promise;return {ok:true};},worker.signal,10);
+  const wait=(i,signal=worker.signal,ms=2000)=>withJavaSlot(async()=>{
+    calls.push(i);return {ok:true};
+  },signal,ms);
+  const second=wait(1),third=wait(2,cancel.signal),fourth=wait(3),expired=wait(4,worker.signal,10);
+  const extra=Array.from({length:12},(_,i)=>wait(5+i));
+  assert.equal((await wait(17)).code,'BUSY');
+  cancel.abort();
+  assert.equal((await third).code,'CANCELLED');
+  await new Promise(done=>setTimeout(done,40));
+  assert.equal((await expired).code,'BUSY');
+  assert.deepEqual(calls,[0]);
+  resolve();
+  assert.ok((await Promise.all([first,second,fourth,...extra])).every(r=>r.ok));
+  assert.deepEqual(calls,[0,1,3,...Array.from({length:12},(_,i)=>5+i)]);
+});
+
+test('跨进程竞争可中止，驱动异常后下一项仍能取得独占环境',async()=>{
+  const ctrl=new AbortController();
+  let calls=0;
+  const active=withJavaSlot(async()=>{
+    calls++;
+    setTimeout(()=>ctrl.abort(),10);
+    return {code:'BUSY'};
+  },ctrl.signal,1000);
+  assert.equal((await active).code,'CANCELLED');
+  assert.equal(calls,1);
+  const {signal}=new AbortController();
+  await assert.rejects(withJavaSlot(async()=>{throw new Error('工具中断');},signal,1000),/工具中断/);
+  assert.ok((await withJavaSlot(async()=>({ok:true}),signal,1000)).ok);
+});
+
+test('只返回源码可定位的失败方法，不透传参数、异常、可疑标识、日志伪造的方法或路径',()=>{
+  const methods=new Set();
+  const bytes=Buffer.from('void verifiesIsolation() {} void otherCase() {} void ghp_fixtureSecret() {}');
+  indexTestMethods(methods,'src/test/java/demo/IsolationTest.java',bytes);
+  indexTestMethods(methods,'src/main/java/demo/AnotherTest.java',bytes);
+  const stdout=[
+    '[ERROR] demo.IsolationTest.verifiesIsolation -- Time elapsed: 0.02 s <<< FAILURE!',
+    '[ERROR]   IsolationTest.verifiesIsolation:15 Could not resolve private fixture',
+    '[ERROR]   IsolationTest.otherCase(secret-private)[1] » /home/name/token',
+    '[ERROR]   AnotherTest.otherCase:99 password',
+    '[ERROR]   IsolationTest.notInSource:19 bad',
+    '[ERROR]   IsolationTest.ghp_fixtureSecret:20 token',
+    '[ERROR] Tests run: 114, Failures: 4, Errors: 2, Skipped: 5',
+  ].join('\n');
+  const result=buildFailure({code:44,stdout},methods);
+  assert.equal(result.code,'TEST');
+  assert.equal(result.summary,'Java 单元测试未通过，运行 114 项，失败 4 项，错误 2 项。请检查 IsolationTest.verifiesIsolation、IsolationTest.otherCase');
+  assert.doesNotMatch(buildFailure({code:44,stdout}).summary,/Isolation|token|fixture/);
+  assert.equal(buildFailure({code:44,stdout:'[ERROR] Tests run: 1, Failures: 0, Errors: 0'}).code,'MAVEN');
 });
 
 const integration={skip:process.env.STEER_RD_JAVA_INTEGRATION!=='1',timeout:150000};
@@ -106,6 +162,7 @@ test('真实 JDK + PostgreSQL 验收不污染宿主，构建失败不透传原�
   await writeFile(file,source.replace('Files.writeString','Assertions.fail("private fixture");\n        Files.writeString'));
   const failure=await checkJava(dir);
   assert.equal(failure.code,'TEST',failure.summary);
+  assert.match(failure.summary,/IsolationTest\.verifiesIsolation/);
   assert.doesNotMatch(JSON.stringify(failure),/private fixture/);
   assert.equal(failure.files,undefined);
   await writeFile(file,source.replace('@Test','@Test @org.junit.jupiter.api.Disabled'));

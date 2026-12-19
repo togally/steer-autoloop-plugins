@@ -20,12 +20,65 @@ const trustedCli=['/usr/local/bin/docker','/opt/homebrew/bin/docker','/usr/bin/d
 const common=['--pull=never','--rm','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges',
   '--log-driver=none','--ulimit','nofile=1024:1024','--entrypoint','/usr/bin/timeout'];
 const MiB=1024*1024;
+export const javaCheckSeconds=480;
 const failure=(code,summary)=>({ok:false,code,summary});
-const busy=failure('BUSY','有另一项 Java 验收正在运行，请稍后重试');
+const busy=failure('BUSY','隔离数据库仍被其他验收占用，本次未执行，不计入验收次数。');
+const cancelled=failure('CANCELLED','Java 验收已取消');
 const invalid=failure('SOURCE','请使用独立仓库目录并检查链接、特殊文件和源码大小');
 const missing=failure('CACHE','离线 Maven 依赖不全，请补齐节点的公共依赖缓存');
 const dockerFailure=failure('DOCKER','请检查本机 Docker 连接及已缓存的 Maven 3.9 / JDK 21 和 PostgreSQL 18 镜像');
 let running=false;
+
+// 本进程按先来先服务分配验收器。等待中的请求不复制代码、不启动容器。
+const waiting=new Set();
+let occupied=false;
+function acquire(signal){
+  if(signal.aborted||waiting.size>=16)return false;
+  if(!occupied){
+    occupied=true;
+    return true;
+  }
+  return new Promise(resolve=>{
+    const cancel=()=>{waiting.delete(grant);resolve(false);};
+    const grant=()=>{signal.removeEventListener('abort',cancel);resolve(true);};
+    waiting.add(grant);
+    signal.addEventListener('abort',cancel,{once:true});
+  });
+}
+
+// 排队与实测分开计时。其他进程仍靠同名容器互斥，绝不接入或回收对方的数据库。
+export async function withJavaSlot(runCheck,signal,waitMs){
+  const queue=AbortSignal.any([signal,AbortSignal.timeout(waitMs)]);
+  const stopped=()=>signal.aborted?cancelled:busy;
+  if(!await acquire(queue))return stopped();
+  try{
+    let pause=350;
+    while(!queue.aborted){
+      const result=await runCheck();
+      if(signal.aborted)return cancelled;
+      if(result?.code!=='BUSY')return result;
+      try{await delay(pause,null,{signal:queue});}catch{break;}
+      pause=Math.min(pause*2,3000);
+    }
+    return stopped();
+  }finally{
+    // 直到上一轮清理完毕才交给下一个任务，排队超时不会打断已启动的验收。
+    const next=waiting.values().next().value;
+    if(next){waiting.delete(next);next();}
+    else occupied=false;
+  }
+}
+
+// 日志来自不受信任的工程。只允许返回本轮源码中可核对的测试类和方法，不回传断言值、参数、路径或异常文本。
+export function indexTestMethods(methods,path,bytes){
+  const type=path.match(/(?:^|\/)src\/test\/java\/(?:[^/]+\/)*([A-Za-z][A-Za-z0-9_]{0,63})\.java$/)?.[1];
+  if(!type||bytes.length>MiB||methods.size>=8192)return;
+  for(const [,method] of bytes.toString('utf8').matchAll(/\bvoid\s+([a-zA-Z_][a-zA-Z0-9_]{0,79})\s*\(/g)){
+    const id=type+'.'+method;
+    if(!/(?:gh[pousr]_|github_pat_|xox[baprs]_|AKIA|ASIA|password|secret|credential|api_?key|[a-f0-9]{20}|[0-9]{12})/i.test(id))methods.add(id);
+    if(methods.size>=8192)break;
+  }
+}
 
 // 只打包普通文件。不挂载仓库、用户目录或 Docker 套接字，也不在宿主机执行仓库脚本。
 async function source(dir,scratch,signal){
@@ -33,7 +86,7 @@ async function source(dir,scratch,signal){
   const repo=resolve(dir);
   if([HOME,tools,scratch].some(path=>path===repo||path.startsWith(repo+'/'))) throw invalid;
   const root=join(scratch,'source');
-  const files=new Map();
+  const files=new Map(),methods=new Set();
   let bytes=0, entries=0, hasPom=false, platform=false, steer=false;
   async function visit(path,relative,depth){
     if(depth>40||await realpath(path)!==path) throw invalid;
@@ -62,6 +115,7 @@ async function source(dir,scratch,signal){
           steer=data.includes('<artifactId>steer</artifactId>');
         }
         if(name==='platform/pom.xml') platform=true;
+        indexTestMethods(methods,name,data);
         await writeFile(join(root,name),data,{mode:0o600,flag:'wx'});
         files.set(name,createHash('sha256').update(data).digest('hex'));
       }finally{await file.close();}
@@ -71,7 +125,7 @@ async function source(dir,scratch,signal){
   if(!hasPom) throw failure('NO_POM','仓库根目录缺少 pom.xml，无法运行 Maven 验收');
   const {stdout}=await run('/usr/bin/tar',['-cf','-','-C',root,'.'],
     {env,cwd:'/',signal,timeout:20000,maxBuffer:128*MiB,encoding:'buffer'});
-  return {archive:stdout,files,steer:platform&&steer};
+  return {archive:stdout,files,methods,steer:platform&&steer};
 }
 
 // 仅读取本机上下文的 Unix 套接字。执行容器时使用空的 CLI 配置，防止自动注入宿主代理和仓库凭据。
@@ -158,8 +212,27 @@ function report(output){
   return {ok:true,code:'PASSED',tests,skipped,summary:'Java 21 离线测试通过 '+(tests-skipped)+' 项，跳过 '+skipped+' 项，使用临时 PostgreSQL'};
 }
 
-function buildFailure(error){
+function failedCases(log,methods){
+  const found=new Set();
+  for(const line of log.split('\n')){
+    // Surefire 的单例失败行和末尾的汇总行。参数化用例只保留方法名。
+    const match=line.match(/^\[ERROR\] +(?:[A-Za-z_]\w*\.)*([A-Za-z]\w{0,63})(?:\$\w+)*\.([a-zA-Z_]\w{0,79})(?=:\d|\(|\[| +(?:»|-- Time elapsed:))/);
+    if(!match)continue;
+    const id=match[1]+'.'+match[2];
+    if(!methods.has(id))continue;
+    if(found.size>=4||[...found,id].join('、').length>220)break;
+    found.add(id);
+  }
+  return found.size?'。请检查 '+[...found].join('、'):'';
+}
+
+export function buildFailure(error,methods=new Set()){
   const log=String(error.stdout||'');
+  if(error.code===44){
+    const failed=[...log.matchAll(/^(?:\[(?:ERROR|INFO|WARN)\] +)?Tests run: (\d{1,7}), Failures: (\d{1,7}), Errors: (\d{1,7})/gm)].at(-1);
+    if(failed&&(+failed[2]||+failed[3]))return failure('TEST','Java 单元测试未通过，运行 '+failed[1]+' 项，失败 '+
+      failed[2]+' 项，错误 '+failed[3]+' 项'+failedCases(log,methods));
+  }
   if(error.code===40||/offline mode|has not been downloaded|Could not resolve|Unresolvable|Non-resolvable/i.test(log)) return missing;
   if(error.code===41) return failure('JDK','JDK 21 编译器或 Maven 3.9 不可用');
   if(error.code===42) return failure('DATABASE','临时 PostgreSQL 未通过 JDBC 连接检查');
@@ -168,8 +241,6 @@ function buildFailure(error){
   if(error.code===44){
     const where=log.match(/\.java:\[(\d{1,7}),(\d{1,6})\]/);
     if(where) return failure('COMPILE','Java 编译失败，请核对编译错误所在的第 '+where[1]+' 行、第 '+where[2]+' 列');
-    const failed=[...log.matchAll(/Tests run: (\d{1,7}), Failures: (\d{1,7}), Errors: (\d{1,7})/g)].at(-1);
-    if(failed) return failure('TEST','Java 单元测试未通过，运行 '+failed[1]+' 项，失败 '+failed[2]+' 项，错误 '+failed[3]+' 项');
     return failure('MAVEN','Maven 离线构建失败，请核对项目配置与测试代码');
   }
   if(error.code===137) return failure('LIMIT','Java 验收超出时间或内存限制');
@@ -197,7 +268,7 @@ export function sourceDigest(files){
 async function check(dir,signal,probe,migrationRepo){
   if(running) return busy;
   if(signal!=null&&!(signal instanceof AbortSignal)) return invalid;
-  const lifetime=probe?35:480;
+  const lifetime=probe?35:javaCheckSeconds;
   const timeout=AbortSignal.timeout(lifetime*1000);
   const stop=signal?AbortSignal.any([signal,timeout]):timeout;
   const label='org.steer.java='+randomUUID();
@@ -232,7 +303,12 @@ async function check(dir,signal,probe,migrationRepo){
     const pg=await docker([...commonRun,'--detach','--name','steer-rd-java-isolated-db','--network','none',
       '--user','999:999','--cpus=1','--memory=768m','--memory-swap=768m','--pids-limit=160',
       '--tmpfs','/var/lib/postgresql:rw,nosuid,nodev,noexec,uid=999,gid=999,mode=0700,size=384m',
-      '--tmpfs','/tmp:rw,nosuid,nodev,noexec,uid=999,gid=999,mode=0700,size=32m',ids[0],...ttl,database]);
+      '--tmpfs','/tmp:rw,nosuid,nodev,noexec,uid=999,gid=999,mode=0700,size=32m',ids[0],...ttl,database])
+      .catch(error=>{
+        // 只有争用数据库容器名才算排队，项目自身的构建错误一律不得重置次数。
+        if(/container name .*steer-rd-java-isolated-db.*already in use/i.test(error.stderr||''))throw busy;
+        throw error;
+      });
     const pgId=pg.stdout.trim();
     if(!/^[0-9a-f]{64}$/.test(pgId)) throw dockerFailure;
     const result=await docker([...commonRun,'--interactive','--network','container:'+pgId,
@@ -249,8 +325,7 @@ async function check(dir,signal,probe,migrationRepo){
   }catch(error){
     if(stop.aborted) outcome=signal?.aborted?failure('CANCELLED','Java 验收已取消'):failure('TIMEOUT','Java 验收超时');
     else if(error?.ok===false) outcome=error;
-    else if(/container name .*already in use/i.test(error.stderr||'')) outcome=busy;
-    else outcome=docker?buildFailure(error):stage;
+    else outcome=docker?buildFailure(error,project?.methods):stage;
   }finally{
     try{if(started) await clear(docker,label);}
     catch{outcome=failure('CLEANUP','无法确认 Java 临时容器已清理，请检查 Docker');}
@@ -267,11 +342,5 @@ async function check(dir,signal,probe,migrationRepo){
 
 export async function probeJava({signal}={}){return check(null,signal,true);}
 export async function checkJava(dir,{signal,migrationRepo}={}){
-  const started=Date.now();
-  for(;;){
-    const result=await check(dir,signal,false,migrationRepo);
-    if(!migrationRepo||result.code!=='BUSY'||Date.now()-started>=15000||signal?.aborted)return result;
-    // 同一节点只允许一个隔离数据库。短暂占用时在本轮等候，不能误停或复用其他任务的容器。
-    try{await delay(1500,null,{signal});}catch{return failure('CANCELLED','Java 验收已取消');}
-  }
+  return check(dir,signal,false,migrationRepo);
 }

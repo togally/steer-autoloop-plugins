@@ -3,10 +3,9 @@ import {createHash,randomBytes} from 'node:crypto';
 import {constants} from 'node:fs';
 import {lstat,open,realpath,unlink,writeFile} from 'node:fs/promises';
 import {join,relative} from 'node:path';
-import {setTimeout as delay} from 'node:timers/promises';
 import {usage,routes} from './rd-interactions.mjs';
 import {checkBrowser,probeBrowser,maxHtml} from './rd-browser.mjs';
-import {checkJava,probeJava,sourceDigest} from './rd-java.mjs';
+import {checkJava,javaCheckSeconds,probeJava,sourceDigest,withJavaSlot} from './rd-java.mjs';
 import {DeliveryError,git} from './development-github.mjs';
 import {prototypeRequired,htmlRequired} from './development-preflight.mjs';
 
@@ -15,6 +14,7 @@ const tools={checkBrowser,probeBrowser,checkJava,probeJava};
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const invalid='请检查文件名、大小和工作区，不能读取链接或其他任务。';
 const maxRuns=10;
+const javaQueueMs=90000;
 const message=result=>String(result?.summary||'工具未返回可核验的结果。').slice(0,300);
 const fail=summary=>({ok:false,summary});
 const taskLife=4*60*60*1000;
@@ -57,7 +57,7 @@ mv "$key.tmp" ${prefix}.ask
 i=0
 while [ ! -s "$key.out" ]; do
   i=$((i+1))
-  if [ "$i" -ge 510 ]; then echo '本次实测未完成，不能作为通过依据。'; exit 1; fi
+  if [ "$i" -ge ${browser?510:javaQueueMs/1000+javaCheckSeconds+60} ]; then echo '本次实测未完成，不能作为通过依据。'; exit 1; fi
   sleep 1
 done
 cat "$key.out"
@@ -124,13 +124,10 @@ async function preflight(browser,drivers,worker,request){
     signal.addEventListener('abort',abort,{once:true});
   });
   try{
-    for(const pause of [0,350,700]){
-      if(signal.aborted)break;
-      if(pause)await delay(pause,null,{signal});
-      if(signal.aborted)break;
-      // 工具收到中断后仍可能在清理独占资源，领取请求不用等清理完成。
-      ready=await Promise.race([probe({signal}),stopped]);
-      if(browser||ready?.code!=='BUSY')break;
+    if(!signal.aborted){
+      // Java 领取总计限时 35 秒，排队最多使用 20 秒，余量用于连接验证和清理。
+      const check=browser?probe({signal}):withJavaSlot(()=>probe({signal}),signal,20000);
+      ready=await Promise.race([check,stopped]);
     }
   }catch{ready=null;}
   finally{signal.removeEventListener('abort',abort);}
@@ -159,7 +156,8 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     (plan.review?'本轮评审原型相对路径为 '+JSON.stringify(plan.review.name)+'。发现问题请按评审规则列入 blockers。':'')+
     '弹窗优先用 aria-controls 关联。需先进入页面或已有弹窗依赖业务按钮时，在路径后依次追加最多三个带引号的按钮无障碍名称（优先 aria-label），最后一个打开弹窗。不要把未测的业务动作称为通过。':
     'JDK 21、离线 Maven 和独立 PostgreSQL 已就绪。在工作区执行 '+plan.repos.map(r=>'sh .steer-verify.sh "'+r.prefix+'"').join(' 或 ')+
-    '，只传实际仓库相对目录。会复制当前源码运行测试，可能需要数分钟。交付变更前每个改动的 Java 仓库都需通过，修改后请再测。';
+    '，只传实际仓库相对目录。验收器忙时会自动排队，等待结束仍占用不扣次数。等待脚本给出结果，勿重复启动。'+
+    '交付变更前每个改动的 Java 仓库都需通过，修改后请再测。';
   job.rule.prompt+='\n'+prompt+' 在本轮工作区根目录串行运行。验收器在沙箱外隔离执行，不能凭本地 which 结果判断缺少工具。'+
     '不访问系统浏览器、Docker、本机凭据或外部环境。实测报错请在本轮修正，仍有缺口才填 blocked。';
   if(scope.repairAgent)job.rule.prompt+='\n本轮请把验收当成开发的一部分。先列出全部可验证场景，实测失败后定位原因、改正、复测，最多三轮，'+
@@ -252,7 +250,14 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     }
     const repo=plan.repos.find(r=>r.prefix===name);
     if(path.length||!repo||repo.dir!==join(scope.cwd,name)||await realpath(repo.dir)!==repo.dir)return fail(invalid);
-    const result=await drivers.checkJava(repo.dir,{signal:lifetime,...(scope.repairAgent?{migrationRepo:repo}:{})});
+    const result=await withJavaSlot(()=>drivers.checkJava(repo.dir,
+      {signal:lifetime,...(scope.repairAgent?{migrationRepo:repo}:{})}),lifetime,javaQueueMs);
+    // 未取得独占环境不算一次实测。保留之前的失败定位，不让占用变成一次伪造的成功。
+    if(result.code==='BUSY'){
+      count--;
+      if(!failures.has(name))failures.set(name,{summary:message(result),repairable:false});
+      return result;
+    }
     if(result.ok&&result.files instanceof Map){
       failures.delete(name);
       evidence.set(name,{files:result.files,summary:message(result)});
@@ -275,7 +280,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
       evidence.delete(name);
       last=await run(name,path).catch(()=>fail(invalid));
       if(lifetime.aborted)return;
-      await writeFile(join(scope.cwd,token+'.'+id+'.out'),(last.ok?'通过 ':'未通过 ')+message(last)+'\n',
+      await writeFile(join(scope.cwd,token+'.'+id+'.out'),(last.ok?'通过 ':last.code==='BUSY'?'未执行 ':'未通过 ')+message(last)+'\n',
         {flag:'wx',mode:0o400});
     }catch{/* 不信任沙箱回传的文件，输出失败不放宽交付检查。 */}
     finally{inFlight=false;}
