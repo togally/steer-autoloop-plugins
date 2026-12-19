@@ -49,6 +49,21 @@ test('清单或锁文件变化、授权和只读沟通阶段不派发前端包',
   }
   assert.deepEqual(await readdir(cwd),['code']);
 });
+test('离线前端包覆盖全部普通测试岗位，排除文档、只读、授权和策略错配',async t=>{
+  const management='@role/steer-branch-management',integration='@role/steer-branch-integration';
+  for(const key of [10,11,12,14,22,23]){
+    const {cwd,supply}=await setup(t);
+    const config=key===23?{type:'rd.verify',key}:{type:'rd.role.qa',stepType:'rd.verify',key};
+    const input={config,authorizedAction:false,branchPolicy:{skill:key>=12?integration:management}};
+    for(const patch of [{quality:{documentScope:true}},{documentationDelivery:1},{authorizedAction:true},
+      {authorization:{}},{codeDelivery:1},{readOnly:true},{repair:{}},{review:{}},{rerunOf:'1'},
+      {config:{type:'rd.develop',key}},{branchPolicy:{skill:key>=12?management:integration}}]){
+      assert.equal(await supply({...input,...patch}),'');
+    }
+    assert.deepEqual(await readdir(cwd),['code']);
+    assert.match(await supply(input),/离线构建不能证明真实联调通过/);
+  }
+});
 test('篡改运行时、包、清单链接或宽松权限不提供缓存',async t=>{
   const {cwd,dir,base,put,supply}=await setup(t);
   await put('.tgz','other');

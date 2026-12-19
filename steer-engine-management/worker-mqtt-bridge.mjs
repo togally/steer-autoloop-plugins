@@ -33,9 +33,22 @@ export function deliveryGuard(rpc,run,signal,deadline){
     const {packet}=runtimeEnvelope('GET','/v1/work?'+query);
     const answer=await rpc.request(packet,{timeout:8000,signal});
     guard();
-    if(answer?.status!==200||!answer.payload||answer.payload.job||answer.payload.cancel?.includes(run))
+    const cancelled=answer?.payload?.cancel;
+    if(answer?.status!==200||!answer.payload||answer.payload.job||
+       cancelled!=null&&(!Array.isArray(cancelled)||cancelled.some(id=>String(id)===String(run))))
       throw new DeliveryError('无法确认本轮仍在执行，已暂停交付');
   };
+}
+
+// 普通开发、自动返工和提审共用真实的取消检查。领取请求在接单后已经结束，交付须绑定新的请求。
+export function deliverRun(rpc,run,scope,payload,worker,request){
+  if(!scope.delivery){
+    const signal=AbortSignal.any([worker,request]);
+    if(scope.input.githubDelivery)scope.checkActive=deliveryGuard(rpc,run,signal,scope.input.repair?.deadline);
+    scope.delivery=deliver(scope,payload.summary,
+      transfer=>upload(rpc,{run,token:scope.token},signal,transfer),signal,payload);
+  }
+  return scope.delivery;
 }
 
 // 领取后在可信进程完成交付，不向模型转交任务。进入发布和逐仓写入前确认取消状态。
@@ -208,12 +221,8 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
       try{
         const scope=scopes.get(run);
         if (scope.token!==token) return reply(res,401,{error:'运行凭证不匹配'});
-        if(scope.input.repair&&!scope.delivery){
-          scope.checkActive=deliveryGuard(rpc,run,AbortSignal.any([signal,cancel.signal]),scope.input.repair.deadline);
-        }
         const proof=scope.input.githubDelivery||scope.input.kickoff ?
-          await (scope.delivery??=deliver(scope,payload.summary,
-            transfer=>upload(rpc,{run,token},cancel.signal,transfer),cancel.signal,payload)) : prove(scope,payload.summary);
+          await deliverRun(rpc,run,scope,payload,signal,cancel.signal) : prove(scope,payload.summary);
         if(proof?.transfer){
           await upload(rpc,{run,token},cancel.signal,proof.transfer);
           delete proof.transfer;
@@ -263,8 +272,9 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
           try{
             await download(rpc,job,cancel.signal);
             const {engineId,workerKey,clientId}=connection;
-            const scope=await prepareDevelopment(home,job,{engineId,workerKey,clientId},signal,
-              AbortSignal.any([signal,cancel.signal]));
+            const preparing=AbortSignal.any([signal,cancel.signal]);
+            const checkBranchWrite=deliveryGuard(rpc,job.run,preparing,job.development.repair?.deadline);
+            const scope=await prepareDevelopment(home,job,{engineId,workerKey,clientId,checkBranchWrite},signal,preparing);
             if(cancel.signal.aborted){closeChecks(scope);return;}
             if(job.development.deliveryOnly){
               answer.payload.job=null;

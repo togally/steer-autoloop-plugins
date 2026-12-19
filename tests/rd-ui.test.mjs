@@ -86,10 +86,15 @@ test('只有正式可编辑的普通前端和测试派单收到工具，授权�
   assert.equal(job.rule.prompt,'');
   scope.input.branchPolicy.skill='@role/steer-branch-integration';
   assert.equal(await prepareUi(scope,job),undefined);
-  for(const key of [10,11,12,14]){
-    scope.input.branchPolicy.skill=key>=12?'@role/steer-branch-integration':'@role/steer-branch-management';
-    scope.input.config={type:'rd.verify',key};
+  const management='@role/steer-branch-management',integration='@role/steer-branch-integration';
+  for(const key of [10,11,12,14,22,23]){
+    scope.input.config={type:'rd.role.qa',stepType:'rd.verify',key};
     delete scope.input.codeDelivery;
+    scope.input.branchPolicy.skill=key>=12?management:integration;
+    assert.equal(await prepareUi(scope,job),undefined);
+    scope.input.branchPolicy.skill=key>=12?integration:management;
+    for(const patch of [{quality:{documentScope:true}},{codeDelivery:1},{readOnly:true},{authorizedAction:true}])
+      assert.equal(await prepareUi({...scope,input:{...scope.input,...patch}},job),undefined);
     await (await start()).close();
     assert.deepEqual(await readdir(cwd),['code']);
   }

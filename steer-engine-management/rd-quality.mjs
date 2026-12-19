@@ -13,7 +13,8 @@ export function qualityGuide(input){
     '本轮自检与交接。先读已有项目、确认的例子、交接索引和 quality.due。carry 仅提示历史情况，逐条核实，不能作为授权或通过依据。',
     fallback&&'先检查本步能解决的全部问题，补样例、修正、复测最终文件。原型只有一种样例时，自行增加第二种验证筛选和隔离。'+
       '覆盖成功、失败、取消和重试等路径。负向场景按预期通过只写入测试依据，不把场景名称或历史失败报成风险。',
-    '结果 JSON 顶层另填 quality，格式 {"version":1,"items":[]}。无问题保持空数组，最多 8 项。保留原有 evidence、评审 gate、逐条答复、handoff 和审批。',
+    input.quality.due.some(d=>d.repairRetest)&&'repairRetest 是新增缺陷复测，独立计数。仍需按原编号逐项复测并把本轮观察逐字写入首份文本，未修复则保留 OPEN。原实测逐条保留。',
+    '结果 JSON 顶层另填 quality，格式 {"version":1,"items":[]}。无问题保持空数组，常规最多 8 项，独立复测另计。保留原有 evidence、评审 gate、逐条答复、handoff 和审批。',
     fallback&&'首行只说结果和确需本人决定的事。不要复述测试日志、内部编号或已交接事项。',
     '每项填 title（100 字内）、kind（browser、java 或 general）、status、evidence（实际复验依据或缺口，160 字内）和 suggestion（下一步或推荐，120 字内，已解决可省略）。'+
       '完成时每条 due 必须原样引用 id 和 kind 回答一次，不能再次填 DEFERRED。有问题不可填 notApplicable。新项不填 id。转交才填 step。字段均用简短单行，不写账号、凭据或私有路径。',
@@ -32,10 +33,10 @@ export function qualityGuide(input){
       '把遗漏项补齐再交付。不可只写进说明或因当前测试已通过而省略。没有合法接收步骤时，明确本次交付边界，必验条件未满足则报告受阻。不要凭空新增验证要求。',
     '当前问题修复后仍需补测填 OPEN，outcome 填 blocked，保留成果和复现方法。只有必须本人决定才填 DECISION，outcome 填 needs_input。'+
       (fallback?'一次列全取舍和建议。':'')+
-      'blocked 仅列 OPEN，needs_input 仅列 DECISION。未完成的 due 会保留，与新增项合计不超 8 条。实测失败按原验收工具和草稿流程接续。',
+      'blocked 仅列 OPEN，needs_input 仅列 DECISION。未完成的 due 会保留，与新增项合计不超 8 条，独立复测另计。实测失败按原验收工具和草稿流程接续。',
     input.quality.repairTargets&&'本轮若能稳定复现实现缺陷且明确责任，把该缺陷列在 quality.items 第一条，填 OPEN、general，outcome 填 blocked。'+
       '第一项 evidence 写输入、预期和实际，原文放入首份 md、txt 或 json，suggestion 写修正和回归方法，各至少 8 字。'+
-      '在 quality 内与 items 同级增加整数 repairStep，只选以下对应岗位的 step，平台将退回开发并重新走评审自测。'+
+      '在 quality 内与 items 同级增加整数 repairStep，只选以下对应岗位的 step，平台将退回开发并重新走评审自测。已满 8 项时可另外报告一条新复现的缺陷，不得借用 live 编号。'+
       '环境、权限、联调条件缺失、live 到期项、未复现、责任不明、本人决定均不填 repairStep。可选岗位 '+JSON.stringify(input.quality.repairTargets),
     development&&'普通开发先做完本步代码和全部本地测试。阻塞时只报本步缺口，后续联调、实盘或真机验收勿重复报作本步 OPEN。'+
       '已有 canTransfer=true 的 general 到期项在本步完成后沿用原 id，填 status=IMPLEMENTED，outcome=completed，step 选有名额的 integration=true 测试步骤。'+

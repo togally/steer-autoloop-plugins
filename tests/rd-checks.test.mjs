@@ -8,6 +8,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {git} from '../steer-engine-management/development-github.mjs';
 import {captureInputs} from '../steer-engine-management/rd-draft.mjs';
+import {sourceDigest} from '../steer-engine-management/rd-java.mjs';
 import {prepareChecks,validateChecks,EnvironmentUnavailable} from '../steer-engine-management/rd-checks.mjs';
 import {preparationFailure,withDraftNote} from '../steer-engine-management/worker-mqtt-bridge.mjs';
 
@@ -390,6 +391,39 @@ test('老任务未开启自动返工仍显示真实迁移基准并传给隔离�
   assert.equal(scope.repairAgent,undefined);
   await run(r.prefix);
   assert.equal(checked,r);
+});
+
+test('空闲时代码审查不能忽略失败，也不将预检就绪或其他版本当成本轮实测',async t=>{
+  const {scope,job,r,run}=await fixture(t,true);
+  Object.assign(scope.input.config,{key:32,stepType:'rd.review'});
+  scope.input.codeReview=1;
+  const files=new Map([['pom.xml',hash('pom')]]);
+  const success={ok:true,files,summary:'本轮复测通过'};
+  const drivers={probeJava:ok,checkJava:async()=>success};
+  scope.verification=await prepareChecks(scope,job,{drivers});
+  await captureInputs(scope);
+  assert.match(job.rule.prompt,/环境就绪不代表实测通过/);
+  const report={files:[{name:'review.txt',sha256:hash('报告')}],
+    evidence:'{"gate":{"blockers":[]}}',checks:{kind:'java',passed:true}};
+  validateChecks(scope,report,false);
+  assert.equal(report.checks,undefined);
+  await run(r.prefix);
+  validateChecks(scope,report,false);
+  assert.equal(report.checks.passed,true);
+  drivers.checkJava=async()=>({ok:false,code:'TEST',summary:'断言失败',sourceDigest:sourceDigest(files)});
+  await assert.rejects(run(r.prefix),e=>/断言失败/.test(e.stdout));
+  assert.throws(()=>validateChecks(scope,report,false),/实测未通过。断言失败/);
+  assert.equal(report.checks,undefined);
+  const blocked={...report,evidence:'{"gate":{"blockers":["退回后端核查"],"ownerKeys":[8]}}'};
+  validateChecks(scope,blocked,false);
+  assert.equal(blocked.checks,undefined);
+  drivers.checkJava=async()=>({...success,files:new Map([['pom.xml',hash('旧版本')]])});
+  await assert.rejects(run(r.prefix),e=>/检出内容不一致/.test(e.stdout));
+  assert.throws(()=>validateChecks(scope,report,false),/尚未完成实测/);
+  drivers.checkJava=async()=>success;
+  await run(r.prefix);
+  validateChecks(scope,report,false);
+  assert.equal(report.checks.summary,success.summary);
 });
 
 test('开发验收占用时，另一项代码审查按原件排队；不能凭报告直接通过',async t=>{

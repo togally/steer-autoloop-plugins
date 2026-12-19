@@ -6,6 +6,7 @@ import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} fr
 import {dirname,join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {deliver,isolate,prepareGithub,restoreDelivery} from '../steer-engine-management/development-work.mjs';
+import {deliverRun} from '../steer-engine-management/worker-mqtt-bridge.mjs';
 import {implementationIssue,manifestIssues} from '../steer-engine-management/development-preflight.mjs';
 import {unpack} from '../steer-engine-management/development-bundle.mjs';
 
@@ -78,7 +79,7 @@ test('隔离 Git 验证真实正文差异、压缩回执、分仓推送和文档
     return scope;
   };
   let bundle;
-  const send=async (scope,changes,{status=0,outcome='completed',implementation='implemented'}={})=>{
+  const send=async (scope,changes,{status=0,outcome='completed',implementation='implemented',rpc}={})=>{
     const files=Object.entries(changes).map(([name,content])=>{
       mkdirSync(dirname(join(scope.cwd,name)),{recursive:true});
       writeFileSync(join(scope.cwd,name),content);
@@ -88,7 +89,8 @@ test('隔离 Git 验证真实正文差异、压缩回执、分仓推送和文档
       handoff:[],quality:{version:1,items:[]},evidence:evidence(implementation),documentRepository:0,codeRepository:1}));
     const run=spawnSync(process.execPath,['.steer-check.mjs'],{cwd:scope.cwd,encoding:'utf8'});
     assert.equal(run.status,status,run.stderr);
-    const done=await deliver(scope,'核对文档',async transfer=>{bundle=transfer;});
+    const done=rpc?await deliverRun(rpc,42,scope,{summary:'核对文档'},new AbortController().signal,new AbortController().signal):
+      await deliver(scope,'核对文档',async transfer=>{bundle=transfer;});
     assert.equal(done.hash,createHash('sha256').update(done.output).digest('hex'));
     const actual=JSON.parse(done.output);
     assert.equal(done.summary,actual.summary);
@@ -137,8 +139,13 @@ test('隔离 Git 验证真实正文差异、压缩回执、分仓推送和文档
   assert.throws(()=>readFileSync(pulls),{code:'ENOENT'});
   const cancelled=await prepare();
   let checks=0;
-  cancelled.checkActive=()=>{if(++checks===4)throw new DOMException('cancelled','AbortError')};
-  await assert.rejects(send(cancelled,material),/cancelled/);
+  // 走真实桥的交付入口，不在测试中额外设置 checkActive。无改动仓不消耗额外轮询。
+  const rpc={request:async packet=>{
+    assert.match(packet.path,/capacity=0&running=42&wait=0/);
+    return {status:200,payload:{cancel:++checks===2?['42']:[]}};
+  }};
+  await assert.rejects(send(cancelled,material,{rpc}),/已暂停交付/);
+  assert.equal(checks,2);
   assert.throws(()=>readFileSync(pulls),{code:'ENOENT'});
   for(let n=0;n<2;n++){
     const packet=await send(await prepare(),material);

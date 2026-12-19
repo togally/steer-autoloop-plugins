@@ -23,6 +23,12 @@ test('无新策略时不访问基准，版本无效拒绝继续',async()=>{
   await assert.rejects(migrationConflict({migrationBase:'untrusted'},input));
 });
 
+test('同一迁移根的子目录共享版本号，嵌套目录和等价编号不能漏检',async()=>{
+  assert.equal((await run('orders/V077_0__changed.sql')).code,'MIGRATION');
+  assert.equal((await run('a/b/V78__one.sql','c/V78.0__two.sql')).code,'MIGRATION');
+  assert.equal(await run('orders/V78__new.sql','orders/R__refresh.sql'),undefined);
+});
+
 test('两次开发推送按仓库串行，异常后释放，取消排队不会抢先推送，无关仓库不占用',async()=>{
   const {serialPublish}=await import('../steer-engine-management/rd-migrations.mjs');
   const project={path:'example/app',ref:'refs/heads/steer/11111111-1111-1111-1111-111111111111/code',
