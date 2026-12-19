@@ -17,7 +17,9 @@ const tools={checkBrowser,probeBrowser,checkJava,probeJava};
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const invalid='请检查文件名、大小和工作区，不能读取链接或其他任务。';
 const maxRuns=10;
-const javaQueueMs=90000;
+// 可等待前两次完整验收和清理，实际运行另计时。不要让它占住原生接单连接。
+const javaQueueMs=2*(javaCheckSeconds+30)*1000;
+const javaProbeWait=1500;
 const message=result=>String(result?.summary||'工具未返回可核验的结果。').slice(0,300);
 const fail=summary=>({ok:false,summary});
 const taskLife=4*60*60*1000;
@@ -145,14 +147,13 @@ async function preflight(browser,drivers,worker,request){
   });
   try{
     if(!signal.aborted){
-      // Java 领取总计限时 35 秒，排队最多使用 20 秒，余量用于连接验证和清理。
-      const check=browser?probe({signal}):withJavaSlot(()=>probe({signal}),signal,20000);
+      // 领取阶段只短暂排队。独占库忙时先做代码工作，真正测试仍排队和复核原件。
+      const check=browser?probe({signal}):withJavaSlot(()=>probe({signal}),signal,javaProbeWait);
       ready=await Promise.race([check,stopped]);
     }
   }catch{ready=null;}
   finally{signal.removeEventListener('abort',abort);}
   if(signal.aborted)return fail(budget.aborted?'节点预检超时，请检查节点负载。':'本次环境检查已取消。');
-  if(!browser&&ready?.code==='BUSY')return fail('自动等待后，隔离数据库仍被其他验收占用。');
   return ready;
 }
 
@@ -163,7 +164,8 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
   // 可选工具只在调用时占用隔离数据库。驱动每次执行都会检查离线依赖和连接。
   if(!plan.verify||plan.required){
     const ready=await preflight(browser,drivers,signal,scope.adviserSignal);
-    if(!ready?.ok)throw new EnvironmentUnavailable('环境检查未通过。'+message(ready)+' 本轮未启动 AI。');
+    if(!browser&&ready?.code==='BUSY')plan.deferred=true;
+    else if(!ready?.ok)throw new EnvironmentUnavailable('环境检查未通过。'+message(ready)+' 本轮未启动 AI。');
   }
   const session=new AbortController();
   const lifetime=AbortSignal.any([session.signal,AbortSignal.timeout(taskLife),...(signal?[signal]:[])]);
@@ -192,9 +194,11 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     plan.repos.map(r=>'sh .steer-verify.sh "'+r.prefix+'"').join('、')+
     '。使用 JDK 21、离线 Maven 和临时 PostgreSQL。只测本轮检出原件（含已合并的内容），不得修改源码或测试。'+
     '逐个等待结果。未执行或失败不得写通过，离线测试不能替代真实联调、真机或实盘。':
-    'JDK 21、离线 Maven 和独立 PostgreSQL 已就绪。在工作区执行 '+plan.repos.map(r=>'sh .steer-verify.sh "'+r.prefix+'"').join(' 或 ')+
+    (plan.deferred?'独立 PostgreSQL 正忙，尚未预检。先核对代码，实际测试时自动排队。':'JDK 21、离线 Maven 和独立 PostgreSQL 已就绪。')+
+    '在工作区执行 '+plan.repos.map(r=>'sh .steer-verify.sh "'+r.prefix+'"').join(' 或 ')+
     '，只传实际仓库相对目录。验收器忙时会自动排队，等待结束仍占用不扣次数。等待脚本给出结果，勿重复启动。'+
     '交付变更前每个改动的 Java 仓库都需通过，修改后请再测。';
+  if(plan.deferred)job.rule.prompt+='\n隔离库占用不是测试失败。等待验收工具返回结果，不要重复派单或因排队交回。即使只提交评审报告，给出通过结论前也必须跑本轮原件。';
   job.rule.prompt+='\n'+prompt+' 在本轮工作区根目录串行运行。验收器在沙箱外隔离执行，不能凭本地 which 结果判断缺少工具。'+
     '不访问系统浏览器、Docker、本机凭据或外部环境。'+
     (plan.verify?'复现实现缺陷请按本轮质量规则填 blocked 交回开发修复。':'实测报错请在本轮修正，仍有缺口才填 blocked。');
@@ -390,7 +394,18 @@ export function validateChecks(scope,initial,blocked,allowRepair=false){
         requireProof(!changed&&sameInputs(scope,r,[],record),record,sameInputs(scope,r,[],failure)?failure:null);
         continue;
       }
-      if(!changed)continue;
+      if(!changed){
+        // 仅报告的审查也不能把推迟预检当成通过。已有明确阻断可先交回开发。
+        if(plan.deferred&&scope.input.config.key===32){
+          let blockedReview=false;
+          try{
+            const gate=JSON.parse(initial.evidence)?.gate;
+            blockedReview=Array.isArray(gate?.blockers)&&gate.blockers.length>0;
+          }catch{ /* 没有审查阻断证据不能略过实测。 */ }
+          if(!blockedReview)requireProof(sameInputs(scope,r,[],record),record,sameInputs(scope,r,[],failure)?failure:null);
+        }
+        continue;
+      }
       const valid=sameInputs(scope,r,initial.files,record);
       verifiedRenumber(r,valid&&!blocked);
       verifiedReconcile(r,valid&&!blocked);

@@ -58,7 +58,7 @@ test('自动返工提示区分漏测与最终版本的真实失败',async t=>{
   assert.match(job.rule.prompt,/不能省略测试或自行通过审批/);
 });
 
-test('只在 Java 预检忙碌时短暂等待，失败和重复占用有界退出',async t=>{
+test('Java 仅在预检忙碌时延后排队，缺环境仍拒绝，排队不等于实测',async t=>{
   const {scope,job}=await fixture(t,true);
   const busy={ok:false,code:'BUSY'};
   let calls=0;
@@ -67,14 +67,21 @@ test('只在 Java 预检忙碌时短暂等待，失败和重复占用有界退�
   assert.equal(calls,1);
   calls=0;
   const timeout=AbortSignal.timeout.bind(AbortSignal);
-  const mock=t.mock.method(AbortSignal,'timeout',ms=>timeout(ms===20000?50:ms));
+  const mock=t.mock.method(AbortSignal,'timeout',ms=>timeout(ms===1500?50:ms));
   drivers.probeJava=async()=>{calls++;return busy;};
-  await assert.rejects(prepareChecks(scope,job,{drivers}),/隔离数据库仍被其他验收占用/);
+  scope.verification=await prepareChecks(scope,job,{drivers});
+  assert.equal(scope.verification.plan.deferred,true);
+  assert.match(job.rule.prompt,/尚未预检/);
+  assert.doesNotMatch(job.rule.prompt,/已就绪/);
+  assert.throws(()=>validateChecks(scope,{files:[{name:'code/example/app/A.java',sha256:hash('x')}]},false),/尚未完成实测/);
+  scope.verification.close();
   assert.equal(calls,1);
   mock.mock.restore();
   calls=0;
   drivers.probeJava=async()=>++calls===1?busy:ok();
-  scope.verification=await prepareChecks(scope,job,{drivers});
+  const retry=await fixture(t,true);
+  retry.scope.verification=await prepareChecks(retry.scope,retry.job,{drivers});
+  assert.equal(retry.scope.verification.plan.deferred,undefined);
   assert.equal(calls,2);
 });
 
@@ -185,7 +192,7 @@ test('Java 排队超时不消耗十次验收机会，实际失败仍计数且不
   const {scope,job,r,run}=await fixture(t,true);
   const timeout=AbortSignal.timeout.bind(AbortSignal);
   let limit=false,calls=0;
-  t.mock.method(AbortSignal,'timeout',ms=>timeout(ms===90000&&limit?50:ms));
+  t.mock.method(AbortSignal,'timeout',ms=>timeout(ms===1020000&&limit?50:ms));
   const drivers={probeJava:ok,checkJava:async()=>{
     calls++;
     return calls<=2?{ok:false,code:'BUSY'}:{ok:false,code:'TEST',summary:'用例失败'};
@@ -383,4 +390,31 @@ test('老任务未开启自动返工仍显示真实迁移基准并传给隔离�
   assert.equal(scope.repairAgent,undefined);
   await run(r.prefix);
   assert.equal(checked,r);
+});
+
+test('开发验收占用时，另一项代码审查按原件排队；不能凭报告直接通过',async t=>{
+  const {scope,job,r,run}=await fixture(t,true);
+  Object.assign(scope.input.config,{key:32,stepType:'rd.review'});
+  const {withJavaSlot}=await import('../steer-engine-management/rd-java.mjs');
+  let unlock,checks=0;
+  const held=new Promise(resolve=>{unlock=resolve;});
+  const slot=withJavaSlot(async()=>{await held;return {ok:true};},new AbortController().signal,10000);
+  t.after(()=>unlock());
+  const drivers={probeJava:ok,checkJava:async()=>{
+    checks++;
+    return {ok:true,files:new Map([['pom.xml',hash('pom')]]),summary:'隔离检查通过'};
+  }};
+  scope.verification=await prepareChecks(scope,job,{drivers});
+  await captureInputs(scope);
+  assert.equal(scope.verification.plan.deferred,true);
+  const report={files:[],evidence:'{"gate":{"blockers":[]}}'};
+  assert.throws(()=>validateChecks(scope,report,false),/尚未完成实测/);
+  assert.doesNotThrow(()=>validateChecks(scope,{files:[],evidence:'{"gate":{"blockers":["阻断"]}}'},false));
+  const result=run(r.prefix);
+  await new Promise(done=>setTimeout(done,350));
+  assert.equal(checks,0);
+  unlock();await slot;await result;
+  validateChecks(scope,report,false);
+  assert.equal(checks,1);
+  assert.equal(report.checks.passed,true);
 });
