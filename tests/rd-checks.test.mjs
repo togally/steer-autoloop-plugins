@@ -49,6 +49,15 @@ test('缺工具在模型启动前停止，同一事件不自动重派，非研�
   }
 });
 
+test('自动返工提示区分漏测与最终版本的真实失败',async t=>{
+  const {scope,job}=await fixture(t);
+  scope.repairAgent=['codex'];
+  scope.verification=await prepareChecks(scope,job,{drivers:{probeBrowser:ok}});
+  assert.match(job.rule.prompt,/漏测或缺少最终版本记录.*尚未完成实测/);
+  assert.match(job.rule.prompt,/仅当节点已实测最终版本并返回失败.*实测未通过/);
+  assert.match(job.rule.prompt,/不能省略测试或自行通过审批/);
+});
+
 test('只在 Java 预检忙碌时短暂等待，失败和重复占用有界退出',async t=>{
   const {scope,job}=await fixture(t,true);
   const busy={ok:false,code:'BUSY'};

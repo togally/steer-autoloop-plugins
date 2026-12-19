@@ -235,6 +235,24 @@ test('沟通稿分块传输仍保留原生摘要、状态、交接摘要和唯�
   assert.equal(readFileSync(consumer.readSet.files[0].local,'utf8'),body);
 });
 
+test('开工与重新对齐共用一份讨论手册，总体建议和本轮要求的清单分开交付',async t=>{
+  for(const previous of [undefined,alignment]){
+    for(const discussion of ['1.0.1',undefined,' ']){
+      const path=root(t);
+      const job=task({alignment:previous,rolePrompt:'讨论手册正文',guidance:{discussion,chat:'续聊专用正文'}});
+      await prepareGithub(isolate(path,job),job);
+      const {prompt}=job.rule;
+      assert.equal(prompt.split('讨论手册正文').length,2);
+      assert.doesNotMatch(prompt,/续聊专用正文/);
+      assert.equal(job.development.guidance.chat,'续聊专用正文');
+      assert.equal(prompt.includes('先核对项目中相似页面'),!discussion?.trim());
+      assert.match(prompt,/question（总体建议或直接答复，180 字内）。若本轮派单要求 recommendations，另附完整清单/);
+      assert.match(prompt,/不修改项目，不操作 Git/);
+      if(previous)assert.match(prompt,/旧任务对齐.*reuse.*restart.*reason/);
+    }
+  }
+});
+
 test('沟通修订和普通下游均能只读接续已核验的讨论稿，不能篡改交接副本',async t=>{
   const path=root(t),first=task({config:{key:57,type:'rd.role.product',stepType:'rd.plan'}});
   const a=await prepareGithub(isolate(path,first),first);

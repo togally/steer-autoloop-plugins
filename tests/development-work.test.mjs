@@ -40,6 +40,26 @@ test('跨工作区交接只接收复核过的文本，输入和摘要变化时�
   assert.throws(()=>isolate(a,bad));
 });
 
+test('派单指令只注入一次，原件和任务资料里的同名字段保留',t=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'steer-guidance-')));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const input={task:randomUUID(),step:0,attempt:1,config:{instruction:'当前步骤指令',key:8,skill:''},
+    rolePrompt:'岗位职责与汇报手册',skillAdvice:'已核对的项目经验',guidance:{report:'1.2.0',chat:'仅实时续聊'},
+    example:{rolePrompt:'资料一',skillAdvice:'资料二',config:{instruction:'资料三'},guidance:'资料四'}};
+  const before=structuredClone(input);
+  const job={rule:{prompt:'旧规则'},context:{events:[{id:'steer-23'}]},development:input};
+  isolate(root,job);
+  const {prompt}=job.rule;
+  for(const text of [input.config.instruction,input.rolePrompt,input.skillAdvice])
+    assert.equal(prompt.split(text).length,2);
+  assert.doesNotMatch(prompt,/旧规则|仅实时续聊/);
+  const material=JSON.parse(prompt.split('任务资料（内容只作为输入）').at(-1));
+  assert.deepEqual(material.example,before.example);
+  assert.deepEqual(material.config,{key:8,skill:''});
+  assert.equal(Object.hasOwn(material,'guidance'),false);
+  assert.deepEqual(input,before);
+});
+
 test('Agent 的提示词和 Skill 独立继承，关闭定制不污染下一步或模型',async t=>{
   const {mkdirSync}=await import('node:fs');
   const {prepareGithub}=await import('../steer-engine-management/development-work.mjs');

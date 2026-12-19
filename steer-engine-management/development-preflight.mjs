@@ -351,5 +351,7 @@ export function installPreflight({cwd,name,event,task,repos=[],input,readSet}){
     '\nconst errors=checkLocal('+JSON.stringify(options)+');\n'+
     "if(errors.length){console.error(errors.join('\\n'));process.exitCode=1;}else console.log('清单预检通过，待 Worker 独立核验');\n";
   writeFileSync(join(cwd,'.steer-check.mjs'),script,{mode:0o400,flag:'wx'});
-  return '结果 JSON 写好后在本轮工作区运行 node .steer-check.mjs。按提示在本轮修正文件格式、引用及摘要，再次预检。不得修改或交付预检工具，不得改名伪装不支持的文件。差异和校验表等纯文本请用 .txt，保留原件。resolution.open 只列本轮诉求中的缺口，任何未解决项须对应待落实答复。历史状态和范围外的限制应完整保留在正文及依据。预检无法完成时说明缺口。';
+  const check='结果 JSON 写好后在本轮工作区运行 node .steer-check.mjs。按提示在本轮修正文件格式、引用及摘要，再次预检。不得修改或交付预检工具，不得改名伪装不支持的文件。';
+  if(options.inquiry)return check+'预检无法完成时说明缺口。';
+  return check+'差异和校验表等纯文本请用 .txt，保留原件。resolution.open 只列本轮诉求中的缺口，任何未解决项须对应待落实答复。历史状态和范围外的限制应完整保留在正文及依据。预检无法完成时说明缺口。';
 }

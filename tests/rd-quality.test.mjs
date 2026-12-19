@@ -71,6 +71,24 @@ test('逐项交接且不能重复延期、改类型、越权、丢失到期项�
   assert.equal(qualityIssue(result([resolved,{...resolved,id:same.id}]),{...rules,due:[due,same]}),undefined);
 });
 
+test('只有当前派单携带汇报手册时省略重复话术，验收和逐项交接保持不变',()=>{
+  const source=input();
+  source.rolePrompt='岗位手册';
+  source.guidance={report:'0.0.4'};
+  const guide=qualityGuide(source);
+  assert.doesNotMatch(guide,/负向场景|首行只说|一次列全取舍/);
+  assert.match(guide,/结果 JSON 顶层另填 quality/);
+  assert.match(guide,/每条 due 必须原样引用 id 和 kind/);
+  assert.match(guide,/本轮节点工具实测通过/);
+  assert.match(guide,/blocked 仅列 OPEN，needs_input 仅列 DECISION/);
+  assert.deepEqual(qualityRules(source),qualityRules(input()));
+  const legacy=qualityGuide(input());
+  for(const patch of [{rolePrompt:' '},{rolePrompt:null},{guidance:{discussion:'1'}},{guidance:null},
+    ...['',null,'  ',true,1,{}].map(report=>({guidance:{report}}))]){
+    assert.equal(qualityGuide({...source,...patch}),legacy);
+  }
+});
+
 test('受阻不结案，已有待办仍计入上限，本人决策和自动补测互斥',()=>{
   const rules=qualityRules(input());
   const open={kind:'browser',title:'补齐筛选案例',status:'OPEN',evidence:'样例只有一种',suggestion:'补第二种并实测'};

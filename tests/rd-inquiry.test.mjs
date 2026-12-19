@@ -24,6 +24,8 @@ function fixture(t,key=54){
 test('原型、需求与开发答疑不检出项目，不预检环境、不接续草稿、不推送或修改原台账',async t=>{
   for(const key of [4,8,54]){
     const {root,job,task}=fixture(t,key);
+    job.rule.prompt='原岗位交付指令';
+    job.development.config.instruction='答疑专用手册';
     mkdirSync(join(root,'.git'));
     const record=join(root,'.steer-tasks',task,'record','doc');
     mkdirSync(record,{recursive:true});
@@ -34,6 +36,10 @@ test('原型、需求与开发答疑不检出项目，不预检环境、不接�
     assert.equal(job.rule.skill,null);
     assert.match(job.rule.prompt,/当前审批原型/);
     assert.match(job.rule.prompt,/独立的只读答疑/);
+    assert.equal(job.rule.prompt.split('答疑专用手册').length,2);
+    assert.doesNotMatch(job.rule.prompt,/原岗位交付指令|核对已检出项目|缺必需手册|交接索引|resolution\.open|按 gate 报告/);
+    assert.match(job.rule.prompt,/steer-answer\.txt.*禁止声明已修改/);
+    assert.match(job.rule.prompt,/node \.steer-check\.mjs/);
     assert.equal(scope.repos,undefined);
     assert.equal(scope.verification,undefined);
     assert.deepEqual(readdirSync(scope.cwd),['.steer-check.mjs']);
