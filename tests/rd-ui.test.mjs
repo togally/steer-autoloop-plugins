@@ -84,7 +84,10 @@ test('只有正式可编辑的普通前端和测试派单收到工具，授权�
   assert.equal(await prepareUi(scope,job,{signal:AbortSignal.abort()}),undefined);
   assert.deepEqual(await readdir(cwd),['code']);
   assert.equal(job.rule.prompt,'');
+  scope.input.branchPolicy.skill='@role/steer-branch-integration';
+  assert.equal(await prepareUi(scope,job),undefined);
   for(const key of [10,11,12,14]){
+    scope.input.branchPolicy.skill=key>=12?'@role/steer-branch-integration':'@role/steer-branch-management';
     scope.input.config={type:'rd.verify',key};
     delete scope.input.codeDelivery;
     await (await start()).close();

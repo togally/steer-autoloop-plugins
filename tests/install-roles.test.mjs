@@ -116,6 +116,15 @@ if [[ "$1" == minimax && "\${FAIL_UPGRADE:-}" == yes ]]; then exit 2; fi
   }
   const env={...process.env,PATH:join(process.execPath,'..')+':'+process.env.PATH,AGENT_AUTOLOOP_HOME:home,TRACE:log};
   const upgrade = extra => spawnSync('bash',[join(tools,'upgrade-node.sh')],{encoding:'utf8',env:{...env,...extra}});
+  const entry=join(home,'worker','runs','1-1');
+  mkdirSync(entry,{recursive:true});
+  writeFileSync(join(entry,'entry.json'),'{}');
+  const busy=upgrade({});
+  assert.notEqual(busy.status,0);
+  assert.match(busy.stderr,/仍有任务执行/);
+  assert.equal(existsSync(log),false);
+  assert.equal(existsSync(join(home,'steer-node','upgrade.lock')),false);
+  rmSync(entry,{recursive:true});
   const failed = upgrade({FAIL_UPGRADE:'yes'});
   assert.equal(failed.status,0,failed.stderr);
   assert.match(failed.stderr,/启动后会自动重试/);

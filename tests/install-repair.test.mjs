@@ -32,7 +32,7 @@ test('插件依赖残缺时安装命令修复，完整时重复安装沿用',t=>
 test('旧版 MiniMax 双行接线可以升级，重跑结果一致',t=>{
   const home=mkdtempSync(join(tmpdir(),'steer-runtime-upgrade-'));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
-  for (const dir of ['app/host','app/worker','steer-node']) {
+  for (const dir of ['app/host','app/protocol','app/worker','steer-node']) {
     mkdirSync(join(home,dir),{recursive:true});
   }
   writeFileSync(join(home,'steer-node/worker-runtime.json'),'{"executionMode":"minimax"}');
@@ -42,6 +42,12 @@ test('旧版 MiniMax 双行接线可以升级，重跑结果一致',t=>{
     'import path from "node:path";',
     '    jobs.push(keepRunning(say, () => worker.run(stop.signal), stop.signal));',
     '    const worker = createWorker({ hub: hubClient(config.url, key), name, capacity, unreachable, log: say });',
+  ].join('\n'));
+  const client=join(home,'app/protocol/client.ts'),launch=join(home,'app/host/up.ts');
+  writeFileSync(client,[
+    'export function hubClient(url: string, key: string) {',
+    'return call("GET", `/v1/work?${new URLSearchParams(query)}`, { timeout: wait + 30 });',
+    'nextCard: wait => call("GET", "/v1/cards/next", { timeout: wait + 30 }),',
   ].join('\n'));
   const worker=join(home,'app/worker/worker.ts');
   // 模拟已发布版本留下的两行 MiniMax 条件，同时保留原来的派单证据。
@@ -64,6 +70,15 @@ test('旧版 MiniMax 双行接线可以升级，重跑结果一致',t=>{
   const run=()=>execFileSync(process.execPath,[script],{encoding:'utf8',
     env:{...process.env,HOME:home,AGENT_AUTOLOOP_HOME:home,STEER_AUTOLOOP_APP_HOME:join(home,'app')}});
   run();
+  const wired=readFileSync(launch,'utf8'),budget=readFileSync(client,'utf8');
+  assert.ok(wired.includes('hubClient(url, key, !!mqttBridge)'));
+  assert.ok(budget.includes('steerBridge = false'));
+  assert.ok(budget.includes('steerBridge && capacity ? 120 : 30'));
+  assert.match(budget,/nextCard: .*wait \+ 30/);
+  writeFileSync(launch,wired.replace('key, !!mqttBridge)', 'key)'));
+  run();
+  assert.equal(readFileSync(launch,'utf8'),wired);
+  assert.equal(readFileSync(client,'utf8'),budget);
   const updated=readFileSync(worker,'utf8');
   assert.doesNotMatch(updated,/codex|steer-glm|steer-minimax/i);
   assert.equal(updated.match(/if \(policy.logPrefix\)/g).length,1);

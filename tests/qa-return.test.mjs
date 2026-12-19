@@ -30,3 +30,10 @@ test('旧流程、手工步骤、评审、返工和未来步骤均不能主动�
     assert.throws(()=>qualityRules({...scope,...patch}));
   }
 });
+
+test('已排期的核验不占用剩余名额，也不能代替本轮到期项',()=>{
+  const pending={id:'q',title:'同轮检查',action:'按原稿复验',kind:'general'};
+  const input={...scope,quality:{...scope.quality,scheduled:[{title:'真机实测',step:7,live:true}],due:[pending]}};
+  assert.match(qualityGuide(input),/不得重复填/);
+  assert.ok(qualityIssue({outcome:'completed',quality:{version:1,items:[]}},qualityRules(input)));
+});

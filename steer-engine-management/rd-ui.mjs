@@ -48,11 +48,13 @@ grep -q '^离线自测通过 ' "$key.out"
 function allowed(scope,job){
   const i=scope?.input,c=i?.config;
   if(!scope?.draftWorker||!i?.handoff||i.githubDelivery!==true||i.authorizedAction!==false||
-    i.branchPolicy?.skill!=='@role/steer-branch-management'||i.documentationDelivery!=null||
+    i.documentationDelivery!=null||i.quality?.documentScope||
     i.authorization||i.kickoff||i.analysis||i.migration||i.alignment||i.deliveryOnly||i.codeReview||
     i.readOnly||i.rerunOf||i.repair||i.review||scope.inquiry||!c||typeof job?.rule?.prompt!=='string'||
     !['edit','full'].includes(job.agent?.access))return false;
   const type=c.stepType||c.type;
+  if(i.branchPolicy?.skill!=='@role/steer-branch-management'&&
+      !(i.branchPolicy?.skill==='@role/steer-branch-integration'&&type==='rd.verify'&&[12,14].includes(c.key)))return false;
   if(!(type==='rd.develop'&&c.key===24&&i.codeDelivery===1||
       type==='rd.verify'&&[10,11,12,14].includes(c.key)))return false;
   const {task,cwd,baseDir}=scope;

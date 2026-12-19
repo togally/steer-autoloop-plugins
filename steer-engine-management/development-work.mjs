@@ -457,7 +457,7 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
     for(const [i,repo] of scope.repos.entries()){
       if(repo.kind!=='code'||github[i][0]===github[i][1])continue;
       if(!completed)throw new DeliveryError('声明不涉及却修改了代码仓，未推送');
-      const names=await git(repo,'diff-index','--cached','--name-only','--no-renames','-z',repo.before,'--');
+      const names=await git(repo,'diff-index','--cached','--name-only','--no-renames','-z',repo.tree||repo.before,'--');
       if(names.split('\0').some(implementationFile))initial.codeRepository=i;
     }
     if(completed&&initial.codeRepository===undefined)throw new DeliveryError('缺少实际代码变更，未推送');

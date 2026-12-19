@@ -1,3 +1,4 @@
+import {checkPermit,prepareReconcile,reconcileHint,requireReconciled} from './rd-reconcile.mjs';
 import {stageRenumber} from './rd-renumber.mjs';
 import {swiftCache,NetworkFailure,pushWithReadback} from './delivery-recovery.mjs';
 import {hasGuidance} from './development-guidance.mjs';
@@ -54,6 +55,8 @@ export async function git(r, ...args) {
       {cwd:r.meta, env, timeout:90000, maxBuffer:args[0]==='cat-file'&&args[1]==='blob'?12*1024*1024:1048576});
     return stdout.trimEnd();
   } catch (error) {
+    if(args[0]==='merge-tree'&&args[1]==='--write-tree'&&args[2]==='--no-messages'&&args[3]==='-z'&&
+       error.code===1&&!error.stderr&&typeof error.stdout==='string')return error.stdout;
     if (args[0]==='check-ignore' && error.code===1) return false;
     if (args[0]==='grep' && error.code===1 && !error.stderr) return '';
     if (['push','ls-remote'].includes(args[0]) && /Could not resolve host|Connection (?:timed out|reset)|Failed to connect|HTTP (?:502|503|504)|returned error: 50[234]|Operation timed out/i.test(error.stderr||'')) {
@@ -165,6 +168,9 @@ export async function checkout(scope) {
     }));
     r.remote=tips.get(r.ref)||'';
     // 迁移校验依赖本轮远端基准，与旧任务是否开通自动返工无关。仓库输入不能注入缓存。
+    delete r.tree;
+    delete r.base;
+    delete r.baseRef;
     delete r.migrationFiles;
     delete r.migrationBase;
     if(r.kind==='code'&&tips.has(baseRef))r.migrationBase=tips.get(baseRef);
@@ -186,7 +192,6 @@ export async function checkout(scope) {
     const cache=scope.home && join(scope.home,'steer-node','module-cache',row.path+'.git');
     // 文档验收随原检出读取有界历史。只取本轮受信分支，绝不按文中链接访问网络。
     const checkDocs=documents&&row.kind==='docs';
-    if(checkDocs)delete r.tree;
     const opts=['fetch','--no-tags','--no-recurse-submodules',checkDocs&&r.remote?'--depth=128':'--depth=1'];
     if (cache && existsSync(cache) && realpathSync(cache)===cache) {
       const mirror={...r,meta:cache};
@@ -215,6 +220,7 @@ export async function checkout(scope) {
         await git(r,'merge-base','--is-ancestor',initial,r.before);
         r.before=initial;
       }
+      if(!integrate)await prepareReconcile(scope,r,baseRef,tips.get(baseRef));
       if (integrate) {
         r.baseRef=baseRef;
         r.base=tips.get(baseRef);
@@ -249,12 +255,21 @@ export async function checkout(scope) {
   // 先校验整组，再持久化基线。空租约确保并发创建不会覆盖现有分支。
   if (policy && !input.kickoff) {
     if (!saved) writeFileSync(pinFile,JSON.stringify(pins),{flag:'wx',mode:0o600});
-    for (const r of scope.repos) {
-      if (!r.remote) {
-        await git(r,'push','--no-follow-tags','--force-with-lease='+r.ref+':',r.url,r.before+':'+r.ref);
-        r.remote=r.before;
-      }
+    const verify=async r=>{
       if (await remote(r)!==r.remote) throw new DeliveryError(r.path+' · 任务分支创建后核验失败');
+    };
+    // 已存在分支只读并行，等同批全部结束再退出。首次创建仍逐仓写入并立即回读。
+    const existing=scope.repos.filter(r=>r.remote);
+    for(let i=0;i<existing.length;i+=4){
+      const results=await Promise.allSettled(existing.slice(i,i+4).map(verify));
+      const failed=results.find(v=>v.status==='rejected');
+      if(failed)throw failed.reason;
+    }
+    for (const r of scope.repos) {
+      if(r.remote)continue;
+      await git(r,'push','--no-follow-tags','--force-with-lease='+r.ref+':',r.url,r.before+':'+r.ref);
+      r.remote=r.before;
+      await verify(r);
     }
   }
 }
@@ -327,7 +342,8 @@ export function instructions(scope) {
   }
   if (!scope.repos) return '';
   return ['已从 GitHub 检出本任务仓库。目录对应关系如下',
-    ...scope.repos.map(r => r.prefix+' · '+(r.kind==='code'?'代码':'文档')+' · '+(scope.input.branchPolicy?r.ref:r.branch)+' · '+r.before+(r.tree?' 已集成 '+r.base+'，须验证合并结果':'')),
+    ...scope.repos.map(r => r.prefix+' · '+(r.kind==='code'?'代码':'文档')+' · '+(scope.input.branchPolicy?r.ref:r.branch)+' · '+r.before+(reconcileHint(r)?' 合并预览，待解决冲突 '+r.base:r.tree?' 已集成 '+r.base+'，须验证合并结果':'')),
+    ...scope.repos.map(reconcileHint).filter(Boolean),
     ...(scope.input.quality?.documentScope===true?scope.documentProofs||[]:[]),
     scope.input.documentationDelivery===1?
       '本轮是文档开发。只改一个 docs 文档仓库，按已确认范围交付读者能直接使用的完整 Markdown 正文，'+
@@ -363,6 +379,7 @@ export async function planPush(scope, files) {
       await git(r,'update-index','--add','--cacheinfo',tracked.slice(0,6)||'100644',blob,name);
     }
     await stageRenumber(r,files);
+    await requireReconciled(r,files);
     // 用清单制备的同一个索引复查本轮和原轮，归档不能掩盖清单以外的修改。
     for(const view of scope.sourceWorkspace?[r,{...r,dir:join(scope.sourceWorkspace,r.prefix)}]:[r]){
       if(realpathSync(view.dir)!==view.dir || await git(view,'diff','--no-ext-diff','--name-only','-z'))
@@ -425,6 +442,7 @@ export async function publish(scope,signal) {
         await pushWithReadback(r,remote,async repo=>{
           // 每次网络重试也重新查询取消状态，不允许早先的授权快照代替当前状态。
           if(scope.input.repair)await scope.checkActive?.();
+          await checkPermit(scope,repo);
           await git(repo,'push','--no-follow-tags',repo.url,repo.after+':'+repo.ref);
         },signal);
       }catch(error){
