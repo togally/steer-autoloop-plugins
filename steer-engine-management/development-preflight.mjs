@@ -196,6 +196,11 @@ export function qualityRules(input){
       q.development!==undefined&&(!development||design||input.codeDelivery!==1||input.documentationDelivery!=null||
         (input.config?.stepType||input.config?.type)!=='rd.develop'||![8,9,24].includes(input.config?.key)||
         q.kind!==(input.config.key===8?'java':'general')||input.review||input.repair||input.returnToReview!=null||input.rerunOf)||
+      q.documentScope!==undefined&&(q.documentScope!==true||q.kind!=='general'||
+        (input.config?.stepType||input.config?.type)!=='rd.verify'||![10,11,12,14,22,23].includes(input.config?.key)||
+        input.review||input.repair||input.returnToReview!=null||input.rerunOf||input.codeDelivery!=null||
+        input.documentationDelivery!=null||!input.repositories?.some(r=>r.kind==='docs')||
+        !['@role/steer-branch-management','@role/steer-branch-integration'].includes(input.branchPolicy?.skill))||
       q.due.length>8||q.carry!=null&&typeof q.carry!=='string'||
       q.targets.some(t=>!Number.isSafeInteger(t?.step)||t.step<=input.step||!text(t.name)||!text(t.role)||!kind(t.kind)||
         t.integration!==undefined&&(!design&&!development||t.integration!==true||t.kind!=='general')||
