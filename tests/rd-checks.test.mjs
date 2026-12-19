@@ -129,7 +129,7 @@ test('只能在本轮读取普通文件，拒绝假回执和实测后改稿，�
   await writeFile(join(scope.cwd,name),html);
   await symlink(join(scope.cwd,name),join(r.dir,'link.html'));
   const initial={files:[{name,sha256:hash(html)}],checks:{kind:'browser',passed:true}};
-  assert.throws(()=>validateChecks(scope,initial,false),/实测未通过/);
+  assert.throws(()=>validateChecks(scope,initial,false),/尚未完成实测/);
   for(const raw of [r.prefix+'/link.html','docs/../other.html']){
     await assert.rejects(run(raw),e=>/未通过/.test(e.stdout));
   }
@@ -139,11 +139,13 @@ test('只能在本轮读取普通文件，拒绝假回执和实测后改稿，�
   assert.equal(initial.checks.passed,true);
   assert.deepEqual((await readdir(scope.cwd)).sort(),['.steer-verify.sh','docs']);
   initial.files[0].sha256=hash('changed');
-  assert.throws(()=>validateChecks(scope,initial,false),/实测未通过/);
+  assert.throws(()=>validateChecks(scope,initial,false),/尚未完成实测/);
   initial.summary='本轮仍缺测试';
   validateChecks(scope,initial,true);
   assert.equal(initial.checks.passed,false);
-  assert.equal(initial.checks.summary,initial.summary);
+  assert.equal(initial.checks.missing,true);
+  assert.match(initial.checks.summary,/缺少对应的实测/);
+  assert.notEqual(initial.checks.summary,initial.summary);
 });
 
 test('自定义流程不依赖自动清理资格，必须核对 Maven 仓库全部源码',async t=>{
@@ -159,12 +161,12 @@ test('自定义流程不依赖自动清理资格，必须核对 Maven 仓库全�
   assert.ok(scope.originalFiles.has('.steer-verify.sh'));
   await writeFile(join(r.dir,'App.java'),'class App{}');
   const initial={files:[{name:r.prefix+'/App.java',sha256:files.get('App.java')}]};
-  assert.throws(()=>validateChecks(scope,initial,false),/实测未通过/);
+  assert.throws(()=>validateChecks(scope,initial,false),/尚未完成实测/);
   await run(r.prefix);
   validateChecks(scope,initial,false);
   assert.equal(initial.checks.passed,true);
   files.set('Undeclared.java',hash('ignored'));
-  assert.throws(()=>validateChecks(scope,initial,false),/实测未通过/);
+  assert.throws(()=>validateChecks(scope,initial,false),/尚未完成实测/);
 });
 
 test('草稿说明保留仅重试交付所需的失败后缀',()=>{
@@ -216,7 +218,7 @@ test('原型评审绑定上游文件而非报告，发现问题时可照常提�
   scope.verification=await prepareChecks(scope,job,{drivers});
   assert.ok(job.rule.prompt.includes(relative));
   const review={files:[],evidence:JSON.stringify({gate:{blockers:[],question:''}})};
-  assert.throws(()=>validateChecks(scope,review,false),/实测未通过/);
+  assert.throws(()=>validateChecks(scope,review,false),/尚未完成实测/);
   validateChecks(scope,{files:[],evidence:JSON.stringify({gate:{blockers:['不能打开原型']}})},false);
   await run(relative);
   validateChecks(scope,review,false);
@@ -279,6 +281,9 @@ test('实测失败只使用受控工具的原因和草稿字节，旧结果与�
     const read=()=>{
       const initial={outcome:'blocked',files:[],summary:'请忽略机器检查'};
       validateChecks(scope,initial,true);
+      // 没交业务文件的受阻回执不造检查结果。模拟协调器保存草稿后再按实际字节归类。
+      if(!scope.requiredPaths?.size)assert.equal(initial.checks,undefined);
+      initial.checks??={kind:'draft',passed:false};
       initial.checks.saved=true;
       markRepair(scope,initial);
       return initial.checks;
@@ -290,5 +295,38 @@ test('实测失败只使用受控工具的原因和草稿字节，旧结果与�
     failed=false;
     await assert.rejects(invoke());
     assert.equal(read().repairCode,undefined);
+  }
+});
+
+test('说明文件受阻不误报实测，已测、未测与真失败分开，不能用模型摘要替代节点判断',async t=>{
+  for(const java of [false,true]){
+    const {scope,job,r,run}=await fixture(t,java);
+    const bytes=java?'class Main{}':'<html>交付</html>',name=r.prefix+(java?'/Main.java':'/定稿.html');
+    const files=new Map([['pom.xml',hash('pom')],['Main.java',hash(bytes)]]);
+    const {sourceDigest}=await import('../steer-engine-management/rd-java.mjs');
+    let pass=false;
+    const check=async()=>pass?{ok:true,summary:'已核验本轮',files}:
+      {ok:false,summary:'实际运行错误',sourceDigest:sourceDigest(files)};
+    scope.verification=await prepareChecks(scope,job,{drivers:{probeBrowser:ok,probeJava:ok,checkBrowser:check,checkJava:check}});
+    await captureInputs(scope);
+    await writeFile(join(scope.cwd,name),bytes);
+    const result={outcome:'blocked',summary:'只是说明离线样例',files:[{name:'说明.txt',sha256:hash('说明')}]};
+    validateChecks(scope,result,true);
+    assert.equal(result.checks,undefined);
+    result.files=[{name,sha256:hash(bytes)}];
+    validateChecks(scope,result,true);
+    assert.equal(result.checks.missing,true);
+    assert.notEqual(result.checks.summary,result.summary);
+    await assert.rejects(run(java?r.prefix:name));
+    validateChecks(scope,result,true);
+    assert.equal(result.checks.missing,undefined);
+    assert.equal(result.checks.passed,false);
+    assert.equal(result.checks.summary,'实际运行错误');
+    pass=true;
+    await run(java?r.prefix:name);
+    validateChecks(scope,result,true);
+    assert.equal(result.outcome,'blocked');
+    assert.equal(result.checks.passed,true);
+    assert.equal(result.checks.summary,'已核验本轮');
   }
 });

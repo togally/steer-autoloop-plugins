@@ -174,6 +174,11 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     const active=scopes.get(run);
     const finishing=kind==='run'&&req.url.endsWith('/result')&&active&&active.token===token;
     if(finishing)active.verification?.close();
+    // 旁路只接受本轮答复，模型附带的通知、续办和其他原生指令均不透传。
+    if(finishing&&active.inquiry&&payload?.outcome==='done'){
+      payload={outcome:'done',summary:payload.summary};
+      packet.payload=payload;
+    }
     if(finishing&&active.input.workDraft&&(payload?.outcome==='failed'||exhausted(payload))){
       active.savedWork??=saveWorkDraft(home,active);
       // 有可接续源码时结束本次领取。原生自动重派相同事件将失去新的草稿身份。
@@ -211,7 +216,7 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
           await upload(rpc,{run,token},cancel.signal,proof.transfer);
           delete proof.transfer;
         }
-        if(!proof&&scope.input.handoff)throw new DeliveryError('未取得可核对的成果或交接记录');
+        if(!proof&&(scope.inquiry||scope.input.handoff))throw new DeliveryError('未取得可核对的成果或交接记录');
         // 降为 blocked 时，用实测结论同步原生摘要，否则引擎无法核对同一份回执。
         if(proof&&proof.summary!==payload.summary)packet.payload={...packet.payload,summary:proof.summary};
         packet.proof=proof;
@@ -220,7 +225,9 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
           active.savedWork??=saveWorkDraft(home,active);
           await active.savedWork;
         }
-        if(scopes.get(run)?.input.handoff&&!(error instanceof DeliveryError)){
+        if(active?.inquiry){
+          packet.payload={outcome:'cancelled',summary:'答复记录不完整，请再次提问。原成果未改变。'};
+        }else if(scopes.get(run)?.input.handoff&&!(error instanceof DeliveryError)){
           packet.payload={outcome:'cancelled',summary:'交付待核对，文件或归档校验中断，请核对原工作区和远端提交'};
         }else if(scopes.get(run)?.input.handoff&&error instanceof DeliveryError){
           packet.payload={outcome:'cancelled',summary:'交付待核对，'+error.message.slice(0,430)};

@@ -280,7 +280,8 @@ test('真实改动缺测时不推送，回执、交接和台账均记受阻，�
   assert.equal(data.checks.passed,false);
   assert.equal(data.checks.repairCode,'TEST_MISSING');
   assert.match(data.checks.fingerprint,/^[a-f0-9]{64}$/);
-  assert.match(data.summary,/实测未通过/);
+  assert.match(data.summary,/尚未完成实测/);
+  assert.equal(data.checks.missing,true);
   assert.match(readFileSync(join(first.doc,'progress.xml'),'utf8'),/state="blocked"/);
   assert.equal(JSON.parse(readFileSync(join(first.doc,'read-11.json'))).outcome,'blocked');
   const changed=await open(2,(_,job)=>job.agent.model='other');
@@ -375,7 +376,7 @@ test('失败操作随草稿加密，漏跑、跨文件复测和删断言均不�
   const verify=()=>validateChecks(second,initial,false);
   await assert.rejects(second.run('docs/team/notes/其他.html','--replay','101'));
   await second.run(name,...path.slice(0,-1),'text:首页');
-  assert.throws(verify,/实测未通过/);
+  assert.throws(verify,/尚未完成实测/);
   await assert.rejects(second.run(name,'--replay','101'),e=>e.stdout.includes('--correct 101'));
   await assert.rejects(second.run(name,'--correct','101',...path.slice(0,-1)),e=>e.stdout.includes('不能删除'));
   assert.throws(verify,/实测未通过/);
@@ -386,7 +387,7 @@ test('失败操作随草稿加密，漏跑、跨文件复测和删断言均不�
   writeFileSync(join(second.cwd,name),updated);
   initial.files[0].sha256=createHash('sha256').update(updated).digest('hex');
   await second.run(name,...path.slice(0,-1),'text:首页');
-  assert.throws(verify,/实测未通过/);
+  assert.throws(verify,/尚未完成实测/);
   await second.run(name,'--replay','101');
   verify();
   assert.equal(initial.checks.passed,true);
