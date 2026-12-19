@@ -1,5 +1,6 @@
 // 只对运维逐件确认未投产、任务分支独有且恰好撞号的 Flyway SQL 开放原文换号。
 // 核准记录位于沙箱之外，绑定仓库、基准、任务头和完整内容。提示词本身没有授权效力。
+import {permittedPeer} from './rd-migrations.mjs';
 import {lstat,readFile,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
 import {git,DeliveryError} from './development-github.mjs';
@@ -29,7 +30,10 @@ export async function renumberGuide(scope,repo){
   if(!old||!next||old[1]!==next[1]||old[3]!==next[3]||+old[2]>=+next[2])return '';
   const versions=repo.migrationFiles.filter(f=>f.startsWith(old[1]))
     .map(f=>/^V(\d+)(?:[._]\d+)*__/.exec(f.slice(old[1].length))).filter(Boolean).map(m=>Number(m[1]));
-  if(!versions.includes(+old[2])||versions.some(n=>n>=+next[2])||repo.migrationFiles.includes(p.from))return '';
+  if(versions.some(n=>n>=+next[2])||repo.migrationFiles.includes(p.from))return '';
+  if(p.peerHead!=null||p.peerRef!=null){
+    if(!permittedPeer(repo,p,old[1],old[2],next[2]))return '';
+  }else if(!versions.includes(+old[2]))return '';
   const listed=await git(repo,'ls-tree','-z',repo.before,'--',p.from,p.to);
   if(listed!=='100644 blob '+p.blob+'\t'+p.from+'\0')return '';
   const origin=await git(repo,'log','-1','--format=%s',repo.before,'--',p.from);

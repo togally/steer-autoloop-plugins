@@ -22,3 +22,21 @@ test('无新策略时不访问基准，版本无效拒绝继续',async()=>{
   assert.equal(await migrationConflict({},input),undefined);
   await assert.rejects(migrationConflict({migrationBase:'untrusted'},input));
 });
+
+test('两次开发推送按仓库串行，异常后释放，取消排队不会抢先推送，无关仓库不占用',async()=>{
+  const {serialPublish}=await import('../steer-engine-management/rd-migrations.mjs');
+  const project={path:'example/app',ref:'refs/heads/steer/11111111-1111-1111-1111-111111111111/code',
+    migrationBase:'a'.repeat(40),kind:'code',url:'fixture',before:'b',after:'c'};
+  const controller=new AbortController(),order=[];
+  const first=serialPublish([project],null,async()=>{order.push(1);await hold;throw Error('stop');});
+  let finish;
+  const hold=new Promise(resolve=>{finish=resolve;});
+  const cancelled=serialPublish([project],controller.signal,()=>order.push(2));
+  controller.abort();
+  const last=serialPublish([{...project,path:'Example/App'}],null,()=>order.push(3));
+  await serialPublish([{...project,path:'example/other'}],null,()=>order.push(4));
+  assert.deepEqual(order,[1,4]);
+  finish();
+  await Promise.all([assert.rejects(first,/stop/),assert.rejects(cancelled,/abort/i),last]);
+  assert.deepEqual(order,[1,4,3]);
+});

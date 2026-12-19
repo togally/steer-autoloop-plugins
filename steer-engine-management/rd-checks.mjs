@@ -180,7 +180,9 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
   const token='.steer-verify-'+randomBytes(8).toString('hex');
   if(!browser&&!plan.verify){
     for(const repo of plan.repos){
-      const guide=await migrationGuide(repo,lifetime);
+      const developer=scope.draftWorker&&[8,13].includes(scope.input.config.key)&&
+        scope.input.branchPolicy?.skill==='@role/steer-branch-management';
+      const guide=await migrationGuide(repo,lifetime,developer);
       const move=await renumberGuide(scope,repo);
       lifetime.throwIfAborted();
       if(move)job.rule.prompt+='\n'+repo.prefix+' '+move;

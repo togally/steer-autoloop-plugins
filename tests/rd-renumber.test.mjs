@@ -84,3 +84,36 @@ test('没有实测、脚本被改、旧路径仍在受测集合时不能制备�
   await assert.rejects(planPush(scope,files),/核准或实测/);
   assert.equal(repo.after,undefined);
 });
+
+test('并行任务重号必须有独立的精确批准，不能拿主线、同名历史或过期的分支许可替代',async t=>{
+  const {inspectParallel,migrationConflict,checkParallel}=await import('../steer-engine-management/rd-migrations.mjs');
+  const {scope,repo,approve,files,move}=await fixture(t);
+  repo.migrationFiles=[path+'V3__old.sql'];
+  repo.url='https://github.com/example/application.git';
+  const ref='refs/heads/steer/'+randomUUID()+'/code',head='1'.repeat(40);
+  const permit={peerRef:ref,peerHead:head};
+  const signal=new AbortController().signal;
+  const lookup=async()=>[{ref,head,files:[path+'V04_0__parallel.sql',path+'V6__in_use.sql']}];
+  await approve(permit);
+  assert.equal(await renumberGuide(scope,repo),'');
+  await inspectParallel(repo,signal,lookup);
+  for(const patch of [{},{peerHead:head},{...permit,peerHead:'a'.repeat(40)},
+    {...permit,peerRef:repo.ref},{...permit,to:path+'V6__feature.sql'}]){
+    await approve(patch);
+    assert.equal(await renumberGuide(scope,repo),'');
+  }
+  assert.equal(await migrationConflict(repo,new Map([[from,'hash']]),signal),undefined);
+  const candidate=await migrationConflict(repo,new Map([[path+'V6_00__new.sql','hash']]),signal);
+  assert.match(candidate.summary,/V6/);
+  await approve(permit);
+  assert.match(await renumberGuide(scope,repo),/V4__feature.sql.*V7__feature.sql/);
+  await move();
+  validateChecks(scope,{files},false);
+  await planPush(scope,files);
+  await checkParallel(repo,signal,lookup);
+  await assert.rejects(checkParallel(repo,signal,async()=>[]),/未能复核/);
+  await assert.rejects(checkParallel(repo,signal,async()=>[...await lookup(),{
+    ref:'refs/heads/steer/'+randomUUID()+'/code',head:'b'.repeat(40),files:[path+'V7__new.sql']
+  }]),/V7/);
+  await assert.rejects(checkParallel(repo,signal,async()=>{throw Error('not for output');}),/未能复核/);
+});
