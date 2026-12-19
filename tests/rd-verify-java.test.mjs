@@ -155,3 +155,26 @@ test('节点仅为可实测 Java 的测试岗位提供规范，保留明确选�
     assert.equal(await javaTestGuide(scope),false);
   }
 });
+
+test('缩进合并限定自动联调、冻结提交与原树复测，禁止在测试步骤改动代码或用模型说明代替',async t=>{
+  const {canInspectIndent,markIndentCandidate,canDeliverTree}=await import('../steer-engine-management/rd-merge-guard.mjs');
+  const {scope,input,repo,open,run}=await fixture(t,22);
+  repo.base='a'.repeat(40);repo.before=repo.remote='b'.repeat(40);
+  const request={...input,mode:'auto',branchPolicy:{...input.branchPolicy,heads:[[repo.before,repo.before]]}};
+  const claim=(extra={})=>canInspectIndent({repos:[],draftWorker:true,input:{...request,...extra}},repo);
+  assert.ok(claim());
+  for(const extra of [{mode:'manual'},{migration:{}},{repair:{}},{authorizedAction:true},
+    {quality:{version:1,documentScope:true}},{config:{type:'rd.verify',key:46}},{branchPolicy:policy(12)}])
+    assert.ok(!claim(extra));
+  markIndentCandidate(repo,repo.tree);
+  const check=await open();
+  assert.equal(check.plan.required,true);
+  assert.throws(()=>validateChecks(scope,report(),false),/尚未完成实测/);
+  assert.equal(canDeliverTree(repo,repo.tree),false);
+  await run();
+  validateChecks(scope,report(),false);
+  assert.equal(canDeliverTree(repo,repo.tree),true);
+  assert.equal(canDeliverTree(repo,'f'.repeat(40)),false);
+  repo.base='c'.repeat(40);
+  assert.equal(canDeliverTree(repo,repo.tree),false);
+});

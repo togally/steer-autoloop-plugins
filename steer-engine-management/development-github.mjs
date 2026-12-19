@@ -1,3 +1,4 @@
+import {canInspectIndent,markIndentCandidate,canDeliverTree,requiresIndentTest} from './rd-merge-guard.mjs';
 import {checkPermit,prepareReconcile,reconcileHint,requireReconciled} from './rd-reconcile.mjs';
 import {checkParallel,serialPublish} from './rd-migrations.mjs';
 import {stageRenumber} from './rd-renumber.mjs';
@@ -240,7 +241,16 @@ export async function checkout(scope) {
           if (await git(r,'merge-base',r.before,r.base)!==r.base) {
             if ([15,16,46].includes(input.config.key)) throw new DeliveryError(row.path+' · 基准更新，请重新集成并回归后再提审');
             try { r.tree=await git(r,'merge-tree','--write-tree',r.before,r.base); }
-            catch { throw new DeliveryError(row.path+' · 分支集成冲突，请人工处理并回归'); }
+            catch {
+              // 仅在真实测试步骤尝试可逐字复演的 Java 缩进冲突，任何歧义仍返回开发解决。
+              const conflict=new DeliveryError(row.path+' · 分支集成冲突，需退回开发处理并回归');
+              if(!canInspectIndent(scope,r))throw conflict;
+              try{
+                const {indentMerge}=await import('./rd-indent-merge.mjs');
+                r.tree=await indentMerge(r,git);
+                markIndentCandidate(r,r.tree);
+              }catch{throw conflict;}
+            }
           }
         }
       }
@@ -334,6 +344,7 @@ export function instructions(scope) {
   return ['已从 GitHub 检出本任务仓库。目录对应关系如下',
     ...scope.repos.map(r => r.prefix+' · '+(r.kind==='code'?'代码':'文档')+' · '+(scope.input.branchPolicy?r.ref:r.branch)+' · '+r.before+(reconcileHint(r)?' 合并预览，待解决冲突 '+r.base:r.tree?' 已集成 '+r.base+'，须验证合并结果':'')),
     ...scope.repos.map(reconcileHint).filter(Boolean),
+    ...scope.repos.filter(requiresIndentTest).map(r=>r.prefix+' 已核对缩进合并。必须在本轮原树上运行节点 Java 验收，不能改动代码。请复核双方业务行为。'),
     ...(scope.input.quality?.documentScope===true?scope.documentProofs||[]:[]),
     scope.input.documentationDelivery===1?
       '本轮是文档开发。只改一个 docs 文档仓库，按已确认范围交付读者能直接使用的完整 Markdown 正文，'+
@@ -382,6 +393,7 @@ export async function planPush(scope, files) {
       scope.excludedCaches=(scope.excludedCaches||0)+other.length;
     }
     const tree=await git(r,'write-tree');
+    if(!canDeliverTree(r,tree))throw new DeliveryError('合并树与本轮 Java 实测不一致，未推送');
     r.after=r.before;
     if (r.tree || tree!==await git(r,'rev-parse',r.before+'^{tree}')) {
       r.after=await git(r,'commit-tree',tree,'-p',r.before,...(r.tree?['-p',r.base]:[]),'-m',
