@@ -365,3 +365,22 @@ test('说明文件受阻不误报实测，已测、未测与真失败分开，�
     assert.equal(result.checks.summary,'已核验本轮');
   }
 });
+
+test('老任务未开启自动返工仍显示真实迁移基准并传给隔离验收',async t=>{
+  const {scope,job,r,run}=await fixture(t,true);
+  await git(r,'commit','-m','base');
+  r.before=r.migrationBase=await git(r,'rev-parse','HEAD');
+  r.migrationFiles=['src/main/resources/steer-migration/V9__old.sql',
+    'src/main/resources/steer-migration/V81__latest.sql','src/main/resources/db/migration/V2_7__base.sql'];
+  let checked;
+  const drivers={probeJava:ok,checkJava:async (dir,options)=>{
+    checked=options.migrationRepo;
+    return {ok:true,files:new Map([['pom.xml',hash('pom')]]),summary:'已核对'};
+  }};
+  scope.verification=await prepareChecks(scope,job,{drivers});
+  assert.match(job.rule.prompt,/steer-migration 最高 V81.*db\/migration 最高 V2\.7/);
+  assert.doesNotMatch(job.rule.prompt,/latest\.sql/);
+  assert.equal(scope.repairAgent,undefined);
+  await run(r.prefix);
+  assert.equal(checked,r);
+});

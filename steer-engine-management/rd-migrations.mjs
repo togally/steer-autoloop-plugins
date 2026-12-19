@@ -37,6 +37,37 @@ async function baseline(repo,signal){
   return repo.migrationFiles;
 }
 
+function highest(versions){
+  return [...versions.keys()].sort((left,right)=>{
+    const a=left.split('.').map(Number),b=right.split('.').map(Number);
+    for(let i=0;i<Math.max(a.length,b.length);i++){
+      const delta=(a[i]||0)-(b[i]||0);
+      if(delta)return delta;
+    }
+    return 0;
+  }).at(-1);
+}
+
+// 提前告知真实基准的版本上界，不能把推荐当成版本预留，最终仍以隔离验收为准。
+export async function migrationGuide(repo,signal){
+  if(!repo.migrationBase)return '';
+  let names;
+  try{
+    names=await baseline(repo,signal);
+  }catch{
+    signal.throwIfAborted();
+    return '迁移基准暂时无法读取，含迁移的仓库仍需在 Java 验收时核对。';
+  }
+  const heads=[];
+  for(const dir of locations){
+    const last=highest(group(names,dir));
+    if(last)heads.push(dir+' 最高 V'+last);
+  }
+  if(!heads.length)return '';
+  return '本轮远端迁移基准：'+heads.join('，')+'。核对草稿和任务分支。只可调整本任务新建、未提交且确认从未应用的草稿，'+
+    '避免与基准或并行任务重号。已提交、已应用或状态不明时保留原件，不重写历史。';
+}
+
 export async function migrationConflict(repo,files,signal){
   if(!repo?.migrationBase)return;
   const conflicts=new Set();
