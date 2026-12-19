@@ -173,7 +173,7 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     const run=Number(req.url.split('/')[3]);
     const active=scopes.get(run);
     const finishing=kind==='run'&&req.url.endsWith('/result')&&active&&active.token===token;
-    if(finishing)active.verification?.close();
+    if(finishing)closeChecks(active);
     // 旁路只接受本轮答复，模型附带的通知、续办和其他原生指令均不透传。
     if(finishing&&active.inquiry&&payload?.outcome==='done'){
       payload={outcome:'done',summary:payload.summary};
@@ -247,7 +247,7 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
         answer.status < 200 || answer.status > 599) return reply(res,503,{error:'Worker MQTT 通道未就绪'});
     if (kind === 'work' && answer.status === 200) {
       authenticated();
-      for(const id of answer.payload?.cancel||[])scopes.get(Number(id))?.verification?.close();
+      for(const id of answer.payload?.cancel||[])closeChecks(scopes.get(Number(id)));
       isolateMailTriage(answer.payload?.job?.context);
       const job=answer.payload?.job;
       if(job?.development){
@@ -256,13 +256,13 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
           const {engineId,workerKey,clientId}=connection;
           const scope=await prepareDevelopment(home,job,{engineId,workerKey,clientId},signal,
             AbortSignal.any([signal,cancel.signal]));
-          if(cancel.signal.aborted){scope.verification?.close();return;}
+          if(cancel.signal.aborted){closeChecks(scope);return;}
           if(job.development.deliveryOnly){
             answer.payload.job=null;
             if(!await recoverRun(rpc,job,scope,AbortSignal.any([signal,cancel.signal])))
               return reply(res,503,{error:'交付回执未确认，请核对原运行'});
           }else{
-            scopes.get(job.run)?.verification?.close();
+            closeChecks(scopes.get(job.run));
             scope.token=job.token;
             scopes.set(job.run,scope);
           }
@@ -300,4 +300,10 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     stop();
     throw error;
   }
+}
+
+
+function closeChecks(scope){
+  scope?.ui?.close();
+  scope?.verification?.close();
 }

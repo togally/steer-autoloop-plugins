@@ -1,3 +1,4 @@
+import {prepareUi} from './rd-ui.mjs';
 import {supplyFrontend} from './rd-frontend.mjs';
 import {configureRepair,prepareRepair} from './rd-repair.mjs';
 import {taskPrompt} from './development-guidance.mjs';
@@ -408,8 +409,11 @@ export async function prepareGithub(scope,job) {
       if(recovery.summary)job.rule.prompt+='\n'+recovery.summary;
       scope.restored=!!recovery.restored;
       await prepareRepair(scope,job);
+      // 自测脚本退出时会清理，不计入仓库输入快照。
+      scope.ui=await prepareUi(scope,job,{signal:scope.workerSignal});
     }
   }catch(error){
+    scope.ui?.close();
     scope.verification?.close();
     throw error;
   }

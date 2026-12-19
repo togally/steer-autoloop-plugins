@@ -1,0 +1,177 @@
+// 仅供开发现场排错。单文件由任务生成，不能证明其对应某次提交，结果永不进入正式验收。
+import {randomBytes} from 'node:crypto';
+import {constants} from 'node:fs';
+import {lstat,open,realpath,unlink} from 'node:fs/promises';
+import {basename,dirname,join} from 'node:path';
+import {checkBrowser,maxHtml} from './rd-browser.mjs';
+import {routes,usage} from './rd-interactions.mjs';
+
+const page='.steer-ui.html',tool='.steer-ui.sh',maxRequest=65536,maxRuns=8;
+const invalid='请核对工作区根的 .steer-ui.html，须为非空、无链接的 UTF-8 单文件，最多 12 MiB。';
+const help='用法 sh .steer-ui.sh --steps Tab "focus:查看" Enter "text:详情"\n'+
+  usage.split('\n').slice(1,8).join('\n');
+
+// 与正式检查分开。调用者只能给出按键和断言，不能传文件、脚本、URL、浏览器参数或执行器。
+function requestScript(token){
+  return `#!/bin/sh
+set -eu
+if [ "$#" = 1 ] && [ "$1" = --help ]; then
+cat <<'STEER_HELP'
+${help}
+STEER_HELP
+exit 0
+fi
+test "$#" -ge 2 && test "$#" -le 105 && test "$1" = --steps || { echo '请用 --help 核对参数。'; exit 2; }
+for arg do
+  case "$arg" in *'
+'*) echo '每个参数限一行。'; exit 2;; esac
+done
+umask 077
+set -C
+key=${token}.$$
+trap 'unlink "$key.tmp" 2>/dev/null || :; unlink "$key.out" 2>/dev/null || :' EXIT
+printf '%s\\n' "$$" "$@" > "$key.tmp"
+test "$(wc -c < "$key.tmp")" -le ${maxRequest} || { echo '操作参数过长。'; exit 2; }
+mv "$key.tmp" ${token}.ask
+i=0
+while [ ! -s "$key.out" ]; do
+  i=$((i+1))
+  if [ "$i" -ge 90 ] || [ ! -f .steer-ui.sh ]; then echo '离线自测未完成。'; exit 1; fi
+  sleep 1
+done
+test ! -L "$key.out" && test -f "$key.out" || exit 1
+cat "$key.out"
+grep -q '^离线自测通过 ' "$key.out"
+`;
+}
+
+function allowed(scope,job){
+  const i=scope?.input,c=i?.config;
+  if(!scope?.draftWorker||!i?.handoff||i.githubDelivery!==true||i.authorizedAction!==false||
+    i.branchPolicy?.skill!=='@role/steer-branch-management'||i.documentationDelivery!=null||
+    i.authorization||i.kickoff||i.analysis||i.migration||i.alignment||i.deliveryOnly||i.codeReview||
+    i.readOnly||i.rerunOf||i.repair||i.review||scope.inquiry||!c||typeof job?.rule?.prompt!=='string'||
+    !['edit','full'].includes(job.agent?.access))return false;
+  const type=c.stepType||c.type;
+  if(!(type==='rd.develop'&&c.key===24&&i.codeDelivery===1||
+      type==='rd.verify'&&[10,11,12,14].includes(c.key)))return false;
+  const {task,cwd,baseDir}=scope;
+  return task===i.task&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(task)&&
+    /^round-[A-Za-z0-9]{6}$/.test(basename(dirname(cwd)))&&
+    cwd===join(baseDir,'.steer-tasks',task,basename(dirname(cwd)),'workspace')&&
+    scope.repos?.some(r=>r.kind==='code'&&/^code\/[\w-]+\/[\w-][\w.-]*$/.test(r.prefix)&&
+      r.dir===join(cwd,r.prefix));
+}
+
+const same=(a,b)=>a.dev===b.dev&&a.ino===b.ino;
+// 只在已固定的工作区根读单个普通文件。打开前后复查类型、硬链接和身份，按上限读，拒绝中途替换。
+async function readText(path,limit){
+  const prior=await lstat(path);
+  if(!prior.isFile()||prior.nlink!==1||!prior.size||prior.size>limit||await realpath(path)!==path)throw Error();
+  const file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try{
+    const first=await file.stat();
+    if(!same(first,prior)||first.nlink!==1||!first.isFile()||first.size!==prior.size)throw Error();
+    const bytes=Buffer.alloc(first.size+1);
+    const {bytesRead}=await file.read(bytes);
+    const after=await file.stat();
+    if(bytesRead!==first.size||after.size!==first.size||after.nlink!==1||after.ctimeMs!==first.ctimeMs||
+       !same(after,await lstat(path)))throw Error();
+    return new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,bytesRead));
+  }finally{await file.close();}
+}
+
+async function inspect(cwd,args,signal){
+  if(args.shift()!=='--steps'||args.pop()!=='')return '仅接受 --steps 和逐项操作参数。';
+  try{routes(args);}catch{return '请用 --help 核对操作名、参数与数量。';}
+  const html=await readText(join(cwd,page),maxHtml).catch(()=>null);
+  if(!html?.trim()||html.includes('\0'))return invalid;
+  signal.throwIfAborted();
+  return checkBrowser(html,{signal:AbortSignal.any([signal,AbortSignal.timeout(80000)]),
+    path:['--steps',...args],staticView:false});
+}
+
+// 准备或使用辅助工具失败都不影响接单及正式检查。任何时候都不执行仓库中的工具或构建脚本。
+export async function prepareUi(scope,job,{signal}={}){
+  let root;
+  try{
+    if(signal?.aborted||!allowed(scope,job))return;
+    root=await lstat(scope.cwd);
+    if(!root.isDirectory()||await realpath(scope.cwd)!==scope.cwd)return;
+  }catch{return;}
+  const {cwd}=scope;
+  const token='.steer-ui-'+randomBytes(12).toString('hex');
+  const request=join(cwd,token+'.ask');
+  const session=new AbortController();
+  const created=new Map();
+  let timer,expiry,pending,closing,count=0;
+  async function validRoot(){
+    return same(root,await lstat(cwd))&&await realpath(cwd)===cwd;
+  }
+  async function create(path,text){
+    if(!await validRoot())throw Error();
+    const file=await open(path,'wx',0o400);
+    try{
+      created.set(path,await file.stat());
+      await file.writeFile(text);
+    }finally{await file.close();}
+  }
+  async function handle(){
+    if(!await validRoot())return;
+    const raw=await readText(request,maxRequest).catch(async error=>{
+      if(error.code!=='ENOENT'&&await validRoot())await unlink(request).catch(()=>{});
+    });
+    if(!raw||session.signal.aborted)return;
+    await unlink(request);
+    const [id,...args]=raw.split('\n');
+    if(!/^[1-9]\d{0,9}$/.test(id))return;
+    count++;
+    const result=await inspect(cwd,args,session.signal).catch(()=>null);
+    if(session.signal.aborted)return;
+    const prefix=result?.ok?'离线自测通过 ':'离线自测未通过 ';
+    const note=typeof result==='string'?result:result?.summary||'未能完成隔离浏览器检查。';
+    await create(join(cwd,token+'.'+id+'.out'),prefix+note.slice(0,300)+'\n仅限合成页面，不能证明真实联调或正式验收。\n');
+  }
+  function close(){
+    if(closing)return closing;
+    clearInterval(timer);
+    clearTimeout(expiry);
+    signal?.removeEventListener('abort',close);
+    session.abort();
+    closing=(async()=>{
+      await pending;
+      if(!await validRoot())return;
+      for(const [path,stat] of created){
+        try{if(same(stat,await lstat(path)))await unlink(path);}catch{/* 已由沙箱清理。 */}
+      }
+      await unlink(request).catch(()=>{});
+    })().catch(()=>{});
+    return closing;
+  }
+  try{
+    await create(join(cwd,tool),requestScript(token));
+    if(signal?.aborted){await close();return;}
+    job.rule.prompt+='\n可选离线界面自测。仅在沙箱副本内从实际组件、合成数据和模拟宿主打包，内联全部 JS、CSS 和图标，'+
+      '生成工作区根 .steer-ui.html（最多 12 MiB）。不访问网络、账号、存储或本机服务。不要启动浏览器。'+
+      '在根目录执行 sh .steer-ui.sh --help，再串行运行 sh .steer-ui.sh --steps Tab "focus:查看" Enter "text:详情"（替换为实际操作）。'+
+      '由节点隔离浏览器检查 1280×800 和 375×667，每轮最多 '+maxRuns+' 次。仅作离线排错，不能证明源码一致、真实联调或替代正式检查。不要交付该文件和工具。';
+    signal?.addEventListener('abort',close,{once:true});
+    expiry=setTimeout(close,4*60*60*1000);
+    expiry.unref();
+    timer=setInterval(()=>{
+      if(pending||session.signal.aborted)return;
+      pending=handle().catch(()=>{}).finally(()=>{
+        pending=undefined;
+        if(count>=maxRuns&&!session.signal.aborted){
+          // 给最后一次调用留出取回结果的时间，此后不得再启动浏览器。
+          clearInterval(timer);
+          clearTimeout(expiry);
+          expiry=setTimeout(close,3000);
+          expiry.unref();
+        }
+      });
+    },250);
+    timer.unref();
+    return {close};
+  }catch{await close();}
+}
