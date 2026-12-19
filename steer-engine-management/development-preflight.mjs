@@ -225,12 +225,23 @@ export function qualityRules(input){
   const reserved=(design||development)&&Array.isArray(q.scheduled)?q.scheduled
     .filter(t=>t?.live===true&&Number.isSafeInteger(t.step)&&t.step>input.step&&text(t.title))
     .slice(0,24).map(t=>checkTitle(t.title)):[];
-  return {kind:q.kind,...(reserved.length&&{reserved}),...(qa&&{repairTargets:qa.map(t=>t.step)}),...(design&&{design}),...(development&&{development}),
+  const local=q.pairedChecks,paired=q.due.filter(d=>d.pairedCheck);
+  const verify=(input.config?.stepType||input.config?.type)==='rd.verify'&&!input.repair&&!input.review&&
+    input.returnToReview==null&&!input.rerunOf&&q.kind==='general';
+  if(local!==undefined&&(!verify||input.config.key!==10||!Array.isArray(local)||!local.length||
+      local.length+q.due.length>8||local.some(t=>!text(t?.title)||!text(t.pairedWith)||t.live!==true||
+        !Number.isInteger(t.step)||t.step<=input.step))||
+      paired.some(d=>!verify||!d.live||![12,14,22,23].includes(input.config.key)||d.pairedCheck.pairedWith!==d.id||
+        d.pairedCheck.step!==input.step||!text(d.pairedCheck.title)))throw Error('本轮关联核验与测试岗位不一致');
+  const localKeys=local?.map(t=>titleDigest(t.title));
+  const pairKeys=paired.map(d=>[d.id,titleDigest(d.title),titleDigest(d.pairedCheck.title)]);
+  return {kind:q.kind,...(localKeys&&{localKeys}),...(paired.length&&{pairKeys}),...(reserved.length&&{reserved}),...(qa&&{repairTargets:qa.map(t=>t.step)}),...(design&&{design}),...(development&&{development}),
     targets:q.targets.map(({step,kind,remaining=8,integration})=>({step,kind,remaining,...(integration&&{integration})})),
     due:q.due.map(({id,kind,canSplit,canTransfer,live})=>({id,kind,...(canSplit&&{canSplit}),
       ...(canTransfer&&{canTransfer}),...(live&&{live})}))};
 }
 
+const titleDigest=s=>createHash('sha256').update(s).digest('hex');
 function checkTitle(title){
   return createHash('sha256').update(title.normalize('NFC').replace(/\s+/gu,'')).digest('hex');
 }
@@ -344,9 +355,33 @@ export function qualityIssue(manifest,rules){
 // 对照本轮首份已验摘要的文本。模型声明本身不能替代有据可查的实测记录。
 export function phaseFileIssue(manifest,rules,name,content){
   if(!rules||!manifest.quality)return;
+  if(manifest.outcome==='completed'&&rules.localKeys){
+    if(!name?.endsWith('.txt')||content!==manifest.evidence)
+      return '关联自测请将首份 txt 与 evidence 完全对齐，包括末尾换行';
+    const lines=content.split(/\r?\n/u);
+    for(const key of rules.localKeys){
+      const records=lines.map(line=>/^本地自测「([^」]+)」(.+)$/u.exec(line))
+        .filter(hit=>hit&&titleDigest(hit[1])===key);
+      if(records.length!==1||records[0][0].length>160||records[0][2].trim().length<8)
+        return '逐项写一行 本地自测「原标题」实跑方法和具体结果，整行不超160字。外部验收仍须独立执行';
+    }
+  }
   for(const item of manifest.quality.items){
     const designed=item.status==='DESIGNED';
     const closing=item.status==='RESOLVED'&&rules.due.some(d=>d.id===item.id&&d.live);
+    const pair=closing&&rules.pairKeys?.find(([id])=>id===item.id);
+    if(pair){
+      const parts=item.evidence.split('；实测「');
+      const parse=(s,key)=>{
+        const match=/^([^」]+)」([^｜]+)｜([^｜]+)$/u.exec(s);
+        return match&&titleDigest(match[1])===key&&match[2].trim().length>=2&&match[3].trim().length>=8?
+          match[3].trim():null;
+      };
+      const one=parts[0].startsWith('实测「')&&parse(parts[0].slice(3),pair[1]);
+      const two=parts.length===2&&parse(parts[1],pair[2]);
+      if(!one||!two||one===two)
+        return '请用 实测「主项标题」环境｜实测观察；实测「关联标题」环境｜实测观察 分别记录。缺少真实依据请如实报告受阻';
+    }
     const returning=manifest.quality.repairStep!==undefined&&item===manifest.quality.items[0];
     if(!designed&&!closing&&!returning)continue;
     if(!/\.(md|txt|json)$/u.test(name||'')||!content?.includes(item.evidence)||designed&&!content.includes(item.sample))
