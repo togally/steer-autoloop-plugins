@@ -184,6 +184,13 @@ export function qualityRules(input){
   const q=input.quality;
   if(q==null)return;
   const text=v=>typeof v==='string'&&v.trim();
+  const qa=q.repairTargets;
+  if(qa!==undefined&&(input.mode!=='auto'||!Array.isArray(qa)||!qa.length||qa.length>32||q.kind!=='general'||
+      !Number.isSafeInteger(input.step)||input.config?.ask!==false||input.rerunOf||input.review||input.repair||
+      input.returnToReview!=null||!Array.isArray(input.branchPolicy?.heads)||
+      (input.config?.stepType||input.config?.type)!=='rd.verify'||![10,11,12,14,22,23].includes(input.config.key)||
+      qa.some(t=>!Number.isSafeInteger(t?.step)||t.step<0||t.step>=input.step||!text(t.name))||
+      new Set(qa.map(t=>t.step)).size!==qa.length))throw Error('测试返工目标不属于本轮允许的上游步骤');
   const design=q.design===true;
   const development=q.development===true;
   const kind=v=>['browser','java','general'].includes(v);
@@ -196,6 +203,11 @@ export function qualityRules(input){
       q.development!==undefined&&(!development||design||input.codeDelivery!==1||input.documentationDelivery!=null||
         (input.config?.stepType||input.config?.type)!=='rd.develop'||![8,9,24].includes(input.config?.key)||
         q.kind!==(input.config.key===8?'java':'general')||input.review||input.repair||input.returnToReview!=null||input.rerunOf)||
+      q.documentScope!==undefined&&(q.documentScope!==true||q.kind!=='general'||
+        (input.config?.stepType||input.config?.type)!=='rd.verify'||![10,11,12,14,22,23].includes(input.config?.key)||
+        input.review||input.repair||input.returnToReview!=null||input.rerunOf||input.codeDelivery!=null||
+        input.documentationDelivery!=null||!input.repositories?.some(r=>r.kind==='docs')||
+        !['@role/steer-branch-management','@role/steer-branch-integration'].includes(input.branchPolicy?.skill))||
       q.due.length>8||q.carry!=null&&typeof q.carry!=='string'||
       q.targets.some(t=>!Number.isSafeInteger(t?.step)||t.step<=input.step||!text(t.name)||!text(t.role)||!kind(t.kind)||
         t.integration!==undefined&&(!design&&!development||t.integration!==true||t.kind!=='general')||
@@ -209,7 +221,7 @@ export function qualityRules(input){
         q.kind&&d.kind!=='general'&&d.kind!==q.kind)||
       new Set(q.due.map(d=>d.id)).size!==q.due.length)
     throw Error('本轮问题清单、步骤或交接范围不匹配，请核对派单');
-  return {kind:q.kind,...(design&&{design}),...(development&&{development}),
+  return {kind:q.kind,...(qa&&{repairTargets:qa.map(t=>t.step)}),...(design&&{design}),...(development&&{development}),
     targets:q.targets.map(({step,kind,remaining=8,integration})=>({step,kind,remaining,...(integration&&{integration})})),
     due:q.due.map(({id,kind,canSplit,canTransfer,live})=>({id,kind,...(canSplit&&{canSplit}),
       ...(canTransfer&&{canTransfer}),...(live&&{live})}))};
@@ -222,8 +234,16 @@ export function qualityIssue(manifest,rules){
   if(!Object.hasOwn(manifest,'outcome'))return '交接问题时必须填写本轮 outcome';
   if(explicitBlock(manifest)&&!Object.hasOwn(manifest,'quality'))return;
   const fields=(o,keys)=>o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).every(k=>keys.includes(k));
-  if(!fields(q,['version','items'])||q.version!==1||!Array.isArray(q.items)||q.items.length>8)
+  if(!fields(q,['version','items','repairStep'])||q.version!==1||!Array.isArray(q.items)||q.items.length>8)
     return '请在清单顶层填 quality，version 为 1，items 最多 8 项，无问题填空数组';
+  if(Object.hasOwn(q,'repairStep')){
+    const defect=q.items[0];
+    if(outcome!=='blocked'||!rules.repairTargets?.includes(q.repairStep)||defect?.status!=='OPEN'||
+        defect.kind!=='general'||rules.due.some(d=>d.id===defect.id&&d.live)||
+        typeof defect.suggestion!=='string'||defect.suggestion.trim().length<8||
+        typeof defect.evidence!=='string'||defect.evidence.trim().length<8)
+      return '仅限已复现且责任明确的第一项普通缺陷，按本轮 repairTargets 指定 repairStep，并提供复现依据和修正建议';
+  }
   const pending=new Map(rules.due.map(d=>[d.id,d.kind]));
   const remaining=new Map(rules.targets.map(t=>[t.step,t.remaining]));
   const added=new Set();
@@ -306,7 +326,8 @@ export function phaseFileIssue(manifest,rules,name,content){
   for(const item of manifest.quality.items){
     const designed=item.status==='DESIGNED';
     const closing=item.status==='RESOLVED'&&rules.due.some(d=>d.id===item.id&&d.live);
-    if(!designed&&!closing)continue;
+    const returning=manifest.quality.repairStep!==undefined&&item===manifest.quality.items[0];
+    if(!designed&&!closing&&!returning)continue;
     if(!/\.(md|txt|json)$/u.test(name||'')||!content?.includes(item.evidence)||designed&&!content.includes(item.sample))
       return '请将核验依据 evidence 和设计演算 sample（如有）原文保存在首份 md、txt 或 json 交付文件中';
   }

@@ -100,7 +100,7 @@ test('仅把单文件和经校验的操作传给隔离浏览器，结果不写�
   assert.match(job.rule.prompt,/可选离线.*不能证明源码一致、真实联调/);
   assert.match((await invoke(['--help'])).stdout,/最多 8 条路径，共 96 步/);
   await writeFile(page,example);
-  assert.match((await invoke()).stdout,/离线自测通过 1280×800、375×667\n仅限合成页面/);
+  assert.match((await invoke()).stdout,/离线自测通过 1280×800、375×667\n本轮剩余 15 次。仅限合成页面/);
   assert.equal(calls.length,1);
   assert.equal(calls[0].html,example);
   assert.deepEqual(calls[0].options.path,steps);
@@ -163,14 +163,14 @@ test('工具文件已存在或被替换时不得覆盖或删除原件',async t=>
   assert.equal(await readFile(tool,'utf8'),'original');
 });
 
-test('本轮最多八次且耗尽后自动回收',async t=>{
+test('本轮提示剩余次数，最多十六次且耗尽后自动回收',async t=>{
   const {start,page,request,send,cwd}=await fixture(t);
   await start();
   await writeFile(page,example);
-  for(let n=1;n<=8;n++)assert.match(await request(n),/自测通过/);
-  await send(9);
+  for(let n=1;n<=16;n++)assert.ok((await request(n)).includes('本轮剩余 '+(16-n)+' 次'));
+  await send(17);
   await wait(3300);
-  assert.equal(calls.length,8);
+  assert.equal(calls.length,16);
   assert.deepEqual((await readdir(cwd)).sort(),['.steer-ui.html','code']);
 });
 

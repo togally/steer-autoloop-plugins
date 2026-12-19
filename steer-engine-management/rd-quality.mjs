@@ -25,6 +25,10 @@ export function qualityGuide(input){
     '当前问题修复后仍需补测填 OPEN，outcome 填 blocked，保留成果和复现方法。只有必须本人决定才填 DECISION，outcome 填 needs_input。'+
       (fallback?'一次列全取舍和建议。':'')+
       'blocked 仅列 OPEN，needs_input 仅列 DECISION。未完成的 due 会保留，与新增项合计不超 8 条。实测失败按原验收工具和草稿流程接续。',
+    input.quality.repairTargets&&'本轮若能稳定复现实现缺陷且明确责任，把该缺陷列在 quality.items 第一条，填 OPEN、general，outcome 填 blocked。'+
+      '第一项 evidence 写输入、预期和实际，原文放入首份 md、txt 或 json，suggestion 写修正和回归方法，各至少 8 字。'+
+      '在 quality 内与 items 同级增加整数 repairStep，只选以下对应岗位的 step，平台将退回开发并重新走评审自测。'+
+      '环境、权限、联调条件缺失、live 到期项、未复现、责任不明、本人决定均不填 repairStep。可选岗位 '+JSON.stringify(input.quality.repairTargets),
     development&&'普通开发先做完本步代码和全部本地测试。阻塞时只报本步缺口，后续联调、实盘或真机验收勿重复报作本步 OPEN。'+
       '已有 canTransfer=true 的 general 到期项在本步完成后沿用原 id，填 status=IMPLEMENTED，outcome=completed，step 选有名额的 integration=true 测试步骤。'+
       '新发现的同类联调项用同一格式且不填 id。evidence 写清本轮清单中实际修改的实现文件名（含扩展名）与已补功能，'+
@@ -37,6 +41,10 @@ export function qualityGuide(input){
       '新问题不填 id，已有问题必须是 canSplit=true 并沿用 id。step 只选带 integration=true 的最近合适测试步骤。'+
       'evidence 写已核对的项目或文档依据和未能证明的范围，sample 写合成输入、预期和实际结果，各 8 至 160 字，二者原文写入 files[0] 文本（md、txt、json）。'+
       'suggestion 写明实测方法和通过条件。本人决定、授权、本步强制实测、影响设计可行性的关键未知或缺少合法测试步骤仍须如实受阻。',
+    input.quality.documentScope===true&&'本轮交付范围是文档仓库。逐项核验本轮检出的归档正文、版本、引用、冲突和维护工具。'+
+      '文中业务示例核对来源、边界、反例和归档隔离，不因此操作真实账户、收发消息、改产品或声称对应产品已经实测。'+
+      'live 项须在真实检出的文档版本上实际运行维护工具、回查原件并记录命令、版本及观察结果。只读文字、模拟或仅有节点摘要均不足以结案。'+
+      '不能把明确要求的远端网页或其他真实联调改成本地检查，缺少必验证据如实保留。',
     live&&'带 live=true 的到期项必须真实联调。只在已有授权环境实测，写具体观察值、环境和结果到首份 md、txt 或 json 的正文，'+
       '将原文摘入 evidence（8 至 160 字），该项另填 verification=INTEGRATION 才能 RESOLVED。仅有模拟样例、未授权或不能实测时，保留原编号并说明缺口，不能延期或结案。'
   ].filter(Boolean).join('\n');
