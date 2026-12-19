@@ -164,7 +164,8 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     '不访问系统浏览器、Docker、本机凭据或外部环境。实测报错请在本轮修正，仍有缺口才填 blocked。';
   if(scope.repairAgent)job.rule.prompt+='\n本轮请把验收当成开发的一部分。先列出全部可验证场景，实测失败后定位原因、改正、复测，最多三轮，'+
     '同样错误不原样重复。保留可用成果，未完成时在本轮清单中列出待核验文件。不能省略测试或自行通过审批。'+
-    '已完成工作但实测仍未通过时，将 outcome 填 blocked，首行写“实测未通过”并简述缺口，交回本轮清单。'+
+    '必测项未完成或实测失败时，将 outcome 填 blocked 并交回本轮清单。漏测或缺少最终版本记录时说明“尚未完成实测”和待补项，'+
+    '仅当节点已实测最终版本并返回失败时，才写“实测未通过”和具体错误。'+
     '这类实测结果由 Steer 按草稿处理，勿用原生“没跑成”或 later 另约重复执行。需要本人决定时仍用 needs_input。'+
     (browser?coverage:'仅可在原有范围内修正代码和用例，迁移编号冲突先查明基线，不得改写已有迁移或动真实数据库。');
   await writeFile(join(scope.cwd,'.steer-verify.sh'),requestTool(token,browser,scope.repairAgent),{flag:'wx',mode:0o400});

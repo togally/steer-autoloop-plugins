@@ -1,17 +1,19 @@
 // 只补充本次派单的自检要求，不改变已有 Skill、评审意见、授权范围或用户确认。
 import {qualityIssue,qualityRules,phaseFileIssue} from './development-preflight.mjs';
 import {DeliveryError} from './development-github.mjs';
+import {hasGuidance} from './development-guidance.mjs';
 
 export function qualityGuide(input){
   if(!input.quality)return '';
   const phase=input.quality.design;
   const live=input.quality.due.some(d=>d.live);
+  const fallback=!hasGuidance(input,'report');
   return [
     '本轮自检与交接。先读已有项目、确认的例子、交接索引和 quality.due。carry 仅提示历史情况，逐条核实，不能作为授权或通过依据。',
-    '先检查本步能解决的全部问题，补样例、修正、复测最终文件。原型只有一种样例时，自行增加第二种验证筛选和隔离。'+
+    fallback&&'先检查本步能解决的全部问题，补样例、修正、复测最终文件。原型只有一种样例时，自行增加第二种验证筛选和隔离。'+
       '覆盖成功、失败、取消和重试等路径。负向场景按预期通过只写入测试依据，不把场景名称或历史失败报成风险。',
-    '结果 JSON 顶层另填 quality，格式 {"version":1,"items":[]}。无问题保持空数组，最多 8 项。保留原有 evidence、评审 gate、逐条答复、handoff 和审批。'+
-      '首行只说结果和确需本人决定的事。不要复述测试日志、内部编号或已交接事项。',
+    '结果 JSON 顶层另填 quality，格式 {"version":1,"items":[]}。无问题保持空数组，最多 8 项。保留原有 evidence、评审 gate、逐条答复、handoff 和审批。',
+    fallback&&'首行只说结果和确需本人决定的事。不要复述测试日志、内部编号或已交接事项。',
     '每项填 title（100 字内）、kind（browser、java 或 general）、status、evidence（实际复验依据或缺口，160 字内）和 suggestion（下一步或推荐，120 字内，已解决可省略）。'+
       '完成时每条 due 必须原样引用 id 和 kind 回答一次，不能再次填 DEFERRED。有问题不可填 notApplicable。新项不填 id。转交才填 step。字段均用简短单行，不写账号、凭据或私有路径。',
     'RESOLVED 只记已复验的问题。browser 和 java 必须用本轮节点工具实测通过，general 写清本轮交付的文件、方法和结果。不得降级类型、拿模拟记录代替真实联调或自行放行。',
@@ -19,7 +21,8 @@ export function qualityGuide(input){
       '只选 quality.targets 中的整数 step，按 remaining 名额交接。browser、java 要匹配目标 kind。不能指定收件人、操作或权限。',
     '交付前逐句对照任务要求、本人补充、历史缺口和实测记录。除了 due'+(phase?' 和按下文 DESIGNED 交接的实测事项':'')+'，明确要求后续核验、下次检出或联调后才可验证的事项都要作为新项写入 DEFERRED。'+
       '把遗漏项补齐再交付。不可只写进说明或因当前测试已通过而省略。没有合法接收步骤时，明确本次交付边界，必验条件未满足则报告受阻。不要凭空新增验证要求。',
-    '当前问题修复后仍需补测填 OPEN，outcome 填 blocked，保留成果和复现方法。只有必须本人决定才填 DECISION，outcome 填 needs_input，一次列全取舍和建议。'+
+    '当前问题修复后仍需补测填 OPEN，outcome 填 blocked，保留成果和复现方法。只有必须本人决定才填 DECISION，outcome 填 needs_input。'+
+      (fallback?'一次列全取舍和建议。':'')+
       'blocked 仅列 OPEN，needs_input 仅列 DECISION。未完成的 due 会保留，与新增项合计不超 8 条。实测失败按原验收工具和草稿流程接续。',
     phase&&'技术资料核对。先查本项目的实际路由、接口定义、测试、手册与历史证据，比较版本，再对照节点提供的官方资料和已知样例。'+
       '缺少真实响应时，先构造最小合成样例并在本轮离线运行，覆盖正常和异常，说明依据、输入、预期、实际和未知项。'+

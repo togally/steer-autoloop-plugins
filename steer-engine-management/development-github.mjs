@@ -1,4 +1,5 @@
 import {swiftCache,NetworkFailure,pushWithReadback} from './delivery-recovery.mjs';
+import {hasGuidance} from './development-guidance.mjs';
 import {githubEnvironment,githubAccount,sshOptions} from './github-account.mjs';
 // 仅可信 Worker 进程访问 GitHub。执行器只看到检出的文件，Git 元数据和凭据不在工作区内。
 import {writeFileSync} from 'node:fs';
@@ -253,10 +254,11 @@ export function instructions(scope) {
       '这是旧任务对齐。只依据派单中的旧任务摘要、项目快照和本轮交接材料，别打开原任务目录、修改旧分支或自行重启任务。'+
       '在同一 evidence 中再填写 reuse（能保留什么、哪些须重做，1 至 180 字）、restart（建议继续的起点，必须是 alignment.options 里从 0 开始的整数 index）、'+
       'reason（选择该起点的原因，1 至 120 字）。仅建议，等本人决定。steer-kickoff.txt 保持在 1 至 1200 字，使用 UTF-8 纯文本。':'';
-    return ['只读沟通。先核对项目中相似页面、原型或文档，引用具体已有做法。没有找到就说明缺口。',
+    return [hasGuidance(scope.input,'discussion')?'只读沟通。':'只读沟通。先核对项目中相似页面、原型或文档，引用具体已有做法。没有找到就说明缺口。',
       ...sources,'不修改项目，不操作 Git，不交付长文或方案文件。只将一份短讨论记录 steer-kickoff.txt 列入 files。',
       'evidence 填 JSON 字符串，含 scenario（使用例子，260 字内）、reference（现有做法或未找到，180 字内）、'+
-      'question（关键取舍及建议，180 字内）。清单须写 outcome 和非空 summary，最终回复首行给出简短结论。'+
+      'question（总体建议或直接答复，180 字内）。若本轮派单要求 recommendations，另附完整清单。'+
+      '清单须写 outcome 和非空 summary，最终回复首行给出简短结论。'+
       alignment+'信息齐全填 completed，需要本人确认方向由平台处理。'].join('\n');
   }
   if (!scope.repos) return '';
