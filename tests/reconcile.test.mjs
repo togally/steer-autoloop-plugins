@@ -73,7 +73,7 @@ function fixture(t){
     assert.equal(git('-C',remote,'rev-parse',ref),head);
     assert.equal(git('-C',remote,'rev-parse','main'),base);
   };
-  return {git,initial,head,base,ticket,approve,open,candidate,checkRemote};
+  return {git,initial,head,base,ticket,approve,open,candidate,checkRemote,file};
 }
 
 function archive(scope,content){
@@ -140,5 +140,20 @@ test('预备提交后撤销节点许可，拒绝向远端推送',async t=>{
   await checkPermit(scope,scope.repos[0]);
   approve({until:1});
   await assert.rejects(publish(scope),/冲突与本轮核对范围/);
+  checkRemote();
+});
+
+test('独立核对岗位对应的仓库许可，过期时不能回退到旧许可',async t=>{
+  const {ticket,file,approve,candidate,open,checkRemote}=fixture(t);
+  const front=file.replace(/\.json$/,'.24.json');
+  const backend=file.replace(/\.json$/,'.8.json');
+  approve();
+  writeFileSync(front,JSON.stringify({...ticket,until:1}),{mode:0o600});
+  assert.equal((await open()).repos[0].tree,undefined);
+  writeFileSync(front,JSON.stringify(ticket));
+  const scope=await candidate();
+  writeFileSync(backend,JSON.stringify({...ticket,key:8}),{mode:0o600});
+  approve({until:1});
+  await checkPermit(scope,scope.repos[0]);
   checkRemote();
 });

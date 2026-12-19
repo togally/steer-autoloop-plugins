@@ -15,8 +15,16 @@ async function permit(scope,r,base){
       i.returnToReview!=null||i.readOnly||i.documentationDelivery!=null||i.codeDelivery!==1||
       (c?.stepType||c?.type)!=='rd.develop'||![8,24].includes(c.key)||r.kind!=='code'||!r.remote||
       r.remote!==r.before||r.before===base||r.before!==i.branchPolicy.heads?.[scope.repos.includes(r)?scope.repos.indexOf(r):scope.repos.length]?.[1])return;
-  const path=join(scope.home,'steer-node','reconcile',i.task+'.json');
-  const stat=await lstat(path).catch(()=>null);
+  // 各岗位独立核对，自动移交时不能以另一仓的许可覆盖尚未完成的推送。
+  const dir=join(scope.home,'steer-node','reconcile');
+  let path=join(dir,i.task+'.'+c.key+'.json');
+  let stat;
+  try { stat=await lstat(path); }
+  catch(error){
+    if(error.code!=='ENOENT')return;
+    path=join(dir,i.task+'.json');
+    stat=await lstat(path).catch(()=>null);
+  }
   if(!stat||!stat.isFile()||stat.nlink!==1||stat.uid!==process.getuid()||(stat.mode&0o077)||
       stat.size>4096||await realpath(path)!==path)return;
   const p=JSON.parse(await readFile(path,'utf8').catch(()=>'null'));
