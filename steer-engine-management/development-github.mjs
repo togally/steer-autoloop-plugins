@@ -1,5 +1,6 @@
 import {swiftCache,NetworkFailure,pushWithReadback} from './delivery-recovery.mjs';
 import {hasGuidance} from './development-guidance.mjs';
+import {documentationAsset,documentationFile,documentationText} from './development-preflight.mjs';
 import {githubEnvironment,githubAccount,sshOptions} from './github-account.mjs';
 // 仅可信 Worker 进程访问 GitHub。执行器只看到检出的文件，Git 元数据和凭据不在工作区内。
 import {writeFileSync} from 'node:fs';
@@ -49,7 +50,7 @@ export async function git(r, ...args) {
     const {stdout} = await exec('git', ['-c','core.hooksPath=/dev/null','-c','credential.helper=',
       '-c','credential.helper=!gh auth git-credential','-c','http.followRedirects=false',
       '-c','user.name=Steer Worker','-c','user.email=steer-worker@users.noreply.github.com',...args],
-      {cwd:r.meta, env, timeout:90000, maxBuffer:1048576});
+      {cwd:r.meta, env, timeout:90000, maxBuffer:args[0]==='cat-file'&&args[1]==='blob'?12*1024*1024:1048576});
     return stdout.trimEnd();
   } catch (error) {
     if (args[0]==='check-ignore' && error.code===1) return false;
@@ -264,7 +265,12 @@ export function instructions(scope) {
   if (!scope.repos) return '';
   return ['已从 GitHub 检出本任务仓库。目录对应关系如下',
     ...scope.repos.map(r => r.prefix+' · '+(r.kind==='code'?'代码':'文档')+' · '+(scope.input.branchPolicy?r.ref:r.branch)+' · '+r.before+(r.tree?' 已集成 '+r.base+'，须验证合并结果':'')),
-    '业务代码只改 code 下对应仓库，需求、设计和测试文档只改 docs 下对应仓库。交付路径须含上述完整目录前缀。',
+    scope.input.documentationDelivery===1?
+      '本轮是文档开发。只改一个 docs 文档仓库，按已确认范围交付读者能直接使用的完整 Markdown 正文，'+
+      '不要改产品页面、接口、数据库或其他代码仓。核对入口、链接、来源和正文完整性，不能只交计划、说明、报告或目录。'+
+      '清单前 4 项必须含本轮改动的正文 .md，路径须含上述完整目录前缀。需要配套本地维护工具时仅用仓库根目录 tools/ 或 scripts/ 下的 .py 或 .mjs。'+
+      '完成填 outcome=completed，evidence 用含 implementation=implemented 及具体核验依据 detail 的 JSON 字符串。不能填 notApplicable。受阻如实填 outcome=blocked。':
+      '业务代码只改 code 下对应仓库，需求、设计和测试文档只改 docs 下对应仓库。交付路径须含上述完整目录前缀。',
     '编译和测试缓存放在工作区根目录的 .steer-build 下，进入仓库前先取绝对路径。Swift 用 -module-cache-path 指向该目录。缓存不列入清单。',
     '无需运行 Git 或访问凭据。只把本轮要提交的文件及准确摘要列入清单。测试等无修改步骤可在工作区根目录交付核验记录。禁止删除文件。'].join('\n');
 }
@@ -277,7 +283,7 @@ export async function planPush(scope, files) {
   for (const r of scope.repos) {
     for (const file of files.filter(f => f.name.startsWith(r.prefix+'/'))) {
       const name = file.name.slice(r.prefix.length+1);
-      if (r.kind==='docs' && !/\.(md|txt|html|css|json|svg|png|jpe?g|webp|docx|woff2)$/i.test(name)
+      if (r.kind==='docs' && !documentationAsset(name,scope.input.documentationDelivery===1)
           || r.kind==='code' && /\.(md|docx)$/i.test(name) && scope.repos.some(repo=>repo.kind==='docs')) {
         throw new DeliveryError(r.path+' · 代码和文档交付目录不匹配');
       }
@@ -312,6 +318,24 @@ export async function planPush(scope, files) {
     results.push([r.before,r.after]);
   }
   return results;
+}
+
+// 回执最多保留前四份文件。要能从回执找到本轮修改的正文，且只在一个文档仓库产生差异。
+export async function documentRepository(scope,files,github){
+  const changed=scope.repos.filter((r,i)=>github[i][0]!==github[i][1]);
+  const repo=changed[0];
+  if(changed.length!==1||repo.kind!=='docs')throw new DeliveryError('本轮必须且只能修改一个文档仓库，未推送');
+  const names=new Set((await git(repo,'diff-index','--cached','--name-only','--no-renames','-z',repo.before,'--')).split('\0'));
+  for(const file of files.slice(0,4)){
+    if(!file.name.startsWith(repo.prefix+'/'))continue;
+    const name=file.name.slice(repo.prefix.length+1);
+    if(!names.has(name)||!documentationFile(name))continue;
+    const body=documentationText(file.content);
+    if(!body)continue;
+    const tracked=await git(repo,'ls-tree','--name-only','-z',repo.before,'--',name);
+    if(!tracked||body!==documentationText(await git(repo,'cat-file','blob',repo.before+':'+name)))return scope.repos.indexOf(repo);
+  }
+  throw new DeliveryError('清单前 4 项缺少实际文档正文变更，未推送');
 }
 
 export async function publish(scope,signal) {

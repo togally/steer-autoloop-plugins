@@ -66,9 +66,12 @@ test('只在 Java 预检忙碌时短暂等待，失败和重复占用有界退�
   await assert.rejects(prepareChecks(scope,job,{drivers}),/未安装/);
   assert.equal(calls,1);
   calls=0;
+  const timeout=AbortSignal.timeout.bind(AbortSignal);
+  const mock=t.mock.method(AbortSignal,'timeout',ms=>timeout(ms===20000?50:ms));
   drivers.probeJava=async()=>{calls++;return busy;};
   await assert.rejects(prepareChecks(scope,job,{drivers}),/隔离数据库仍被其他验收占用/);
-  assert.equal(calls,3);
+  assert.equal(calls,1);
+  mock.mock.restore();
   calls=0;
   drivers.probeJava=async()=>++calls===1?busy:ok();
   scope.verification=await prepareChecks(scope,job,{drivers});
@@ -176,6 +179,29 @@ test('自定义流程不依赖自动清理资格，必须核对 Maven 仓库全�
   assert.equal(initial.checks.passed,true);
   files.set('Undeclared.java',hash('ignored'));
   assert.throws(()=>validateChecks(scope,initial,false),/尚未完成实测/);
+});
+
+test('Java 排队超时不消耗十次验收机会，实际失败仍计数且不授予通过证据',async t=>{
+  const {scope,job,r,run}=await fixture(t,true);
+  const timeout=AbortSignal.timeout.bind(AbortSignal);
+  let limit=false,calls=0;
+  t.mock.method(AbortSignal,'timeout',ms=>timeout(ms===90000&&limit?50:ms));
+  const drivers={probeJava:ok,checkJava:async()=>{
+    calls++;
+    return calls<=2?{ok:false,code:'BUSY'}:{ok:false,code:'TEST',summary:'用例失败'};
+  }};
+  scope.verification=await prepareChecks(scope,job,{drivers});
+  limit=true;
+  await assert.rejects(run(r.prefix),error=>/未执行 .*不计入验收次数/.test(error.stdout));
+  assert.equal(calls,1);
+  limit=false;
+  for(let i=0;i<10;i++){
+    await assert.rejects(run(r.prefix),error=>/未通过 用例失败/.test(error.stdout));
+  }
+  assert.equal(calls,12);
+  await assert.rejects(run(r.prefix),error=>/本轮验收次数已用完/.test(error.stdout));
+  assert.equal(calls,12);
+  assert.equal(scope.verification.evidence.size,0);
 });
 
 test('草稿说明保留仅重试交付所需的失败后缀',()=>{

@@ -8,7 +8,7 @@ export const permitted=name=>typeof name==='string'&&/^[\p{L}\p{N}_-][\p{L}\p{N}
 export const sensitive=/(?:Bearer\s+|PRIVATE KEY|(?:password|secret|api[_-]?key)\s*[=:]|\/Users\/|\/home\/|sk-[a-zA-Z0-9]{10})/i;
 
 // 报错只标清单序号，不将未经核验的路径或内容写入工作台。
-export function manifestIssues(files,result,repos,handoff){
+export function manifestIssues(files,result,repos,handoff,documentation=false){
   if(!Array.isArray(files)||!files.length||files.length>160)return ['清单须包含 1 至 160 项'];
   const seen=new Set(),issues=[];
   for(const [index,entry] of files.entries()){
@@ -22,7 +22,9 @@ export function manifestIssues(files,result,repos,handoff){
       issues.push(label+'重复或列入内部文件');
     }else if(!repo&&!/^[^/]+[.](?:md|txt|json)$/.test(name)){
       issues.push(label+'不在对应仓库目录');
-    }else if(repo?.kind==='docs'&&!/\.(md|txt|html|css|json|svg|png|jpe?g|webp|docx|woff2)$/i.test(name)
+    }else if(documentation&&repo?.kind==='code'){
+      issues.push(label+'文档开发不能修改代码仓库');
+    }else if(repo?.kind==='docs'&&!documentationAsset(name.slice(repo.prefix.length+1),documentation)
       ||repo?.kind==='code'&&/\.(md|docx)$/i.test(name)&&repos.some(r=>r.kind==='docs')){
       issues.push(label+'代码和文档交付目录不匹配');
     }
@@ -126,12 +128,37 @@ export const implementationFile=name=>typeof name==='string'&&
   !/(?:Test\.java|Tests?\.swift|\.(?:test|spec)\.[jt]sx?)$/i.test(name)&&
   /\.(?:java|ts|jsx|js|mjs|tsx|sql|xml|go|py|rs|swift|kt|kts|vue|scss|sh|rb|c|cpp|h|yml|yaml|properties|gradle|html|css)$/i.test(name);
 
-export function implementationIssue(manifest,repos,correction){
+// 只在平台签发的文档开发步骤接收本地维护脚本，Worker 不会执行这些脚本。
+export const documentationAsset=(name,documentation)=>/\.(md|txt|html|css|json|svg|png|jpe?g|webp|docx|woff2)$/i.test(name)||
+  documentation===true&&/^(tools|scripts)\/.+\.(mjs|py)$/.test(name);
+export const documentationFile=name=>typeof name==='string'&&name.endsWith('.md')&&
+  !/(^|\/)(?:tools|scripts|reports?|templates?|evidence|logs?)(?:\/|$)/i.test(name)&&
+  !/readme|index|summary|review|report|evidence|verify|changelog|template|目录|索引|首页|清单|说明|核对|报告|评审|复审|核验|验证记录|变更记录|模板|进度/i.test(name.split('/').at(-1));
+
+// 标题、目录链接、占位符和格式变化不算正文。业务含义仍要由下游按需求审查。
+export function documentationText(text){
+  const body=text.replace(/<!--[\s\S]*?(?:-->|$)/g,'')
+    .replace(/^[ \t]*(?:#|<|(?:TODO|TBD|待补充|待完善|待编写)(?:[ \t:：]|$)).*$/gim,'')
+    .replace(/!?\[[^\]\[\n]*\]\([^()\n]*\)/g,'').replace(/[^\p{L}\p{N}]+/gu,'');
+  return body.length>=16&&/\p{L}/u.test(body)?body:'';
+}
+
+export function implementationIssue(manifest,repos,correction,documentation=false){
   let body;
   try{body=JSON.parse(manifest.evidence)}catch{return '开发证据请使用 JSON 字符串';}
   if(!['implemented','blocked','notApplicable'].includes(body?.implementation)||
      typeof body.detail!=='string'||body.detail.trim().length<8)return '请填写 implementation 和具体核验依据 detail';
   if(body.implementation==='notApplicable'&&correction)return '返工不得声明本岗位不涉及';
+  if(documentation){
+    if(body.implementation!=='implemented'||manifest.outcome!=='completed')
+      return '文档开发必须实际交付正文并填 outcome=completed 和 implementation=implemented，无法完成时用 outcome=blocked 说明缺口';
+    const targets=repos.filter(r=>manifest.files.some(f=>f.name.startsWith(r.prefix+'/')));
+    if(targets.length!==1||targets[0].kind!=='docs')return '文档开发只允许交付一个文档仓库的实际修改';
+    const prefix=targets[0].prefix+'/';
+    if(!manifest.files.slice(0,4).some(f=>f.name.startsWith(prefix)&&documentationFile(f.name.slice(prefix.length))))
+      return '请将本轮实际修改的 Markdown 正文列入清单前 4 项，不能只交说明、索引或工具';
+    return;
+  }
   if(body.implementation==='implemented'&&!manifest.files.some(f=>repos.some(r=>
     r.kind==='code'&&f.name.startsWith(r.prefix+'/')&&implementationFile(f.name.slice(r.prefix.length+1)))))
     return '请列出本轮代码实现文件，无法完成时填 blocked 并说明缺口';
@@ -143,6 +170,7 @@ export function qualityRules(input){
   if(q==null)return;
   const text=v=>typeof v==='string'&&v.trim();
   const design=q.design===true;
+  const development=q.development===true;
   const kind=v=>['browser','java','general'].includes(v);
   if(!input.githubDelivery||!input.handoff||input.kickoff||input.alignment||input.authorizedAction||
       input.authorization||input.migration||input.analysis||input.deliveryOnly||input.codeReview||
@@ -150,20 +178,26 @@ export function qualityRules(input){
       q.kind!==undefined&&!kind(q.kind)||q.design!==undefined&&!design||
       design&&(q.kind!=='general'||(input.config?.stepType||input.config?.type)!=='rd.design'||
         ![5,6,7].includes(input.config?.key)||input.review||input.repair||input.returnToReview!=null||input.rerunOf)||
+      q.development!==undefined&&(!development||design||input.codeDelivery!==1||input.documentationDelivery!=null||
+        (input.config?.stepType||input.config?.type)!=='rd.develop'||![8,9,24].includes(input.config?.key)||
+        q.kind!==(input.config.key===8?'java':'general')||input.review||input.repair||input.returnToReview!=null||input.rerunOf)||
       q.due.length>8||q.carry!=null&&typeof q.carry!=='string'||
       q.targets.some(t=>!Number.isSafeInteger(t?.step)||t.step<=input.step||!text(t.name)||!text(t.role)||!kind(t.kind)||
-        t.integration!==undefined&&(!design||t.integration!==true||t.kind!=='general')||
+        t.integration!==undefined&&(!design&&!development||t.integration!==true||t.kind!=='general')||
         t.remaining!==undefined&&(!Number.isSafeInteger(t.remaining)||t.remaining<1||t.remaining>8))||
       new Set(q.targets.map(t=>t.step)).size!==q.targets.length||
       q.due.some(d=>!text(d?.id)||!text(d.title)||!text(d.action)||!kind(d.kind)||
         d.canSplit!==undefined&&(!design||d.canSplit!==true||d.live||d.kind!=='general')||
+        d.canTransfer!==undefined&&(!development||d.canTransfer!==true||d.live||d.implementation||d.kind!=='general'||
+          !text(d.evidence))||
         d.live!==undefined&&(d.live!==true||d.kind!=='general')||
         q.kind&&d.kind!=='general'&&d.kind!==q.kind)||
       new Set(q.due.map(d=>d.id)).size!==q.due.length)
     throw Error('本轮问题清单、步骤或交接范围不匹配，请核对派单');
-  return {kind:q.kind,...(design&&{design}),
+  return {kind:q.kind,...(design&&{design}),...(development&&{development}),
     targets:q.targets.map(({step,kind,remaining=8,integration})=>({step,kind,remaining,...(integration&&{integration})})),
-    due:q.due.map(({id,kind,canSplit,live})=>({id,kind,...(canSplit&&{canSplit}),...(live&&{live})}))};
+    due:q.due.map(({id,kind,canSplit,canTransfer,live})=>({id,kind,...(canSplit&&{canSplit}),
+      ...(canTransfer&&{canTransfer}),...(live&&{live})}))};
 }
 
 // 沙箱预检和最终交付共用相同校验。实测结果只在最终交付时从 Worker 进程读取。
@@ -181,22 +215,37 @@ export function qualityIssue(manifest,rules){
   for(const [n,row] of q.items.entries()){
     const label='quality 第 '+(n+1)+' 项';
     if(!fields(row,['id','title','kind','status','step','evidence','suggestion','sample','verification'])||
-        !['browser','java','general'].includes(row.kind)||!['RESOLVED','DEFERRED','OPEN','DECISION','DESIGNED'].includes(row.status))
+        !['browser','java','general'].includes(row.kind)||!['RESOLVED','DEFERRED','OPEN','DECISION','DESIGNED','IMPLEMENTED'].includes(row.status))
       return label+'字段、类型或状态无效，不能指定执行器、收件人或权限';
     const valid=(v,max)=>typeof v==='string'&&v.trim()&&v.length<=max&&!/[\u0000-\u001f\u007f]/.test(v);
     const resolved=row.status==='RESOLVED';
     if(!valid(row.title,100)||!valid(row.evidence,160)||(!resolved||Object.hasOwn(row,'suggestion'))&&!valid(row.suggestion,120))
       return label+'请用单行填写标题、复验依据或缺口、下一步建议，分别最多 100、160、120 字，已解决可省略建议';
     const designed=row.status==='DESIGNED';
+    const implemented=row.status==='IMPLEMENTED';
     const assigned=rules.due.find(d=>d.id===row.id);
     const closing=resolved&&!!assigned?.live;
     if(designed&&(!rules.design||row.kind!=='general'||assigned&&!assigned.canSplit))
       return label+'只有允许分开验证的技术设计问题才可用 DESIGNED';
-    if(designed!==Object.hasOwn(row,'sample')||designed&&(!valid(row.sample,160)||row.sample.trim().length<8||
-        row.sample.trim()===row.evidence.trim()))return label+'DESIGNED 须单列演算 sample，写明样例输入与预期，8 至 160 字';
+    if(implemented&&(!rules.development||row.kind!=='general'||assigned&&!assigned.canTransfer||outcome!=='completed'))
+      return label+'只有可转交的常规开发联调项能用 IMPLEMENTED，本步实现与实测必须先通过';
+    if(resolved&&assigned?.canTransfer)return label+'外部实测尚未交接，请完成本步实现后用 IMPLEMENTED 交给测试';
+    if((designed||implemented)!==Object.hasOwn(row,'sample')||(designed||implemented)&&
+        (!valid(row.sample,160)||row.sample.trim().length<8||row.sample.trim()===row.evidence.trim()))
+      return label+'请用独立 sample 写明演算或本地测试输入与结果，8 至 160 字';
+    if(implemented){
+      let body;
+      try{body=JSON.parse(manifest.evidence);}catch{/* 下方统一提示 */}
+      if(body?.implementation!=='implemented'||typeof body.detail!=='string'||!body.detail.includes(row.sample.trim())||
+          !manifest.files?.some(f=>f?.name?.startsWith('code/')&&implementationFile(f.name)&&
+            row.evidence.includes(f.name.split('/').at(-1))))
+        return label+'请在 evidence 指明本轮清单中实际修改的实现文件名，sample 摘录开发 detail 的本地复测结果';
+      if(/(?:测试|自测|编译|构建|断言|联调|用例|验收|实测|检查)(?:仍|尚)?(?:失败|未通过|报错|不通过)|未实现|尚未开发|代码缺失/u
+          .test(row.sample+' '+row.evidence))return label+'不能把实现缺口或失败测试转给后续联调';
+    }
     if(closing!==Object.hasOwn(row,'verification')||closing&&row.verification!=='INTEGRATION')
       return label+'真实核验必须有本轮联调依据并声明 verification=INTEGRATION，模拟结果不能结案';
-    if((designed||closing)&&row.evidence.trim().length<8)return label+'请补充可追溯的设计依据或联调实际结果';
+    if((designed||implemented||closing)&&row.evidence.trim().length<8)return label+'请补充可追溯的设计依据或联调实际结果';
     const text=JSON.stringify(row);
     if(sensitive.test(text)||/ghp_\w{20}|github_pat_\w{20}/i.test(text))
       return label+'请去除凭据和私有路径';
@@ -209,8 +258,8 @@ export function qualityIssue(manifest,rules){
       if(added.has(key))return label+'同一步骤的相同新问题请合并';
       added.add(key);
     }
-    if(row.status==='DEFERRED'||designed){
-      if(designed&&!rules.targets.some(t=>t.step===row.step&&t.integration))
+    if(row.status==='DEFERRED'||designed||implemented){
+      if((designed||implemented)&&!rules.targets.some(t=>t.step===row.step&&t.integration))
         return label+'真实联调只可交给标注 integration 的测试步骤';
       if(!rules.targets.some(t=>t.step===row.step&&(row.kind==='general'||t.kind===row.kind)))
         return label+'请选 targets 中能验证该类型的后续步骤，step 使用原始整数下标';
@@ -248,7 +297,7 @@ export function phaseFileIssue(manifest,rules,name,content){
   }
 }
 
-function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,correction,codeReview,kickoff,canBlock,choices,quality,prototype,inquiry}){
+function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,documentation,correction,codeReview,kickoff,canBlock,choices,quality,prototype,inquiry}){
 
   const cwd=realpathSync(process.cwd());
   function read(name,max){
@@ -263,7 +312,7 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
     if(manifest?.event!==event||manifest?.task!==task||typeof manifest.evidence!=='string'||
        manifest.evidence.trim().length<8)throw Error();
   }catch{return ['请核对结果 JSON、任务、事件、证据及 64 KiB 限制'];}
-  const issues=manifestIssues(manifest.files,result,repos,handoff);
+  const issues=manifestIssues(manifest.files,result,repos,handoff,documentation);
   const qualityError=qualityIssue(manifest,quality);
   if(qualityError)issues.push(qualityError);
   const blocked=canBlock&&explicitBlock(manifest);
@@ -273,7 +322,7 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
   }
   if(prototype&&!blocked&&!issues.length&&!manifest.files.some(f=>f.name.endsWith('.html')))issues.push(htmlRequired);
   if(!blocked&&!issues.length&&codeDelivery){
-    const issue=implementationIssue(manifest,repos,correction);
+    const issue=implementationIssue(manifest,repos,correction,documentation);
     if(issue)issues.push(issue);
   }
   if(!blocked&&codeReview){
@@ -313,10 +362,12 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
   }
   if(issues.length)return issues;
   const general=quality&&manifest.quality?.items.some(row=>row.kind==='general'&&row.status==='RESOLVED');
-  let bytes=0,hasEvidence=false;
+  let bytes=0,hasEvidence=false,hasBody=false;
   for(const [index,entry] of manifest.files.entries()){
     try{
       const body=read(entry.name,12*1024*1024-bytes);
+      if(documentation&&index<4&&repos.some(r=>r.kind==='docs'&&entry.name.startsWith(r.prefix+'/')&&
+         documentationFile(entry.name.slice(r.prefix.length+1)))&&documentationText(body.toString()))hasBody=true;
       if(general&&!hasEvidence)hasEvidence=!!body.toString().trim();
       if(!index){
         const phaseIssue=phaseFileIssue(manifest,quality,entry.name,body.toString());
@@ -329,6 +380,7 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
     }catch{issues.push('清单第 '+(index+1)+' 项不可读或超过 12 MiB 总量限制');}
   }
   if(general&&!hasEvidence)issues.push('解决问题须提供本轮可核对的非空成果');
+  if(documentation&&!blocked&&!hasBody)issues.push('请在清单前 4 项提供至少 16 字的 Markdown 正文，标题、链接和占位符不能代替正文');
   return issues;
 }
 
@@ -338,6 +390,7 @@ export function installPreflight({cwd,name,event,task,repos=[],input,readSet}){
   options.prototype=prototypeRequired(input);
   if(input.review?.userInquiry===true)options.inquiry=input.review.items.length;
   options.codeDelivery=input.codeDelivery===1;
+  options.documentation=input.documentationDelivery===1;
   options.correction=Number.isInteger(input.returnToReview);
   options.codeReview=input.codeReview===1;
   options.choices=restartChoices(input);

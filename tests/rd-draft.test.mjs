@@ -407,3 +407,47 @@ test('中断的预检不占用本事件草稿，下一次领取仍能写入并�
   assert.ok((await restoreWorkDraft(home,next)).restored);
   assert.equal(readFileSync(join(next.repos[0].dir,relative),'utf8'),'<html>最新草稿</html>');
 });
+
+test('服务端确认的追加补充可找回原草稿，仍以新意见绑定下一轮，不跨越多轮和输入变更',async t=>{
+  const {home,round,put,relative}=fixture(t);
+  const first=await round(1,(_,i)=>{i.codeDelivery=1;i.userDecisions=['甲'];});
+  put(first.repos[0].dir,relative,'延续原实现');
+  assert.equal((await saveWorkDraft(home,first)).saved,true);
+  const append=(_,i)=>{
+    i.codeDelivery=1;
+    i.userDecisions=['甲','乙'];
+    i.workDraft.supplement={event:'11',attempt:1,priorCount:1};
+    if(i.attempt>2)i.workDraft.resumeFrom=String(9+i.attempt);
+  };
+  for(const edit of [
+    i=>{i.userDecisions[0]='其他意见';},i=>{i.feedback='改变原要求';},i=>{i.workDraft.requirementId='6';},
+    i=>{i.workDraft.supplement.event='10';},i=>{i.documentationDelivery=1;},i=>{i.returnToReview=7;},
+    i=>{i.workDraft.supplement.priorCount=0;},i=>{i.userDecisions.push('丙');}
+  ]){
+    const bad=await round(2,(s,i)=>{append(s,i);edit(i);});
+    assert.equal((await restoreWorkDraft(home,bad)).restored,false);
+  }
+  const tooOld=await round(4,append);
+  assert.equal((await restoreWorkDraft(home,tooOld)).restored,false);
+  const adjacent=await round(2,append);
+  assert.equal((await restoreWorkDraft(home,adjacent)).restored,true);
+  const next=await round(3,append);
+  assert.equal((await restoreWorkDraft(home,next)).restored,true);
+  assert.equal(readFileSync(join(next.repos[0].dir,relative),'utf8'),'延续原实现');
+  assert.equal((await saveWorkDraft(home,next)).saved,true);
+  const later=await round(4,(_,i)=>{i.codeDelivery=1;i.userDecisions=['甲','乙'];i.workDraft.resumeFrom='13';});
+  assert.equal((await restoreWorkDraft(home,later)).restored,true);
+});
+
+test('首条本人补充可以恢复没有历史意见的开发草稿',async t=>{
+  const {home,round,put,relative}=fixture(t);
+  const first=await round();
+  put(first.repos[0].dir,relative,'继续');
+  assert.equal((await saveWorkDraft(home,first)).saved,true);
+  const next=await round(2,(_,i)=>{
+    i.codeDelivery=1;
+    i.userDecisions=['继续完成'];
+    i.workDraft.supplement={event:'11',attempt:1,priorCount:0};
+  });
+  assert.equal((await restoreWorkDraft(home,next)).restored,true);
+});

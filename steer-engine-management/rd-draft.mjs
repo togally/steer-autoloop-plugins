@@ -17,7 +17,7 @@ const invalid=()=>{throw new Error('草稿边界无效');};
 const result=()=>skipped('未找到可安全接续的本机草稿，已保留本次检出的文件。');
 
 // 只接受平台派单的不可变身份和来自实际连接的节点标识，严禁依据反馈、文件内容或标题寻找旧轮次。
-function binding(scope){
+function binding(scope,decisions=scope.input.userDecisions){
   const {input:i,repos,draftWorker:w,task,event,githubLogin}=scope;
   const {projectId,requirementId}=i.workDraft;
   const type=i.config.stepType||i.config.type;
@@ -42,8 +42,9 @@ function binding(scope){
     return [r.prefix,r.branch,r.ref,r.before,r.remote,r.method];
   });
   return sha(JSON.stringify([1,task,projectId,requirementId,i.step,i.config,i.target,i.title,i.goal,i.branch,i.baseline,
-    i.agreedScenario,i.userDecisions,i.deliveryGoal,i.feedback??'',i.returnToReview,i.codeReviewEvent,i.branchPolicy.version,pins,
+    i.agreedScenario,decisions,i.deliveryGoal,i.feedback??'',i.returnToReview,i.codeReviewEvent,i.branchPolicy.version,pins,
     w.engineId,w.workerKey,w.clientId,githubLogin,
+    ...(i.documentationDelivery===1?['docs']:[]),
     ...(scope.repairAgent?[scope.repairAgent,i.review,i.turns,i.handoff.version,scope.skillHash]:[])]));
 }
 
@@ -108,7 +109,8 @@ export async function captureInputs(scope){
     const token=binding(scope);
     await checkCheckout(scope,true);
     await storage(scope.home,true);
-    scope[state]={token,cwd:scope.cwd,event:scope.event,attempt:scope.input.attempt,source:scope.input.workDraft.resumeFrom};
+    scope[state]={token,cwd:scope.cwd,event:scope.event,attempt:scope.input.attempt,source:scope.input.workDraft.resumeFrom,
+      supplement:JSON.stringify(scope.input.workDraft.supplement)};
   }catch{/* 不符合边界的轮次禁止自动接续。 */}
 }
 
@@ -120,6 +122,8 @@ function eligible(scope,name){
   if(!r)return false;
   const file=name.slice(r.prefix.length+1);
   if(blockedPath.test(file)||!permitted(file))return false;
+  if(scope.input.documentationDelivery===1)return r.kind==='docs'&&
+    (/\.(?:md|txt|json)$/.test(file)||/^(?:scripts|tools)\/.*\.(?:mjs|py)$/.test(file));
   if([3,53,54,58].includes(scope.input.config.key))
     return /\.(?:html|css)$/.test(file)||r.kind==='docs'&&/\.(?:md|txt)$/.test(file)||
       r.kind==='code'&&/\.(?:tsx?|jsx?|mjs|vue|scss)$/.test(file);
@@ -138,7 +142,8 @@ const pathFor=(dir,event)=>join(dir,event+'.draft');
 function prepared(home,scope){
   const s=scope[state];
   if(!s||scope.home!==home||scope.event!==s.event||scope.input.attempt!==s.attempt||
-      scope.input.workDraft.resumeFrom!==s.source||scope.cwd!==s.cwd||binding(scope)!==s.token)invalid();
+      scope.input.workDraft.resumeFrom!==s.source||JSON.stringify(scope.input.workDraft.supplement)!==s.supplement||
+      scope.cwd!==s.cwd||binding(scope)!==s.token)invalid();
   return s;
 }
 
@@ -239,6 +244,22 @@ async function apply(scope,{path,name,bytes,info}){
   }finally{await handle.close();}
 }
 
+// 只能由服务端已核验的补充操作指定来源。沿用原意见前缀验证旧草稿，之后保存时绑定全部新意见。
+// 允许紧邻的空轮没有生成文件，不能搜索磁盘、猜测事件号或忽略版本校验。
+function draftOrigin(scope,source,attempt,token){
+  const {workDraft,config,userDecisions,codeDelivery,repair,returnToReview}=scope.input;
+  const prior=workDraft.supplement;
+  if(prior===undefined)return {id:source,round:attempt-1,token};
+  if(!prior||codeDelivery!==1||(config.stepType||config.type)!=='rd.develop'||repair||returnToReview!=null||
+      !eventId(prior.event)||!Number.isSafeInteger(prior.attempt)||prior.attempt<1||
+      !(prior.attempt===attempt-1&&prior.event===source||
+        prior.attempt===attempt-2&&BigInt(prior.event)<BigInt(source))||
+      !Number.isSafeInteger(prior.priorCount)||prior.priorCount<0||!Array.isArray(userDecisions)||
+      prior.priorCount!==userDecisions.length-1||!userDecisions.every(note=>typeof note==='string'&&note.trim()))invalid();
+  const previous=prior.priorCount?userDecisions.slice(0,prior.priorCount):undefined;
+  return {id:prior.event,round:prior.attempt,token:binding(scope,previous===undefined?null:previous)};
+}
+
 export async function restoreWorkDraft(home,scope){
   const source=scope?.input?.workDraft?.resumeFrom;
   if(source===undefined)return skipped('');
@@ -248,10 +269,11 @@ export async function restoreWorkDraft(home,scope){
     if(!eventId(source)||BigInt(source)>=BigInt(event)||attempt<2||
       scope.input.handoff?.resumeFrom&&scope.input.handoff.resumeFrom!==source)invalid();
     const {dir,key}=await storage(home);
-    const bytes=await regular(pathFor(dir,source),6*maxFile,true);
+    const origin=draftOrigin(scope,source,attempt,token);
+    const bytes=await regular(pathFor(dir,origin.id),6*maxFile,true);
     const cipher=createDecipheriv('aes-256-gcm',key,bytes.subarray(0,12));
     cipher.setAuthTag(bytes.subarray(12,28));
-    cipher.setAAD(aad(token,source,attempt-1));
+    cipher.setAAD(aad(origin.token,origin.id,origin.round));
     const draft=JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)),cipher.final()]));
     const files=Array.isArray(draft)?draft:draft.files;
     paths=draft.paths;
@@ -284,5 +306,6 @@ export async function restoreWorkDraft(home,scope){
       return {name,content};
     });
   }
-  return {restored:true,count:plan.length,summary:'已恢复本机 '+plan.length+' 个未完成文件，仍需核对并验证。'};
+  return {restored:true,count:plan.length,summary:'已恢复本机 '+plan.length+' 个未完成文件，仍需核对并验证。'+
+    (scope.input.workDraft.supplement?'按最新补充逐项复查原草稿，修正冲突，切勿把已恢复文件当作已经完成。':'')};
 }
