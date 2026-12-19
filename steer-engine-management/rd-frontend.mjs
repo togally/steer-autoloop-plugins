@@ -1,0 +1,55 @@
+// 只传递运维预置的公开依赖。任务不能指定下载地址、节点路径或安装命令。
+import {createHash} from 'node:crypto';
+import {lstat,readFile,realpath,writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+
+const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
+export const maxBundle=60*1024*1024;
+async function regular(path,max,privateFile=false){
+  const s=await lstat(path);
+  if(!s.isFile()||s.nlink!==1||!s.size||s.size>max||await realpath(path)!==path||
+      privateFile&&(s.uid!==process.getuid()||(s.mode&0o077)))throw Error('依赖文件无效');
+  return readFile(path);
+}
+
+export async function frontendKey(dir){
+  const manifest=await regular(join(dir,'package.json'),256*1024);
+  const lock=await regular(join(dir,'package-lock.json'),4*1024*1024);
+  return digest([process.platform,process.arch,process.versions.modules,digest(manifest),digest(lock)].join('/'));
+}
+
+export async function supplyFrontend(scope,job){
+  const i=scope.input;
+  if(scope.draftWorker&&process.platform==='darwin'&&i.config?.key===9&&i.githubDelivery&&i.handoff&&
+     !i.kickoff&&!i.alignment&&!i.analysis&&!i.authorizedAction&&!i.migration&&!i.deliveryOnly){
+    job.rule.prompt+='\n若交付 iOS 原生 Swift 应用，先确认工程和最低系统版本。在 .steer-build 设置独立的 HOME、TMPDIR、CLANG_MODULE_CACHE_PATH 和 -module-cache-path。'+
+      '按当前 Xcode 的 iPhoneSimulator 版本化 SDK 实际路径设置 SDKROOT 和 -sdk，使用 swiftc -target 对应架构-apple-ios最低版本-simulator -parse-as-library -emit-executable -Xlinker -no_adhoc_codesign，'+
+      '对实际 App 源码分别执行 Debug（-Onone -D DEBUG）和 Release（-O）编译与链接，独立复测纯逻辑。仅依据真实运行结果报告；链接不代表启动、签名、登录、推送或真机通过。';
+  }
+  if(!scope.draftWorker||!i.githubDelivery||!i.handoff||i.kickoff||i.analysis||i.migration||i.alignment||
+      i.authorizedAction||i.deliveryOnly||i.documentationDelivery||![24,32,13,10,11,12,14].includes(i.config?.key))return;
+  // 依赖包是沙箱输入，不在 Git 工作树内，在拍摄只读基线前写入。未命中不能当成构建通过。
+  for(const repo of scope.repos||[]){
+    if(repo.kind!=='code'||repo.dir!==join(scope.cwd,repo.prefix)||!/^code\/[\w.-]+\/[\w.-]+$/.test(repo.prefix)||
+        repo.prefix.split('/').some(s=>s==='.'||s==='..'))continue;
+    try{
+      const key=await frontendKey(repo.dir);
+      const base=join(scope.home,'steer-node','frontend',key);
+      const sha=(await regular(base+'.sha256',65,true)).toString().trim();
+      if(!/^[a-f0-9]{64}$/.test(sha))continue;
+      const bytes=await regular(base+'.tgz',maxBundle,true);
+      const runtime=await regular(base+'.node.gz',maxBundle,true);
+      if(createHash('sha256').update(bytes).update(runtime).digest('hex')!==sha)continue;
+      await writeFile(join(scope.cwd,'.steer-node.gz'),runtime,{mode:0o400,flag:'wx'});
+      const name='.steer-web-'+key+'.tgz';
+      await writeFile(join(scope.cwd,name),bytes,{mode:0o400,flag:'wx'});
+      job.rule.prompt+='\n本轮已提供与 '+repo.prefix+' 检出时两份 npm 清单完全匹配的离线依赖包 '+name+'。'+
+        '若需核验网页代码，在工作区根用 mkdir -p .steer-build/web && cp -R '+repo.prefix+'/. .steer-build/web/ && tar -xzf '+name+' -C .steer-build/web ，'+
+        '在工作区根用 gzip -dc .steer-node.gz >.steer-build/node && chmod 700 .steer-build/node ，仅在当前离线构建进程 export PATH="$PWD/.steer-build:$PATH" OPENSSL_CONF=/dev/null 。'+
+        '在副本内按项目执行测试和构建（Vite 项目可用 node --test tests/*.test.js 和 node node_modules/vite/bin/vite.js build）。'+
+        '每次复验前同步最新文件，修改只交原仓源码。不得联网，不得把缓存、副本或产物放进仓库或交接。清单变更后不可沿用旧依赖。'+
+        '记录运行结果。离线构建不能证明真实联调通过。';
+      return;
+    }catch{ /* 未预置、摘要不符或只读时保留原有核验路径，不改变验收规则。 */ }
+  }
+}

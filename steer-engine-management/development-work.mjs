@@ -1,3 +1,4 @@
+import {supplyFrontend} from './rd-frontend.mjs';
 import {configureRepair,prepareRepair} from './rd-repair.mjs';
 import {taskPrompt} from './development-guidance.mjs';
 import {confirmQuality,qualityGuide} from './rd-quality.mjs';
@@ -370,6 +371,7 @@ export async function prepareGithub(scope,job) {
       '如果此前只是问用途或要求解释，答疑已经结束，不要再次只交答复。完成当前步骤应交的成果和本轮核验，'+
       '核对曾因答疑未执行而留下的到期问题，已经完成的按原编号给出验证依据。仍有实际缺口要如实说明。重试不代表审批或额外授权。';
   }
+  await supplyFrontend(scope,job);
   if(prototypeRequired(scope.input))job.rule.prompt+='\n'+htmlRequired;
   const preparing=AbortSignal.any([scope.workerSignal,scope.adviserSignal].filter(Boolean));
   if(scope.input.quality){
