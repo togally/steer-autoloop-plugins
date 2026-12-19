@@ -91,6 +91,55 @@ test('只返回源码可定位的失败方法，不透传参数、异常、可�
   assert.equal(buildFailure({code:44,stdout:'[ERROR] Tests run: 1, Failures: 0, Errors: 0'}).code,'MAVEN');
 });
 
+function describeFailure(methods,...lines){
+  const stdout=[...lines,'[ERROR] Tests run: 123, Failures: 1, Errors: 2, Skipped: 5'].join('\n');
+  return buildFailure({code:44,stdout},methods).summary;
+}
+
+test('只映射白名单异常，行号必须在同名源码的方法体内；拒绝伪造路径、参数和跨方法调用',()=>{
+  const methods=new Set();
+  const bytes=Buffer.from([
+    'package alpha;','class ReceiptTest {',
+    '  // void bogus() {}','  void firstCase(String param) {',
+    '    String value = "} void fake() {";', '    if (true) { call(); }','  }',
+    '  void secondCase() { call(); }','}',
+  ].join('\r\n'));
+  indexTestMethods(methods,'module/src/test/java/alpha/ReceiptTest.java',bytes);
+  const start='[ERROR] alpha.ReceiptTest.firstCase(java.lang.String)[1] -- Time elapsed: 1.2 s <<< ERROR!';
+  const result=describeFailure(methods,start,
+    'java.util.NoSuchElementException: private fixture',
+    ' at beta.ReceiptTest.firstCase(ReceiptTest.java:5)',
+    ' at alpha.ReceiptTest.firstCase(Wrong.java:5)',
+    ' at alpha.ReceiptTest.firstCase(ReceiptTest.java:8)',
+    ' at alpha.ReceiptTest.firstCase(ReceiptTest.java:6)',
+    '[ERROR]   ReceiptTest.firstCase:1000 leaked',
+    '[ERROR]   ReceiptTest.secondCase:8 » PSQL /home/private/params',
+    '[ERROR]   ReceiptTest.bogus:3 unauthorized','[ERROR]   ReceiptTest.fake:5 not a method');
+  assert.equal(result.split('请检查 ')[1],'ReceiptTest.firstCase:6（未找到元素）、ReceiptTest.secondCase:8（数据库）');
+  assert.equal(describeFailure(methods,start,'private.CustomError: private','[ERROR]   ReceiptTest.firstCase:8 SQL')
+    .split('请检查 ')[1],'ReceiptTest.firstCase');
+  indexTestMethods(methods,'other/src/test/java/alpha/ReceiptTest.java',bytes);
+  assert.equal(describeFailure(methods,start,'org.opentest4j.AssertionFailedError: sensitive',
+    ' at alpha.ReceiptTest.firstCase(ReceiptTest.java:6)','[ERROR]   ReceiptTest.firstCase:6')
+    .split('请检查 ')[1],'ReceiptTest.firstCase（断言）');
+});
+
+test('长用例不挤掉别的测试类，分类和摘要预算不受原始文本影响',()=>{
+  const methods=new Set(),lines=[];
+  for(const type of ['AlphaFixtureTest','BetaFixtureTest','GammaFixtureTest']){
+    const count=type.startsWith('Alpha')?5:1;
+    const names=Array.from({length:count},(_,i)=>'checks'+'Scenario'.repeat(12)+'CaseNumber'+i);
+    indexTestMethods(methods,'src/test/java/'+type+'.java',
+      Buffer.from('class '+type+' {\n'+names.map(name=>'void '+name+'() {}').join('\n')+'\n}'));
+    names.forEach((name,index)=>lines.push('[ERROR]   '+type+'.'+name+':'+(index+2)+' » Timeout private'));
+  }
+  const report=describeFailure(methods,...lines);
+  assert.match(report,/AlphaFixtureTest.*BetaFixtureTest.*GammaFixtureTest/);
+  assert.match(report,/…umber0:2（超时）/);
+  assert.doesNotMatch(report,/private|Timeout/);
+  assert.ok(report.length<300);
+});
+
 const integration={skip:process.env.STEER_RD_JAVA_INTEGRATION!=='1',timeout:150000};
 const pom=[
   '<project>',

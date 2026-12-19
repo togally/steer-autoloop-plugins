@@ -1,3 +1,4 @@
+import {requiresIndentTest,recordIndentTest} from './rd-merge-guard.mjs';
 import {verifiedReconcile} from './rd-reconcile.mjs';
 // 由 Worker 决定可用验收项。任务只能交文件，不能指定宿主命令、依赖、URL、镜像或容器参数。
 import {createHash,randomBytes} from 'node:crypto';
@@ -111,6 +112,10 @@ async function select(scope){
   for(const r of scope.repos){
     if(r.kind!=='code')continue;
     const tracked=(await git(r,'ls-files','-z')).split('\0');
+    if(requiresIndentTest(r)){
+      if(!verify||!tracked.includes('pom.xml'))throw new DeliveryError('缩进合并需要可实测的 Java 工程');
+      required=true;
+    }
     if(tracked.includes('pom.xml'))repos.push(r);
   }
   if(!repos.length)return;
@@ -402,7 +407,9 @@ export function validateChecks(scope,initial,blocked,allowRepair=false){
       if(plan.verify){
         // 验证岗位通常只交报告。已用的工具仍须校验原件，不能靠省略代码清单消除失败。
         if(!plan.required&&!record&&!failure)continue;
-        requireProof(!changed&&sameInputs(scope,r,[],record),record,sameInputs(scope,r,[],failure)?failure:null);
+        const valid=!changed&&sameInputs(scope,r,[],record);
+        recordIndentTest(r,valid&&!blocked);
+        requireProof(valid,record,sameInputs(scope,r,[],failure)?failure:null);
         continue;
       }
       if(!changed){

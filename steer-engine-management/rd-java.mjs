@@ -69,14 +69,43 @@ export async function withJavaSlot(runCheck,signal,waitMs){
   }
 }
 
-// 日志来自不受信任的工程。只允许返回本轮源码中可核对的测试类和方法，不回传断言值、参数、路径或异常文本。
+// 只保留可核验的测试标识和方法行区间。每次隔离构建独立索引，不缓存源码或日志。
+const ranges=new WeakMap();
 export function indexTestMethods(methods,path,bytes){
   const type=path.match(/(?:^|\/)src\/test\/java\/(?:[^/]+\/)*([A-Za-z][A-Za-z0-9_]{0,63})\.java$/)?.[1];
-  if(!type||bytes.length>MiB||methods.size>=8192)return;
-  for(const [,method] of bytes.toString('utf8').matchAll(/\bvoid\s+([a-zA-Z_][a-zA-Z0-9_]{0,79})\s*\(/g)){
-    const id=type+'.'+method;
-    if(!/(?:gh[pousr]_|github_pat_|xox[baprs]_|AKIA|ASIA|password|secret|credential|api_?key|[a-f0-9]{20}|[0-9]{12})/i.test(id))methods.add(id);
-    if(methods.size>=8192)break;
+  if(!type||bytes.length>MiB)return;
+  const locations=ranges.get(methods)??new Map();
+  ranges.set(methods,locations);
+  // 屏蔽注释和字面量中的伪方法与括号，保留换行。仅为明确的同名顶层类方法记录行号。
+  const source=bytes.toString('utf8').replace(/\r\n?/g,'\n');
+  const clean=source.replace(/\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"""[\s\S]*?(?:"""|$)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g,
+    text=>text.replace(/[^\n]/g,' '));
+  const pkg=clean.match(/\bpackage\s+([\w.]+)\s*;/)?.[1];
+  const qualified=pkg?pkg+'.'+type:type;
+  const simple=!/\\u+[a-fA-F0-9]{4}|\\"""/.test(source);
+  let depth=0,line=1,owner=false,method;
+  for(const [token,klass,name] of clean.matchAll(/\n|[{};]|\bclass[ \t]+([\w$]+)|\bvoid[ \t]+([A-Za-z_]\w{0,159})[ \t]*\(/g)){
+    if(token==='\n'){line++;continue;}
+    if(klass&&depth===0)owner=klass===type;
+    if(name){
+      const id=type+'.'+name;
+      if(/gh[pousr]_|github_pat_|xox[baprs]_|AKIA|ASIA|password|secret|credential|api_?key|private_?key|bearer_|token_|[a-f0-9]{20}|[0-9]{12}/i.test(id))continue;
+      // 不同模块的同名方法、重载或嵌套类无法由简名唯一定位。
+      if(methods.has(id)){locations.delete(id);continue;}
+      if(methods.size>=8192)continue;
+      methods.add(id);
+      if(simple&&depth===1&&owner)method={id,qualified};
+    }
+    if(token==='{'){
+      if(++depth===2&&method)method.start=line;
+    }else if(token==='}'){
+      if(--depth===1&&method?.start){
+        method.end=line;
+        locations.set(method.id,method);
+        method=undefined;
+      }
+      if(depth===0)owner=false;
+    }else if(token===';'&&depth===1)method=undefined;
   }
 }
 
@@ -212,18 +241,63 @@ function report(output){
   return {ok:true,code:'PASSED',tests,skipped,summary:'Java 21 离线测试通过 '+(tests-skipped)+' 项，跳过 '+skipped+' 项，使用临时 PostgreSQL'};
 }
 
+// 异常名只用于映射，断言值、参数、路径、包名和异常原文一律不回传。
+const categories=new Map([
+  ['AssertionFailedError','断言'],['AssertionError','断言'],['ComparisonFailure','断言'],
+  ['NoSuchElementException','未找到元素'],['NoSuchElement','未找到元素'],
+  ['TimeoutException','超时'],['Timeout','超时'],['SocketTimeoutException','超时'],
+  ['SQLException','数据库'],['PSQLException','数据库'],['PSQL','数据库'],
+  ['DataAccessException','数据库'],['DuplicateKeyException','唯一约束'],['DuplicateKey','唯一约束'],
+  ['NullPointerException','空指针'],['NullPointer','空指针'],
+  ['IllegalStateException','状态异常'],['IllegalState','状态异常'],
+]);
 function failedCases(log,methods){
-  const found=new Set();
-  for(const line of log.split('\n')){
-    // Surefire 的单例失败行和末尾的汇总行。参数化用例只保留方法名。
-    const match=line.match(/^\[ERROR\] +(?:[A-Za-z_]\w*\.)*([A-Za-z]\w{0,63})(?:\$\w+)*\.([a-zA-Z_]\w{0,79})(?=:\d|\(|\[| +(?:»|-- Time elapsed:))/);
-    if(!match)continue;
-    const id=match[1]+'.'+match[2];
-    if(!methods.has(id))continue;
-    if(found.size>=4||[...found,id].join('、').length>220)break;
-    found.add(id);
+  const found=new Map(),locations=ranges.get(methods);
+  let active;
+  for(const line of log.split(/\r?\n/)){
+    if(line.startsWith('[')){
+      active=undefined;
+      // Surefire 的单例失败行与尾部汇总行。参数化用例只识别源码中的方法名。
+      const match=line.match(/^\[ERROR\] +((?:[A-Za-z_]\w*\.)*)([A-Za-z]\w{0,63})((?:\$\w+)*)\.([a-zA-Z_]\w{0,159})(?=:\d|\(|\[| +(?:»|-- Time elapsed:))/);
+      if(!match)continue;
+      const [,prefix,type,nested,name]=match,id=type+'.'+name;
+      if(!methods.has(id))continue;
+      const range=nested?undefined:locations?.get(id);
+      if(range&&prefix&&prefix+type!==range.qualified)continue;
+      const row=found.get(id)??{id,type,name};
+      found.set(id,row);
+      const suffix=line.slice(match[0].length);
+      const number=Number(suffix.match(/^:([1-9]\d{0,6})(?=\s|$)/)?.[1]);
+      if(range&&number>=range.start&&number<=range.end)row.line??=number;
+      row.category??=categories.get(suffix.match(/^(?::\d+)? +» +(\w+)\b/)?.[1]);
+      if(suffix.includes(' -- Time elapsed:'))active={range,row};
+      continue;
+    }
+    if(!active)continue;
+    const {range,row}=active;
+    const exception=line.match(/^\s*(?:Caused by: )?(?:[A-Za-z_]\w*\.)+(\w+)(?=:|$)/);
+    if(exception)row.category??=categories.get(exception[1]);
+    const frame=line.match(/^\s*at ([\w.]+)\.(\w+)\((\w+)\.java:([1-9]\d{0,6})\)$/);
+    if(frame&&range&&frame[1]===range.qualified&&frame[2]===row.name&&frame[3]===row.type&&
+       +frame[4]>=range.start&&+frame[4]<=range.end)row.line??=+frame[4];
   }
-  return found.size?'。请检查 '+[...found].join('、'):'';
+  // 优先覆盖不同的测试类，在回执预算内保留长方法名的首尾及诊断。
+  const classes=new Set(),first=[],rest=[];
+  for(const row of found.values()){
+    (classes.has(row.type)?rest:first).push(row);
+    classes.add(row.type);
+  }
+  const rows=[...first,...rest].slice(0,4);
+  if(!rows.length)return '';
+  const budget=Math.floor(220/rows.length)-1;
+  return '。请检查 '+rows.map(({id,type,name,line,category})=>{
+    const detail=(line?':'+line:'')+(category?'（'+category+'）':'');
+    const left=budget-detail.length;
+    if(id.length<=left)return id+detail;
+    const label=type.length>left/2?type.slice(0,Math.floor(left/2)-1)+'…':type;
+    const space=left-label.length-1;
+    return label+'.'+(name.length<=space?name:name.slice(0,space-7)+'…'+name.slice(-6))+detail;
+  }).join('、');
 }
 
 export function buildFailure(error,methods=new Set()){
