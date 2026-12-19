@@ -1,4 +1,5 @@
 import {checkPermit,prepareReconcile,reconcileHint,requireReconciled} from './rd-reconcile.mjs';
+import {checkParallel,serialPublish} from './rd-migrations.mjs';
 import {stageRenumber} from './rd-renumber.mjs';
 import {swiftCache,NetworkFailure,pushWithReadback} from './delivery-recovery.mjs';
 import {hasGuidance} from './development-guidance.mjs';
@@ -389,11 +390,19 @@ export async function documentRepository(scope,files,github){
 }
 
 export async function publish(scope,signal) {
+  const developer=scope.draftWorker&&scope.input.branchPolicy?.skill==='@role/steer-branch-management'&&
+    [8,13].includes(scope.input.config.key);
+  if(developer)return serialPublish(scope.repos,signal,()=>publishChecked(scope,signal,true));
+  return publishChecked(scope,signal,false);
+}
+
+async function publishChecked(scope,signal,developer){
   const active=await githubAccount(scope.home);
   if (active?.login!==scope.githubLogin || active.method!==scope.repos[0].method) {
     throw new DeliveryError('Worker GitHub 身份已变化，请检查本机登录');
   }
   for (const r of scope.repos) {
+    if(developer)await checkParallel(r,signal||new AbortController().signal);
     if (r.base && await remote({...r,ref:r.baseRef})!==r.base) throw new DeliveryError(r.path+' · 集成时基准更新，请重新测试');
   }
   const proposal=scope.input.branchPolicy?.skill==='@role/steer-branch-integration' &&
