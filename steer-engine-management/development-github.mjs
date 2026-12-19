@@ -295,6 +295,8 @@ async function documentProof(r,base,pair){
   return evidence.join('')+'仅核对上述 Git 对象与已列项目。正文含义、附件显示、网页访问及未核项须另验，不能用此摘要替代真实联调。';
 }
 
+export const draftRequest=i=>i.branchPolicy?.skill==='@role/steer-branch-integration'&&i.config?.key===46;
+
 export function instructions(scope) {
   if(scope.input.kickoff){
     const sources=scope.repos?.map(r=>r.prefix+' · '+r.before)??(scope.base?['project · '+scope.base]:[]);
@@ -310,6 +312,15 @@ export function instructions(scope) {
       alignment+'信息齐全填 completed，需要本人确认方向由平台处理。'].join('\n');
   }
   if (!scope.repos) return '';
+  if(draftRequest(scope.input)&&scope.input.authorizedAction===true&&scope.input.authorization?.trim()){
+    return [
+      '本轮分两段。你在无凭据的工作区只负责提审前核验。你交回合格清单之后，Steer Worker 才会核对远端、创建或复用草稿并回读链接。',
+      ...scope.repos.map(r=>r.prefix+' · '+r.ref+' '+r.before+' → '+r.branch+' '+r.base),
+      '逐项核对本人授权范围、交接、验收、分支与目标版本。保留交接逐条核对，根目录只交提审前核验记录 txt。不要改仓库、运行 Git 或访问外部服务。',
+      '前置核验通过就填 outcome=completed，说明“提审前核验通过，交给 Steer 提交草稿”。此时没有提审接口、凭据或申请链接属于正常时序，不要等待回执，也不要声称已经提交。',
+      '授权不足、未验收、版本冲突或仍有其他真实缺口须填 outcome=blocked 并写明原因。此时 Worker 不提交。'
+    ].join('\n');
+  }
   return ['已从 GitHub 检出本任务仓库。目录对应关系如下',
     ...scope.repos.map(r => r.prefix+' · '+(r.kind==='code'?'代码':'文档')+' · '+(scope.input.branchPolicy?r.ref:r.branch)+' · '+r.before+(reconcileHint(r)?' 合并预览，待解决冲突 '+r.base:r.tree?' 已集成 '+r.base+'，须验证合并结果':'')),
     ...scope.repos.map(reconcileHint).filter(Boolean),
@@ -405,9 +416,8 @@ async function publishChecked(scope,signal,developer){
     if(developer)await checkParallel(r,signal||new AbortController().signal);
     if (r.base && await remote({...r,ref:r.baseRef})!==r.base) throw new DeliveryError(r.path+' · 集成时基准更新，请重新测试');
   }
-  const proposal=scope.input.branchPolicy?.skill==='@role/steer-branch-integration' &&
-    scope.input.config.key===46;
-  if (proposal && (!scope.input.authorizedAction || !scope.input.authorization?.trim() ||
+  const proposal=draftRequest(scope.input);
+  if (proposal && (scope.input.authorizedAction!==true || !scope.input.authorization?.trim() ||
       active.method!=='gh' || scope.repos.some(r=>r.before!==r.after))) {
     throw new DeliveryError('提审需要本轮授权、GitHub CLI 和已验证的未改动分支');
   }
@@ -431,34 +441,57 @@ async function publishChecked(scope,signal,developer){
       completed.push(r.path+' '+r.after.slice(0,12));
     }
     if (proposal) {
-      for (const r of scope.repos) {
+      const drafts=[];
+      for (const [i,r] of scope.repos.entries()) {
         signal?.throwIfAborted();
         if (r.after!==r.base && await git(r,'rev-parse',r.after+'^{tree}')!==await git(r,'rev-parse',r.base+'^{tree}')) {
-          await propose(r,scope.task);
+          const number=await submitDraft(r,scope.task,async()=>{
+            await scope.checkActive?.();
+            signal?.throwIfAborted();
+          });
+          drafts.push([i,number]);
         }
       }
+      if(!drafts.length)throw new DeliveryError('所有任务分支与基准内容相同，没有可提审的改动');
+      return drafts;
     }
   } catch (error) {
     throw new DeliveryError((completed.length?'已推送 '+completed.join('、')+'。':'')+error.message);
   }
 }
 
-// 所有凭据和写操作留在 Worker。模型只看到检出的文件和结构化回执。
-async function propose(r,task) {
+// 仅供可信节点在核对本轮授权后使用。只复用相同仓库、版本和分支的开放草稿。
+export async function submitDraft(r,task,checkActive) {
+  validate([r]);
+  if(!/^[a-f0-9-]{36}$/.test(task)||r.method!=='gh'||r.url!=='https://github.com/'+r.path+'.git'||
+     r.ref!=='refs/heads/steer/'+task+'/'+r.kind||r.baseRef!=='refs/heads/'+r.branch||
+     !oid.test(r.after)||!oid.test(r.base)||r.before!==r.after||r.after===r.base||typeof checkActive!=='function')
+    throw new DeliveryError('请核对任务分支和授权版本');
   const head=r.ref.slice('refs/heads/'.length);
-  const opts={env:githubEnvironment(),cwd:process.env.HOME,timeout:30000,maxBuffer:8192};
+  const opts={env:githubEnvironment(),cwd:process.env.HOME,timeout:30000,maxBuffer:16384};
   const api=async args=>(await exec('gh',['api','--hostname','github.com','repos/'+r.path+'/pulls',...args],opts)).stdout.trim();
+  const list=async()=>{
+    const rows=await api(['-X','GET','-f','state=all','-f','head='+r.path.split('/')[0]+':'+head,
+      '--jq','.[] | [.number,.state,.draft,.head.sha,.base.sha,.head.ref,.base.ref,.head.repo.full_name,.base.repo.full_name] | @tsv']);
+    if(!rows)return;
+    const [number,...rest]=rows.split('\t');
+    if(!/^[1-9]\d{0,14}$/.test(number)||rest.join('\t')!==['open','true',r.after,r.base,head,r.branch,r.path,r.path].join('\t'))
+      throw new DeliveryError(r.path+' · 已有申请并非唯一的同版开放草稿，请核对后处理');
+    return Number(number);
+  };
   try {
-    const owner=r.path.split('/')[0];
-    const list=()=>api(['-X','GET','-f','state=open','-f','head='+owner+':'+head,'-f','base='+r.branch,
-      '--jq','.[] | [.head.sha,.base.sha] | @tsv']);
-    if (await remote(r)!==r.after || await remote({...r,ref:r.baseRef})!==r.base) throw Error();
-    if (!await list()) {
-      await api(['-X','POST','-f','head='+head,'-f','base='+r.branch,'-F','draft=true',
-        '-f','title=Steer '+task+' '+r.kind,'-f','body=等待人工审核。任务提交 '+r.after,'--jq','.number']);
-    }
-    if (await list()!==r.after+'\t'+r.base) throw Error();
-  } catch {
+    if(await remote(r)!==r.after||await remote({...r,ref:r.baseRef})!==r.base)throw Error();
+    const existing=await list();
+    if(existing)return existing;
+    await checkActive();
+    // 网络超时可能发生在创建成功之后。只回查，不重发。
+    const created=await api(['-X','POST','-f','head='+head,'-f','base='+r.branch,'-F','draft=true',
+      '-f','title=Steer '+task+' '+r.kind,'-f','body=等待人工审核。任务提交 '+r.after,'--jq','.number']).catch(()=>null);
+    const number=await list();
+    if(!number||created!==null&&String(number)!==created)throw Error();
+    return number;
+  } catch(error) {
+    if(error instanceof DeliveryError||error.name==='AbortError')throw error;
     throw new DeliveryError(r.path+' · 未能核对合并申请，请检查 GitHub 分支及授权');
   }
 }

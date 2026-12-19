@@ -64,7 +64,7 @@ test('隔离 Git 验证真实正文差异、压缩回执、分仓推送和文档
   const pulls=join(root,'pulls');
   writeFileSync(join(root,'gh'),[
     '#!/bin/sh','case "$4" in','user) echo test ;;','repos/team/handbook/pulls)',
-    '  if [ "$6" = POST ]; then echo "$@" >> "'+pulls+'"; echo 1;',
+    '  if [ "$6" = POST ]; then echo "$@" >> "'+pulls+'"; exit 1;', // 模拟草稿已创建但写请求回包丢失。
     '  elif [ -f "'+pulls+'" ]; then cat "'+root+'/heads"; fi ;;',
     '*) exit 1 ;;','esac',''].join('\n'),{mode:0o700});
   process.env.PATH=root+':'+path;
@@ -74,6 +74,7 @@ test('隔离 Git 验证真实正文差异、压缩回执、分仓推送和文档
     const job={rule:{},context:{events:[{id:'steer-'+(++counter)}]},development:{...input,task,...overrides}};
     const scope=await prepareGithub({...isolate(root,job),home:root},job);
     if(job.development.documentationDelivery)assert.match(job.rule.prompt,/文档开发/);
+    if(job.development.config.key===46)assert.match(job.rule.prompt,/提审前核验通过，交给 Steer 提交草稿/);
     return scope;
   };
   let bundle;
@@ -87,7 +88,11 @@ test('隔离 Git 验证真实正文差异、压缩回执、分仓推送和文档
       handoff:[],quality:{version:1,items:[]},evidence:evidence(implementation),documentRepository:0,codeRepository:1}));
     const run=spawnSync(process.execPath,['.steer-check.mjs'],{cwd:scope.cwd,encoding:'utf8'});
     assert.equal(run.status,status,run.stderr);
-    return JSON.parse((await deliver(scope,'核对文档',async transfer=>{bundle=transfer;})).output);
+    const done=await deliver(scope,'核对文档',async transfer=>{bundle=transfer;});
+    assert.equal(done.hash,createHash('sha256').update(done.output).digest('hex'));
+    const actual=JSON.parse(done.output);
+    assert.equal(done.summary,actual.summary);
+    return actual;
   };
   await assert.rejects(send(await open(),{[main]:changed},{implementation:'notApplicable',status:1}),/正文/);
   await assert.rejects(send(await open(),{[main]:'# 本轮目录\n[正文](v1/guide.md)\n<!-- 此处只有摘要没有实际业务正文 -->'},{status:1}),/正文/);
@@ -120,11 +125,32 @@ test('隔离 Git 验证真实正文差异、压缩回执、分仓推送和文档
   assert.deepEqual(proof.github[1],[before,head]);
   assert.equal(git('-C','team/handbook.git','show',ref+':用户指南.md'),changed);
   assert.equal(git('-C','team/handbook.git','rev-parse','main'),before);
-  writeFileSync(join(root,'heads'),head+'\t'+before+'\n');
-  const proposal=await open({step:23,codeDelivery:undefined,documentationDelivery:undefined,
+  const row=[1,'open','true',head,before,ref.slice('refs/heads/'.length),'main','team/handbook','team/handbook'].join('\t');
+  writeFileSync(join(root,'heads'),row+'\n');
+  const prepare=()=>open({step:23,codeDelivery:undefined,documentationDelivery:undefined,
     quality:undefined,authorizedAction:true,authorization:'仅提审',config:{type:'rd.review',key:46},
     branchPolicy:{skill:'@role/steer-branch-integration',version:'1',heads:proof.github}});
-  await send(proposal,{'验收.txt':'核对文档分支并提交草稿'});
+  const material={'验收.txt':'核对文档分支并提交草稿'};
+  const held=await send(await prepare(),material,{outcome:'blocked'});
+  assert.equal(held.outcome,'blocked');
+  assert.equal(held.drafts,undefined);
+  assert.throws(()=>readFileSync(pulls),{code:'ENOENT'});
+  const cancelled=await prepare();
+  let checks=0;
+  cancelled.checkActive=()=>{if(++checks===4)throw new DOMException('cancelled','AbortError')};
+  await assert.rejects(send(cancelled,material),/cancelled/);
+  assert.throws(()=>readFileSync(pulls),{code:'ENOENT'});
+  for(let n=0;n<2;n++){
+    const packet=await send(await prepare(),material);
+    assert.deepEqual(packet.drafts,[[1,1]]);
+    assert.ok(packet.summary.endsWith('https://github.com/team/handbook/pull/1'));
+    assert.equal(packet.evidence,evidence('implemented'));
+  }
+  for(const invalid of [row.replace('true','false'),row.replace('open','closed'),
+    row.replace(head,before),row.replace('main','other'),row+'\n'+row]){
+    writeFileSync(join(root,'heads'),invalid+'\n');
+    await assert.rejects(send(await prepare(),material),/唯一的同版开放草稿/);
+  }
   const requests=readFileSync(pulls,'utf8').trim().split('\n');
   assert.equal(requests.length,1);
   assert.match(requests[0],/repos\/team\/handbook\/pulls.*draft=true/);
