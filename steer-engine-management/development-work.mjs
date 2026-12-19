@@ -1,3 +1,4 @@
+import {appendConflictDraft} from './rd-reconcile.mjs';
 import {prepareUi} from './rd-ui.mjs';
 import {supplyFrontend} from './rd-frontend.mjs';
 import {configureRepair,prepareRepair} from './rd-repair.mjs';
@@ -7,7 +8,7 @@ import {referenceGuide} from './rd-reference.mjs';
 import {javaTestGuide,prepareChecks,validateChecks,markRepair,EnvironmentUnavailable} from './rd-checks.mjs';
 import {captureInputs,restoreWorkDraft,saveWorkDraft} from './rd-draft.mjs';
 import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
-import {verifyText,textReference,tooLarge,permitted,sensitive,fileIssue,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
+import {receiptSafetyIssue,receiptIssue,verifyText,textReference,tooLarge,permitted,sensitive,fileIssue,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
   explicitBlock,missingSummary,prototypeRequired,htmlRequired,inquiryIssue,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
 import {git,prepareMigration,checkout,instructions,planPush,documentRepository,publish,DeliveryError,KICKOFF_POLICY} from './development-github.mjs';
@@ -231,8 +232,11 @@ with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as z:
 
 function snapshot(scope,summary,verify){
   const manifest=JSON.parse(file(join(scope.cwd,scope.name),65536));
-  if(manifest.event!==scope.event||manifest.task!==scope.task||typeof manifest.evidence!=='string'||
-      manifest.evidence.trim().length<8||!Array.isArray(manifest.files)||!manifest.files.length||manifest.files.length>160)return;
+  if(manifest?.event!==scope.event||manifest?.task!==scope.task)return;
+  const unsafe=receiptSafetyIssue(manifest)||receiptSafetyIssue({summary});
+  if(unsafe)throw new DeliveryError(unsafe);
+  if(typeof manifest.evidence!=='string'||manifest.evidence.trim().length<8||
+      !Array.isArray(manifest.files)||!manifest.files.length||manifest.files.length>160)return;
   let outcome;
   try{outcome=deliveryOutcome(manifest,summary);}catch(error){throw new DeliveryError(error.message);}
   if(scope.inquiry){
@@ -302,7 +306,7 @@ export function prove(scope,summary){
   return data && receipt(scope,data);
 }
 
-function receipt(scope,data,github){
+function receipt(scope,data,github,requireProof=false){
   const {summary,files}=data;
   const result={...data,github,migration:scope.migration};
   let output=JSON.stringify(result),transfer;
@@ -320,7 +324,11 @@ function receipt(scope,data,github){
       output=JSON.stringify(result);
     }
   }
-  if(tooLarge(output)||sensitive.test(output))return;
+  const problem=receiptIssue(output);
+  if(problem){
+    if(requireProof)throw new DeliveryError(problem);
+    return;
+  }
   return {event:scope.event,summary,hash:hash(output),output,transfer};
 }
 
@@ -334,6 +342,7 @@ export async function prepareGithub(scope,job) {
   await checkout(scope);
   job.rule.cwd=scope.cwd;
   await selectJavaSkill(scope,job);
+  await appendConflictDraft(scope);
   prepareHandoff(scope,job,scope.inputs);
   if (job.rule.skill) {
     // 沙箱只能访问本轮目录。只复制所选 Skill 的普通文件，不扩大执行器读取范围。
@@ -485,8 +494,7 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
       !scope.repos.some((r,i)=>r.kind==='docs'&&github[i][0]!==github[i][1])){
     throw new DeliveryError('未发现需求文档仓库变更，请核对实际修改或列出缺口');
   }
-  const proof=receipt(scope,initial,github);
-  if (!proof) throw new DeliveryError('交付回执过长，请缩短摘要或拆分任务');
+  const proof=receipt(scope,initial,github,true);
   if (proof.transfer) {
     await uploadFiles(proof.transfer);
     delete proof.transfer;

@@ -1,4 +1,5 @@
 // 只允许在本轮普通开发中处理已逐仓核对的同路径内容冲突。许可位于工作区外，模型不能指定版本。
+import {priorConflictFiles} from './rd-reconcile-reference.mjs';
 import {lstat,readFile,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
 import {git,DeliveryError} from './development-github.mjs';
@@ -65,6 +66,16 @@ export async function prepareReconcile(scope,r,baseRef,base){
   r.base=base;
   r.baseRef=baseRef;
   approved.set(r,{p,tree,stages,java:false});
+}
+
+// 仅在所有仓库均已检出并核实之后关联上轮参考件，避免部分版本匹配就读到历史文件。
+export async function appendConflictDraft(scope){
+  for(const r of scope.repos||[]){
+    const permit=approved.get(r)?.p;
+    if(!permit)continue;
+    const draft=await priorConflictFiles(scope,r,permit.paths);
+    if(draft)scope.inputs.push(draft);
+  }
 }
 
 export function reconcileHint(r){
