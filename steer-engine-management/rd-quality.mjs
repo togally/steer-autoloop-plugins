@@ -20,6 +20,10 @@ export function qualityGuide(input){
     'RESOLVED 只记已复验的问题。browser 和 java 必须用本轮节点工具实测通过，general 写清本轮交付的文件、方法和结果。不得降级类型、拿模拟记录代替真实联调或自行放行。',
     'DEFERRED 只用于当前阶段无法完成、后续确能验证的事项（如真实权限隔离），写清原因、测试方法与通过条件。'+
       '只选 quality.targets 中的整数 step，按 remaining 名额交接。browser、java 要匹配目标 kind。不能指定收件人、操作或权限。',
+    (phase||development)&&'开发自测只交可在项目内复现的检查。真机、真实账户和外部服务联调先逐项核对已排期内容，'+
+      '已有覆盖不再交接，不以改名重复安排。新增外部实测先完成本步可做的工作，按阶段使用 DESIGNED 或 IMPLEMENTED，'+
+      '仅交给 integration=true 的测试步骤。禁止用普通 DEFERRED 提前派给自测，缺真实环境不能声称已验。'+
+      '需要本地自测和外部验证时分开记录，保留各自的验收条件。验收只按确认的范围，不将后续扩展或文档示例变成本版门槛。',
     input.quality.scheduled?.length&&'quality.scheduled 只读，列出后续已安排的事项，step 用派单原下标，live 表示必须真实验证。'+
       '逐项比较本人约定和既有安排，已覆盖的后续验证不得重复填 OPEN、DEFERRED 或 IMPLEMENTED，不得在本步提前结案。'+
       '没有空余名额不代表尚未安排。核对后仅说明已安排的去向，完成本步实现和本地验证。'+
