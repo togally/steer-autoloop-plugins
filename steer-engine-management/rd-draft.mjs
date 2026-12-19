@@ -142,7 +142,7 @@ function prepared(home,scope){
   return s;
 }
 
-export async function saveWorkDraft(home,scope){
+export async function saveWorkDraft(home,scope,preparing){
   if(!scope?.input?.workDraft)return skipped('');
   try{
     const {token,event,attempt}=prepared(home,scope);
@@ -175,6 +175,7 @@ export async function saveWorkDraft(home,scope){
       paths.every(p=>files.some(([name])=>name===p.name));
     const draft=paths.length&&complete?{files,paths}:files;
     const body=Buffer.concat([cipher.update(JSON.stringify(draft)),cipher.final()]);
+    preparing?.throwIfAborted();
     const handle=await open(pathFor(dir,event),'wx',0o600);
     try{await handle.writeFile(Buffer.concat([nonce,cipher.getAuthTag(),body]));}finally{await handle.close();}
     // 只有确实写入同一草稿的变更，才可作为后续自动返工的依据。摘要不进入任务回执。

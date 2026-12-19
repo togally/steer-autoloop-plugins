@@ -123,20 +123,28 @@ export function qualityRules(input){
   const q=input.quality;
   if(q==null)return;
   const text=v=>typeof v==='string'&&v.trim();
+  const design=q.design===true;
   const kind=v=>['browser','java','general'].includes(v);
   if(!input.githubDelivery||!input.handoff||input.kickoff||input.alignment||input.authorizedAction||
       input.authorization||input.migration||input.analysis||input.deliveryOnly||input.codeReview||
       input.review?.mode==='verify'||q.version!==1||!Array.isArray(q.targets)||!Array.isArray(q.due)||
-      q.kind!==undefined&&!kind(q.kind)||
+      q.kind!==undefined&&!kind(q.kind)||q.design!==undefined&&!design||
+      design&&(q.kind!=='general'||(input.config?.stepType||input.config?.type)!=='rd.design'||
+        ![5,6,7].includes(input.config?.key)||input.review||input.repair||input.returnToReview!=null||input.rerunOf)||
       q.due.length>8||q.carry!=null&&typeof q.carry!=='string'||
       q.targets.some(t=>!Number.isSafeInteger(t?.step)||t.step<=input.step||!text(t.name)||!text(t.role)||!kind(t.kind)||
+        t.integration!==undefined&&(!design||t.integration!==true||t.kind!=='general')||
         t.remaining!==undefined&&(!Number.isSafeInteger(t.remaining)||t.remaining<1||t.remaining>8))||
       new Set(q.targets.map(t=>t.step)).size!==q.targets.length||
       q.due.some(d=>!text(d?.id)||!text(d.title)||!text(d.action)||!kind(d.kind)||
+        d.canSplit!==undefined&&(!design||d.canSplit!==true||d.live||d.kind!=='general')||
+        d.live!==undefined&&(d.live!==true||d.kind!=='general')||
         q.kind&&d.kind!=='general'&&d.kind!==q.kind)||
       new Set(q.due.map(d=>d.id)).size!==q.due.length)
     throw Error('本轮问题清单、步骤或交接范围不匹配，请核对派单');
-  return {kind:q.kind,targets:q.targets.map(({step,kind,remaining=8})=>({step,kind,remaining})),due:q.due.map(({id,kind})=>({id,kind}))};
+  return {kind:q.kind,...(design&&{design}),
+    targets:q.targets.map(({step,kind,remaining=8,integration})=>({step,kind,remaining,...(integration&&{integration})})),
+    due:q.due.map(({id,kind,canSplit,live})=>({id,kind,...(canSplit&&{canSplit}),...(live&&{live})}))};
 }
 
 // 沙箱预检和最终交付共用相同校验。实测结果只在最终交付时从 Worker 进程读取。
@@ -153,13 +161,23 @@ export function qualityIssue(manifest,rules){
   const added=new Set();
   for(const [n,row] of q.items.entries()){
     const label='quality 第 '+(n+1)+' 项';
-    if(!fields(row,['id','title','kind','status','step','evidence','suggestion'])||
-        !['browser','java','general'].includes(row.kind)||!['RESOLVED','DEFERRED','OPEN','DECISION'].includes(row.status))
+    if(!fields(row,['id','title','kind','status','step','evidence','suggestion','sample','verification'])||
+        !['browser','java','general'].includes(row.kind)||!['RESOLVED','DEFERRED','OPEN','DECISION','DESIGNED'].includes(row.status))
       return label+'字段、类型或状态无效，不能指定执行器、收件人或权限';
     const valid=(v,max)=>typeof v==='string'&&v.trim()&&v.length<=max&&!/[\u0000-\u001f\u007f]/.test(v);
     const resolved=row.status==='RESOLVED';
     if(!valid(row.title,100)||!valid(row.evidence,160)||(!resolved||Object.hasOwn(row,'suggestion'))&&!valid(row.suggestion,120))
       return label+'请用单行填写标题、复验依据或缺口、下一步建议，分别最多 100、160、120 字，已解决可省略建议';
+    const designed=row.status==='DESIGNED';
+    const assigned=rules.due.find(d=>d.id===row.id);
+    const closing=resolved&&!!assigned?.live;
+    if(designed&&(!rules.design||row.kind!=='general'||assigned&&!assigned.canSplit))
+      return label+'只有允许分开验证的技术设计问题才可用 DESIGNED';
+    if(designed!==Object.hasOwn(row,'sample')||designed&&(!valid(row.sample,160)||row.sample.trim().length<8||
+        row.sample.trim()===row.evidence.trim()))return label+'DESIGNED 须单列演算 sample，写明样例输入与预期，8 至 160 字';
+    if(closing!==Object.hasOwn(row,'verification')||closing&&row.verification!=='INTEGRATION')
+      return label+'真实核验必须有本轮联调依据并声明 verification=INTEGRATION，模拟结果不能结案';
+    if((designed||closing)&&row.evidence.trim().length<8)return label+'请补充可追溯的设计依据或联调实际结果';
     const text=JSON.stringify(row);
     if(sensitive.test(text)||/ghp_\w{20}|github_pat_\w{20}/i.test(text))
       return label+'请去除凭据和私有路径';
@@ -172,7 +190,9 @@ export function qualityIssue(manifest,rules){
       if(added.has(key))return label+'同一步骤的相同新问题请合并';
       added.add(key);
     }
-    if(row.status==='DEFERRED'){
+    if(row.status==='DEFERRED'||designed){
+      if(designed&&!rules.targets.some(t=>t.step===row.step&&t.integration))
+        return label+'真实联调只可交给标注 integration 的测试步骤';
       if(!rules.targets.some(t=>t.step===row.step&&(row.kind==='general'||t.kind===row.kind)))
         return label+'请选 targets 中能验证该类型的后续步骤，step 使用原始整数下标';
       if(!remaining.get(row.step))return label+'超出该步骤可接收的问题数，请合并同类项并保留全部复验要求';
@@ -195,6 +215,18 @@ export function qualityIssue(manifest,rules){
   }
   const note=JSON.stringify({evidence:manifest.evidence,quality:q});
   if(note.length>7000||Buffer.byteLength(note)>15000)return '核验依据和问题记录过长，请压缩文字，保留交接和文件索引空间';
+}
+
+// 对照本轮首份已验摘要的文本。模型声明本身不能替代有据可查的实测记录。
+export function phaseFileIssue(manifest,rules,name,content){
+  if(!rules||!manifest.quality)return;
+  for(const item of manifest.quality.items){
+    const designed=item.status==='DESIGNED';
+    const closing=item.status==='RESOLVED'&&rules.due.some(d=>d.id===item.id&&d.live);
+    if(!designed&&!closing)continue;
+    if(!/\.(md|txt|json)$/u.test(name||'')||!content?.includes(item.evidence)||designed&&!content.includes(item.sample))
+      return '请将核验依据 evidence 和设计演算 sample（如有）原文保存在首份 md、txt 或 json 交付文件中';
+  }
 }
 
 function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,correction,codeReview,kickoff,canBlock,choices,quality}){
@@ -262,6 +294,10 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
     try{
       const body=read(entry.name,12*1024*1024-bytes);
       if(general&&!hasEvidence)hasEvidence=!!body.toString().trim();
+      if(!index){
+        const phaseIssue=phaseFileIssue(manifest,quality,entry.name,body.toString());
+        if(phaseIssue)issues.push(phaseIssue);
+      }
       const issue=choices&&alignmentFileIssue(body);
       if(issue)issues.push(issue);
       bytes+=body.length;

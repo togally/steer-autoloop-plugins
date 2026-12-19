@@ -143,3 +143,74 @@ test('沙箱和最终回执各自核对同一组规则，交接记录与评审�
   delete scope.input.quality;
   assert.equal(JSON.parse(prove(scope,'旧派单').output).quality,undefined);
 });
+
+const integration={...target,kind:'general',name:'执行测试',role:'测试工程师',integration:true};
+const design=()=>({...input(),config:{key:6,stepType:'rd.design',type:'rd.role.design'},
+  quality:{version:1,kind:'general',design:true,targets:[target,integration].map((x,i)=>({...x,step:i+5})),
+    due:[{...due,canSplit:true}]}});
+const designed={...resolved,status:'DESIGNED',step:6,evidence:'已核对字段和查询入口，尚缺授权环境',
+  sample:'输入甲乙甲共三条，预期去重两条，实际输出甲乙',suggestion:'在授权环境验证甲乙互不可读'};
+
+test('技术核验仅限普通设计，必须保留到期编号、独立演算、可接收的实测步骤和名额',()=>{
+  const source=design(),rules=qualityRules(source);
+  assert.match(qualityGuide(source),/合成样例.*离线运行/);
+  assert.equal(qualityIssue(result([designed]),rules),undefined);
+  const fresh={...designed,title:'新问题'};
+  delete fresh.id;
+  assert.equal(qualityIssue(result([resolved,fresh]),rules),undefined);
+  assert.match(qualityIssue(result([designed,fresh]),rules),/超出/);
+  for(const patch of [{config:{key:3,type:'rd.design'}},{config:{key:6,type:'rd.verify'}},{repair:{}},
+    {returnToReview:0},{review:{mode:'revise'}},{authorizedAction:true},{rerunOf:1}])
+    assert.throws(()=>qualityRules({...source,...patch}),/派单/);
+  for(const patch of [{step:5},{kind:'java'},{id:'不存在'},{sample:''},{sample:'太短'},
+    {sample:designed.evidence},{verification:'INTEGRATION'},{status:'DEFERRED'},{step:9}])
+    assert.ok(qualityIssue(result([{...designed,...patch}]),rules));
+  assert.match(qualityIssue(result([designed]),qualityRules(input())),/技术设计/);
+  delete source.quality.due[0].canSplit;
+  assert.match(qualityIssue(result([designed]),qualityRules(source)),/技术设计/);
+  source.quality.targets=[];
+  assert.match(qualityIssue(result([resolved,fresh]),qualityRules(source)),/integration/);
+});
+
+test('实测接手后不能再延期，受阻如实保留，实测声明和依据缺一不可',()=>{
+  const source={...input(),config:{key:12,type:'rd.verify'},quality:{version:1,kind:'general',targets:[target],
+    due:[{...due,live:true}]}};
+  const rules=qualityRules(source);
+  assert.match(qualityGuide(source),/真实联调/);
+  assert.match(qualityIssue(result([resolved]),rules),/INTEGRATION/);
+  assert.match(qualityIssue(result([{...resolved,verification:'MOCK'}]),rules),/INTEGRATION/);
+  assert.match(qualityIssue(result([designed]),rules),/技术设计/);
+  assert.match(qualityIssue(result([{...deferred,id,kind:'general'}]),rules),/再次延期/);
+  assert.equal(qualityIssue(result([{...resolved,status:'OPEN',suggestion:'缺授权环境'}],'blocked'),rules),undefined);
+  const item={...resolved,verification:'INTEGRATION',evidence:'隔离验收环境中，乙读取甲的记录返回拒绝'};
+  const data={outcome:'completed',files:[{name:'联调.md',content:'缺少实测记录'}]};
+  assert.throws(()=>confirmQuality(source,result([item]),data),/原文/);
+  data.files[0].content=item.evidence;
+  confirmQuality(source,result([item]),data);
+  assert.deepEqual(data.quality.items,[item]);
+});
+
+test('沙箱与最终交付都验证首份正文，不能只在清单中写演算或依据',t=>{
+  const base=realpathSync(mkdtempSync(join(tmpdir(),'steer-design-')));
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  const job={development:design(),rule:{},context:{events:[{id:'steer-302'}]}};
+  const scope=isolate(base,job);
+  scope.readSet={files:[],index:[]};
+  const {task,event,name,cwd}=scope;
+  installPreflight(scope);
+  function check(content,filename='契约.md'){
+    writeFileSync(join(cwd,filename),content);
+    writeFileSync(join(cwd,name),JSON.stringify({...result([designed]),task,event,handoff:[],
+      files:[{name:filename,sha256:hash(content)}]}));
+    return spawnSync(process.execPath,['.steer-check.mjs'],{cwd,encoding:'utf8'});
+  }
+  for(const record of [designed.sample,designed.evidence]){
+    assert.match(check(record).stderr,/原文/);
+    assert.throws(()=>prove(scope,'演算记录'),/原文/);
+  }
+  const full=[designed.evidence,designed.sample].join('\n');
+  assert.throws(()=>confirmQuality(job.development,result([designed]),{files:[{name:'契约.html',content:full}]}),/原文/);
+  const ready=check(full);
+  assert.equal(ready.status,0,ready.stderr);
+  assert.equal(JSON.parse(prove(scope,'演算记录').output).quality.items[0].id,id);
+});

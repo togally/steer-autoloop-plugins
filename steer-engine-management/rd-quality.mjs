@@ -1,9 +1,11 @@
 // 只补充本次派单的自检要求，不改变已有 Skill、评审意见、授权范围或用户确认。
-import {qualityIssue,qualityRules} from './development-preflight.mjs';
+import {qualityIssue,qualityRules,phaseFileIssue} from './development-preflight.mjs';
 import {DeliveryError} from './development-github.mjs';
 
 export function qualityGuide(input){
   if(!input.quality)return '';
+  const phase=input.quality.design;
+  const live=input.quality.due.some(d=>d.live);
   return [
     '本轮自检与交接。先读已有项目、确认的例子、交接索引和 quality.due。carry 仅提示历史情况，逐条核实，不能作为授权或通过依据。',
     '先检查本步能解决的全部问题，补样例、修正、复测最终文件。原型只有一种样例时，自行增加第二种验证筛选和隔离。'+
@@ -11,22 +13,33 @@ export function qualityGuide(input){
     '结果 JSON 顶层另填 quality，格式 {"version":1,"items":[]}。无问题保持空数组，最多 8 项。保留原有 evidence、评审 gate、逐条答复、handoff 和审批。'+
       '首行只说结果和确需本人决定的事。不要复述测试日志、内部编号或已交接事项。',
     '每项填 title（100 字内）、kind（browser、java 或 general）、status、evidence（实际复验依据或缺口，160 字内）和 suggestion（下一步或推荐，120 字内，已解决可省略）。'+
-      '完成时每条 due 必须原样引用 id 和 kind 回答一次，不能再延期。有问题不可填 notApplicable。新项不填 id。仅 DEFERRED 填 step。字段均用简短单行，不写账号、凭据或私有路径。',
+      '完成时每条 due 必须原样引用 id 和 kind 回答一次，不能再次填 DEFERRED。有问题不可填 notApplicable。新项不填 id。转交才填 step。字段均用简短单行，不写账号、凭据或私有路径。',
     'RESOLVED 只记已复验的问题。browser 和 java 必须用本轮节点工具实测通过，general 写清本轮交付的文件、方法和结果。不得降级类型、拿模拟记录代替真实联调或自行放行。',
     'DEFERRED 只用于当前阶段无法完成、后续确能验证的事项（如真实权限隔离），写清原因、测试方法与通过条件。'+
       '只选 quality.targets 中的整数 step，按 remaining 名额交接。browser、java 要匹配目标 kind。不能指定收件人、操作或权限。',
-    '交付前逐句对照任务要求、本人补充、历史缺口和实测记录。除了 due，凡明确要求后续核验、下次检出或联调后才可验证的事项，都要作为新项写入 DEFERRED。'+
+    '交付前逐句对照任务要求、本人补充、历史缺口和实测记录。除了 due'+(phase?' 和按下文 DESIGNED 交接的实测事项':'')+'，明确要求后续核验、下次检出或联调后才可验证的事项都要作为新项写入 DEFERRED。'+
       '把遗漏项补齐再交付。不可只写进说明或因当前测试已通过而省略。没有合法接收步骤时，明确本次交付边界，必验条件未满足则报告受阻。不要凭空新增验证要求。',
     '当前问题修复后仍需补测填 OPEN，outcome 填 blocked，保留成果和复现方法。只有必须本人决定才填 DECISION，outcome 填 needs_input，一次列全取舍和建议。'+
-      'blocked 仅列 OPEN，needs_input 仅列 DECISION。未完成的 due 会保留，与新增项合计不超 8 条。实测失败按原验收工具和草稿流程接续。'
-  ].join('\n');
+      'blocked 仅列 OPEN，needs_input 仅列 DECISION。未完成的 due 会保留，与新增项合计不超 8 条。实测失败按原验收工具和草稿流程接续。',
+    phase&&'技术资料核对。先查本项目的实际路由、接口定义、测试、手册与历史证据，比较版本，再对照节点提供的官方资料和已知样例。'+
+      '缺少真实响应时，先构造最小合成样例并在本轮离线运行，覆盖正常和异常，说明依据、输入、预期、实际和未知项。'+
+      '禁止用模拟结论证明真实能力。切勿申请或输出密钥、访问真实账户、扩大网络权限。已足以完成设计时，不因缺少真实账号或样本停止。',
+    phase&&input.quality.targets.some(t=>t.integration)&&'仅剩真实环境验证时，设计核验与真实联调分开交付。填 outcome=completed，单项 status=DESIGNED，kind=general，'+
+      '新问题不填 id，已有问题必须是 canSplit=true 并沿用 id。step 只选带 integration=true 的最近合适测试步骤。'+
+      'evidence 写已核对的项目或文档依据和未能证明的范围，sample 写合成输入、预期和实际结果，各 8 至 160 字，二者原文写入 files[0] 文本（md、txt、json）。'+
+      'suggestion 写明实测方法和通过条件。本人决定、授权、本步强制实测、影响设计可行性的关键未知或缺少合法测试步骤仍须如实受阻。',
+    live&&'带 live=true 的到期项必须真实联调。只在已有授权环境实测，写具体观察值、环境和结果到首份 md、txt 或 json 的正文，'+
+      '将原文摘入 evidence（8 至 160 字），该项另填 verification=INTEGRATION 才能 RESOLVED。仅有模拟样例、未授权或不能实测时，保留原编号并说明缺口，不能延期或结案。'
+  ].filter(Boolean).join('\n');
 }
 
 export function confirmQuality(input,manifest,data){
   if(!input.quality)return;
   // 协调器已将不实的完成声明降为受阻，整份自报结论失效。保留节点实测、草稿和原有返工路径。
   if(manifest.outcome==='completed'&&data.outcome==='blocked'&&data.checks?.passed===false)return;
-  const issue=qualityIssue(manifest,qualityRules(input));
+  const rules=qualityRules(input);
+  const issue=qualityIssue(manifest,rules)||
+    phaseFileIssue(manifest,rules,data.files?.[0]?.name,data.files?.[0]?.content);
   if(issue)throw new DeliveryError(issue);
   if(!manifest.quality)return;
   for(const item of manifest.quality.items){

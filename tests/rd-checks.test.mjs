@@ -49,6 +49,76 @@ test('缺工具在模型启动前停止，同一事件不自动重派，非研�
   }
 });
 
+test('只在 Java 预检忙碌时短暂等待，失败和重复占用有界退出',async t=>{
+  const {scope,job}=await fixture(t,true);
+  const busy={ok:false,code:'BUSY'};
+  let calls=0;
+  const drivers={probeJava:async()=>{calls++;return {ok:false,code:'MISSING',summary:'未安装'};}};
+  await assert.rejects(prepareChecks(scope,job,{drivers}),/未安装/);
+  assert.equal(calls,1);
+  calls=0;
+  drivers.probeJava=async()=>{calls++;return busy;};
+  await assert.rejects(prepareChecks(scope,job,{drivers}),/隔离数据库仍被其他验收占用/);
+  assert.equal(calls,3);
+  calls=0;
+  drivers.probeJava=async()=>++calls===1?busy:ok();
+  scope.verification=await prepareChecks(scope,job,{drivers});
+  assert.equal(calls,2);
+});
+
+test('预检响应领取断开和 Worker 取消，退避期间不再预约下一次启动',async t=>{
+  for(const source of ['request','worker']){
+    const {scope,job}=await fixture(t,true);
+    const worker=new AbortController(),request=new AbortController();
+    scope.adviserSignal=request.signal;
+    let seen,calls=0;
+    const drivers={probeJava:async({signal})=>{
+      seen=signal;
+      calls++;
+      setTimeout(()=>(source==='request'?request:worker).abort(),30);
+      return {ok:false,code:'BUSY'};
+    }};
+    await assert.rejects(prepareChecks(scope,job,{drivers,signal:worker.signal}),/环境检查已取消/);
+    assert.ok(seen.aborted);
+    assert.equal(calls,1);
+    assert.equal(job.rule.prompt,'');
+  }
+});
+
+test('预检总时限涵盖工具清理，超时后的迟到结果不能启动模型',async t=>{
+  const {scope,job}=await fixture(t);
+  const deadline=new AbortController();
+  let complete;
+  t.mock.method(AbortSignal,'timeout',ms=>{assert.equal(ms,20000);return deadline.signal;});
+  const drivers={probeBrowser:async()=>{
+    const pending=new Promise(resolve=>{complete=resolve;});
+    deadline.abort();
+    return pending;
+  }};
+  await assert.rejects(prepareChecks(scope,job,{drivers}),/预检超时/);
+  complete(await ok());
+  assert.equal(job.rule.prompt,'');
+  assert.deepEqual(await readdir(scope.cwd),['docs']);
+});
+
+test('预检结束后的领取断开不取消实际验收，Worker 取消仍生效',async t=>{
+  const {scope,job,r,run}=await fixture(t);
+  const worker=new AbortController(),request=new AbortController();
+  scope.adviserSignal=request.signal;
+  let preflight,actual;
+  const drivers={probeBrowser:async({signal})=>{preflight=signal;return ok();},
+    checkBrowser:async(body,{signal})=>{actual=signal;return ok();}};
+  scope.verification=await prepareChecks(scope,job,{drivers,signal:worker.signal});
+  request.abort();
+  assert.ok(preflight.aborted);
+  const name=r.prefix+'/首页.html';
+  await writeFile(join(scope.cwd,name),'<p>ok</p>');
+  assert.match((await run(name)).stdout,/通过 隔离实测/);
+  assert.equal(actual.aborted,false);
+  worker.abort();
+  assert.equal(actual.aborted,true);
+});
+
 test('只能在本轮读取普通文件，拒绝假回执和实测后改稿，实测结果不残留工作区',async t=>{
   const {scope,job,r,run}=await fixture(t);
   const name=r.prefix+'/第一版.html',html='<p>example</p>';

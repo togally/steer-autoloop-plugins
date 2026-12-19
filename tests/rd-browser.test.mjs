@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import {homedir} from 'node:os';
+import {existsSync} from 'node:fs';
+import {createRequire} from 'node:module';
+import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import test from 'node:test';
 import {checkBrowser,probeBrowser} from '../steer-engine-management/rd-browser.mjs';
 
@@ -27,6 +31,95 @@ test('缺少工具、沙箱启动失败和非法输入均明确拒绝，不泄�
     assert.equal(options.env.OPENAI_API_KEY,undefined);
     assert.ok(!options.args.some(flag=>/no-sandbox|disable-web-security|user-data-dir|remote-debugging/.test(flag)));
   }
+});
+
+const cold=()=>Error('browserType.launch: Timeout 4500ms exceeded. PRIVATE');
+test('启动超时和临时资源占用只重试一次，缺安装、无权限和未知错误不重复',async()=>{
+  for(const [error,reason,retry] of [
+    [cold(),/启动超时/,true],[Object.assign(Error('PRIVATE'),{code:'EAGAIN'}),/资源暂时不足/,true],
+    [Error('Chromium distribution not found at PRIVATE'),/安装 Chrome/,false],
+    [Error('No usable sandbox! PRIVATE'),/沙箱配置/,false],[Error('PRIVATE'),/未能启动/,false]
+  ]){
+    const launches=[];
+    const playwright={chromium:{async launch(options){launches.push(options);throw error;}}};
+    const result=await probeBrowser({playwright});
+    assert.equal(result.ok,false);
+    assert.ok(!result.repairable);
+    assert.match(result.summary,reason);
+    assert.doesNotMatch(result.summary,/PRIVATE/);
+    assert.equal(result.summary.includes('自动重试'),retry);
+    const unique=new Set(launches.map(row=>row.channel||row.executablePath));
+    assert.equal(launches.length,unique.size+Number(retry));
+    assert.equal(launches.filter(row=>row.channel==='chrome').length,retry?2:1);
+    assert.equal(new Set(launches.map(row=>row.env.HOME)).size,launches.length);
+    assert.ok(launches.every(row=>row.chromiumSandbox&&!existsSync(row.env.HOME)));
+    if(retry)assert.ok(launches.at(-1).timeout>launches[0].timeout);
+  }
+});
+
+test('实际验收只重试启动，页面阶段超时不得重放',async()=>{
+  let attempts=0,contexts=0,closes=0;
+  const playwright={chromium:{async launch(){
+    if(++attempts===1)throw cold();
+    return {async newContext(){contexts++;throw cold();},async close(){closes++;}};
+  }}};
+  const result=await checkBrowser(document('<button>提交</button>'),{playwright,path:['--steps','click:提交']});
+  assert.equal(result.ok,false);
+  assert.deepEqual({attempts,contexts,closes},{attempts:2,contexts:1,closes:1});
+});
+
+test('取消启动不等迟到的浏览器，迟到后只关闭和清理，不进入原型',async()=>{
+  const controller=new AbortController();
+  let complete,home,closes=0,contexts=0;
+  const playwright={chromium:{async launch(options){
+    home=options.env.HOME;
+    const pending=new Promise(resolve=>{complete=resolve;});
+    controller.abort();
+    return pending;
+  }}};
+  const result=await checkBrowser(document(''),{playwright,signal:controller.signal});
+  assert.match(result.summary,/取消/);
+  complete({async close(){closes++;},async newContext(){contexts++;}});
+  for(let i=0;i<100&&existsSync(home);i++)await delay(10);
+  assert.equal(existsSync(home),false);
+  assert.deepEqual({closes,contexts},{closes:1,contexts:0});
+});
+
+test('驱动不响应时启动受统一时限约束，过期的失败不再触发重试',async t=>{
+  const deadline=new AbortController();
+  let attempts=0,late,home;
+  t.mock.method(AbortSignal,'timeout',ms=>{assert.equal(ms,12000);return deadline.signal;});
+  const playwright={chromium:{async launch(options){
+    attempts++;
+    home=options.env.HOME;
+    const pending=new Promise((_,reject)=>{late=reject;});
+    deadline.abort();
+    return pending;
+  }}};
+  const result=await checkBrowser(document(''),{playwright});
+  assert.match(result.summary,/启动超过总时限/);
+  late(cold());
+  for(let i=0;i<100&&existsSync(home);i++)await delay(10);
+  assert.equal(existsSync(home),false);
+  assert.equal(attempts,1);
+});
+
+test('冷启动超时后在原预检内恢复，弹窗和导航各实测一次',real,async()=>{
+  const load=createRequire(new URL('../steer-engine-management/rd-browser.mjs',import.meta.url));
+  const tools=join(homedir(),'.agent-autoloop','steer-node','rd-tools','node_modules','playwright-core');
+  const {chromium}=load(existsSync(new URL('../steer-engine-management/node_modules/playwright-core',import.meta.url))?
+    './node_modules/playwright-core':tools);
+  let attempts=0,opened=0;
+  const playwright={chromium:{async launch(options){
+    if(++attempts===1)throw cold();
+    const browser=await chromium.launch(options);
+    opened++;
+    return browser;
+  }}};
+  const result=await probeBrowser({playwright});
+  assert.equal(result.ok,true,result.summary);
+  assert.ok(attempts>=3);
+  assert.equal(opened,2);
 });
 
 test('真实探针运行桌面、窄屏、文档滚动和弹窗键盘测试',real,async()=>{
