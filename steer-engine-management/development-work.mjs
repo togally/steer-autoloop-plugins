@@ -7,7 +7,7 @@ import {referenceGuide} from './rd-reference.mjs';
 import {prepareChecks,validateChecks,markRepair,EnvironmentUnavailable} from './rd-checks.mjs';
 import {captureInputs,restoreWorkDraft,saveWorkDraft} from './rd-draft.mjs';
 import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
-import {permitted,sensitive,fileIssue,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
+import {verifyText,textReference,tooLarge,permitted,sensitive,fileIssue,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
   explicitBlock,missingSummary,prototypeRequired,htmlRequired,inquiryIssue,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
 import {git,prepareMigration,checkout,instructions,planPush,documentRepository,publish,DeliveryError,KICKOFF_POLICY} from './development-github.mjs';
@@ -304,7 +304,15 @@ function receipt(scope,data,github){
     result.files=files.slice(0,github?4:16).map(({name,sha256})=>({name,sha256}));
     output=JSON.stringify(result);
   }
-  if(output.length>7000||Buffer.byteLength(output)>15000||sensitive.test(output))return;
+  if(transfer&&tooLarge(output)&&files[0]?.content===data.evidence){
+    // 分片保留原文，回执只去掉重复副本。核验状态、问题编号和基线均不能裁剪。
+    const ref=textReference(verifyText(scope.input),data.evidence,files[0]);
+    if(ref){
+      result.evidence=ref;
+      output=JSON.stringify(result);
+    }
+  }
+  if(tooLarge(output)||sensitive.test(output))return;
   return {event:scope.event,summary,hash:hash(output),output,transfer};
 }
 

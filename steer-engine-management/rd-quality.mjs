@@ -1,5 +1,5 @@
 // 只补充本次派单的自检要求，不改变已有 Skill、评审意见、授权范围或用户确认。
-import {qualityIssue,qualityRules,phaseFileIssue} from './development-preflight.mjs';
+import {qualityIssue,qualityRules,phaseFileIssue,verifyText,textReference} from './development-preflight.mjs';
 import {DeliveryError} from './development-github.mjs';
 import {hasGuidance} from './development-guidance.mjs';
 
@@ -63,7 +63,8 @@ export function confirmQuality(input,manifest,data){
   // 协调器已将不实的完成声明降为受阻，整份自报结论失效。保留节点实测、草稿和原有返工路径。
   if(manifest.outcome==='completed'&&data.outcome==='blocked'&&data.checks?.passed===false)return;
   const rules=qualityRules(input);
-  const issue=qualityIssue(manifest,rules)||
+  const reference=textReference(verifyText(input),manifest.evidence,data.files?.[0]);
+  const issue=qualityIssue(manifest,rules,reference)||
     phaseFileIssue(manifest,rules,data.files?.[0]?.name,data.files?.[0]?.content);
   if(issue)throw new DeliveryError(issue);
   if(!manifest.quality)return;
