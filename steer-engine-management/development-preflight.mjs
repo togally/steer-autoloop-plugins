@@ -410,6 +410,47 @@ export function textReference(enabled,evidence,file){
 
 export const tooLarge=output=>output.length>7000||Buffer.byteLength(output)>15000;
 
+// 先检查原始字段，再检查最终序列化内容。仅输出固定字段名或清单序号，绝不拼接命中内容。
+const unsafeReceipt=field=>field+'含疑似凭据或私有路径。请移除敏感内容，用“认证请求头”等通用名称说明操作和实际结果，路径用项目相对路径。';
+
+function sensitiveField(value){
+  const pending=[value];
+  while(pending.length){
+    const item=pending.pop();
+    if(typeof item==='string'&&sensitive.test(item))return true;
+    if(item&&typeof item==='object'){
+      for(const [key,child] of Object.entries(item)){
+        if(sensitive.test(key))return true;
+        pending.push(child);
+      }
+    }
+  }
+  return false;
+}
+
+// 文件正文仍走 fileIssue，避免把可安全分片的源码判空表达式当成回执内容。
+export function receiptSafetyIssue(manifest){
+  const fields=[];
+  for(const field of ['summary','evidence','quality','resolution']){
+    if(sensitiveField(manifest?.[field]))fields.push(field);
+  }
+  if(sensitiveField(manifest?.handoff?.resolution))fields.push('handoff.resolution');
+  if(Array.isArray(manifest?.files)){
+    const index=manifest.files.findIndex(file=>sensitiveField(file?.name));
+    if(index>=0)fields.push('files 清单第 '+(index+1)+' 项文件名');
+  }
+  if(fields.length)return unsafeReceipt(fields.join('、'));
+}
+
+export function receiptIssue(output){
+  let packet;
+  try{packet=JSON.parse(output);}catch{/* 非结构化内容仍按完整回执检查 */}
+  const issue=receiptSafetyIssue(packet);
+  if(issue)return issue;
+  if(sensitive.test(output))return unsafeReceipt('交付回执');
+  if(tooLarge(output))return '交付回执过长，请缩短摘要或拆分任务';
+}
+
 function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,documentation,correction,codeReview,kickoff,canBlock,choices,quality,prototype,inquiry,verify}){
 
   const cwd=realpathSync(process.cwd());
@@ -422,8 +463,10 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
   let manifest;
   try{
     manifest=JSON.parse(read(result,65536));
-    if(manifest?.event!==event||manifest?.task!==task||typeof manifest.evidence!=='string'||
-       manifest.evidence.trim().length<8)throw Error();
+    if(manifest?.event!==event||manifest?.task!==task)throw Error();
+    const unsafe=receiptSafetyIssue(manifest);
+    if(unsafe)return [unsafe];
+    if(typeof manifest.evidence!=='string'||manifest.evidence.trim().length<8)throw Error();
   }catch{return ['请核对结果 JSON、任务、事件、证据及 64 KiB 限制'];}
   const issues=manifestIssues(manifest.files,result,repos,handoff,documentation);
   const reference=textReference(verify,manifest.evidence,manifest.files?.[0]);
@@ -531,7 +574,7 @@ export function installPreflight({cwd,name,event,task,repos=[],input,readSet}){
     '\nconst errors=checkLocal('+JSON.stringify(options)+');\n'+
     "if(errors.length){console.error(errors.join('\\n'));process.exitCode=1;}else console.log('清单预检通过，待 Worker 独立核验');\n";
   writeFileSync(join(cwd,'.steer-check.mjs'),script,{mode:0o400,flag:'wx'});
-  const check='结果 JSON 写好后在本轮工作区运行 node .steer-check.mjs。按提示在本轮修正文件格式、引用及摘要，再次预检。不得修改或交付预检工具，不得改名伪装不支持的文件。';
+  const check='结果 JSON 写好后在本轮工作区运行 node .steer-check.mjs。按提示在本轮修正文件格式、引用及摘要，再次预检。不得修改或交付预检工具，不得改名伪装不支持的文件。回执和最终首行只描述实际操作与结果，不粘贴认证头、凭据示例或本机绝对路径。';
   if(options.inquiry)return check+'预检无法完成时说明缺口。';
   if(options.verify)return check+'核验正文保存在首份根目录 txt，evidence 可与它完全同文，包含末尾换行。回执太长时由节点自动引用完整原件。预检无法完成时说明缺口。';
   return check+'差异和校验表等纯文本请用 .txt，保留原件。resolution.open 只列本轮诉求中的缺口，任何未解决项须对应待落实答复。历史状态和范围外的限制应完整保留在正文及依据。预检无法完成时说明缺口。';
