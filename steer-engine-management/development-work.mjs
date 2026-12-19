@@ -11,7 +11,7 @@ import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
 import {receiptSafetyIssue,receiptIssue,verifyText,textReference,tooLarge,permitted,sensitive,fileIssue,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
   explicitBlock,missingSummary,prototypeRequired,htmlRequired,inquiryIssue,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
-import {git,prepareMigration,checkout,instructions,planPush,documentRepository,publish,DeliveryError,KICKOFF_POLICY} from './development-github.mjs';
+import {git,prepareMigration,checkout,instructions,planPush,documentRepository,publish,draftRequest,DeliveryError,KICKOFF_POLICY} from './development-github.mjs';
 import {writeLedger} from './development-ledger.mjs';
 import {pack} from './development-bundle.mjs';
 // 研发任务只可使用已确认的规则目录，任务输入不能直接指定本机绝对路径。
@@ -494,14 +494,29 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
       !scope.repos.some((r,i)=>r.kind==='docs'&&github[i][0]!==github[i][1])){
     throw new DeliveryError('未发现需求文档仓库变更，请核对实际修改或列出缺口');
   }
-  const proof=receipt(scope,initial,github,true);
+  // 提审先为最大回执预留空间。只有远端回读成功才签发实际链接，失败和受阻均保留原始结论。
+  const proposal=!readOnly&&draftRequest(scope.input);
+  const draftSummary=drafts=>'已核实 '+drafts.length+' 份草稿合并申请，未合并。https://github.com/'+
+    scope.repos[drafts[0][0]].path+'/pull/'+drafts[0][1];
+  const reserved=proposal?scope.repos.map((r,i)=>[i,999999999999999]).sort((a,b)=>
+    scope.repos[b[0]].path.length-scope.repos[a[0]].path.length):null;
+  const proof=receipt(scope,proposal?{...initial,summary:draftSummary(reserved),drafts:reserved}:initial,github,true);
   if (proof.transfer) {
     await uploadFiles(proof.transfer);
     delete proof.transfer;
   }
   signal?.throwIfAborted();
   await scope.checkActive?.();
-  if(!readOnly)await publish(scope,signal);
+  if(!readOnly){
+    const drafts=await publish(scope,signal);
+    if(proposal){
+      const packet=JSON.parse(proof.output);
+      proof.summary=packet.summary=draftSummary(drafts);
+      packet.drafts=drafts;
+      proof.output=JSON.stringify(packet);
+      proof.hash=hash(proof.output);
+    }
+  }
   if(!readOnly&&scope.repos)await sealRound(scope,initial,proof).catch(()=>{});
   return proof;
 }
