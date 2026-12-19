@@ -3,6 +3,7 @@ import {createHash,randomBytes} from 'node:crypto';
 import {constants} from 'node:fs';
 import {lstat,open,realpath,unlink,writeFile} from 'node:fs/promises';
 import {join,relative} from 'node:path';
+import {renumberGuide,renamedInputs,verifiedRenumber} from './rd-renumber.mjs';
 import {migrationGuide} from './rd-migrations.mjs';
 import {usage,routes} from './rd-interactions.mjs';
 import {checkBrowser,probeBrowser,maxHtml} from './rd-browser.mjs';
@@ -149,7 +150,9 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
   if(!browser){
     for(const repo of plan.repos){
       const guide=await migrationGuide(repo,lifetime);
+      const move=await renumberGuide(scope,repo);
       lifetime.throwIfAborted();
+      if(move)job.rule.prompt+='\n'+repo.prefix+' '+move;
       if(guide)job.rule.prompt+='\n'+repo.prefix+' '+guide;
     }
   }
@@ -309,6 +312,7 @@ function sameInputs(scope,repo,files,proof){
     const name=path.slice(prefix.length);
     if(!name.split('/').some(x=>x.startsWith('.')||['target','node_modules','dist','coverage'].includes(x)))expected.set(name,hash);
   }
+  renamedInputs(repo,expected,files);
   for(const f of files)if(f.name.startsWith(prefix))expected.set(f.name.slice(prefix.length),f.sha256);
   if(proof.sourceDigest)return sourceDigest(expected)===proof.sourceDigest;
   return expected.size===proof.files.size&&[...expected].every(([name,hash])=>proof.files.get(name)===hash);
@@ -347,7 +351,9 @@ export function validateChecks(scope,initial,blocked,allowRepair=false){
     for(const r of plan.repos){
       if(!initial.files.some(f=>f.name.startsWith(r.prefix+'/')&&scope.originalFiles?.get(f.name)!==f.sha256))continue;
       const record=evidence.get(r.prefix),failure=failures?.get(r.prefix);
-      requireProof(sameInputs(scope,r,initial.files,record),record,sameInputs(scope,r,initial.files,failure)?failure:null);
+      const valid=sameInputs(scope,r,initial.files,record);
+      verifiedRenumber(r,valid&&!blocked);
+      requireProof(valid,record,sameInputs(scope,r,initial.files,failure)?failure:null);
     }
   }
   const issue=failed.length||missing.length;

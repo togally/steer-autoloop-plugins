@@ -1,3 +1,4 @@
+import {stageRenumber} from './rd-renumber.mjs';
 import {swiftCache,NetworkFailure,pushWithReadback} from './delivery-recovery.mjs';
 import {hasGuidance} from './development-guidance.mjs';
 import {documentationAsset,documentationFile,documentationText} from './development-preflight.mjs';
@@ -301,6 +302,7 @@ export async function planPush(scope, files) {
       if (!tracked && await git(r,'check-ignore','--',name)) throw new DeliveryError('不能提交忽略文件');
       await git(r,'update-index','--add','--cacheinfo',tracked.slice(0,6)||'100644',blob,name);
     }
+    await stageRenumber(r,files);
     // 用清单制备的同一个索引复查本轮和原轮，归档不能掩盖清单以外的修改。
     for(const view of scope.sourceWorkspace?[r,{...r,dir:join(scope.sourceWorkspace,r.prefix)}]:[r]){
       if(realpathSync(view.dir)!==view.dir || await git(view,'diff','--no-ext-diff','--name-only','-z'))
