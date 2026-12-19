@@ -221,10 +221,36 @@ export function qualityRules(input){
         q.kind&&d.kind!=='general'&&d.kind!==q.kind)||
       new Set(q.due.map(d=>d.id)).size!==q.due.length)
     throw Error('本轮问题清单、步骤或交接范围不匹配，请核对派单');
-  return {kind:q.kind,...(qa&&{repairTargets:qa.map(t=>t.step)}),...(design&&{design}),...(development&&{development}),
+  // 不向沙箱预检复制项目文字。相同标题只能提示重复交接，不能据此合并或关闭两项测试。
+  const reserved=(design||development)&&Array.isArray(q.scheduled)?q.scheduled
+    .filter(t=>t?.live===true&&Number.isSafeInteger(t.step)&&t.step>input.step&&text(t.title))
+    .slice(0,24).map(t=>checkTitle(t.title)):[];
+  const local=q.pairedChecks,paired=q.due.filter(d=>d.pairedCheck);
+  const verify=(input.config?.stepType||input.config?.type)==='rd.verify'&&!input.repair&&!input.review&&
+    input.returnToReview==null&&!input.rerunOf&&q.kind==='general';
+  if(local!==undefined&&(!verify||input.config.key!==10||!Array.isArray(local)||!local.length||
+      local.length+q.due.length>8||local.some(t=>!text(t?.title)||!text(t.pairedWith)||t.live!==true||
+        !Number.isInteger(t.step)||t.step<=input.step))||
+      paired.some(d=>!verify||!d.live||![12,14,22,23].includes(input.config.key)||d.pairedCheck.pairedWith!==d.id||
+        d.pairedCheck.step!==input.step||!text(d.pairedCheck.title)))throw Error('本轮关联核验与测试岗位不一致');
+  const localKeys=local?.map(t=>titleDigest(t.title));
+  const pairKeys=paired.map(d=>[d.id,titleDigest(d.title),titleDigest(d.pairedCheck.title)]);
+  return {kind:q.kind,...(localKeys&&{localKeys}),...(paired.length&&{pairKeys}),...(reserved.length&&{reserved}),...(qa&&{repairTargets:qa.map(t=>t.step)}),...(design&&{design}),...(development&&{development}),
     targets:q.targets.map(({step,kind,remaining=8,integration})=>({step,kind,remaining,...(integration&&{integration})})),
     due:q.due.map(({id,kind,canSplit,canTransfer,live})=>({id,kind,...(canSplit&&{canSplit}),
       ...(canTransfer&&{canTransfer}),...(live&&{live})}))};
+}
+
+const titleDigest=s=>createHash('sha256').update(s).digest('hex');
+function checkTitle(title){
+  return createHash('sha256').update(title.normalize('NFC').replace(/\s+/gu,'')).digest('hex');
+}
+
+// 只拦截明确要求外部实测的新交接。核对隔离样例、说明设备限制，以及旧轮次的待验项保持原规则。
+function externalCheck(row){
+  const clauses=(row.title+'。'+row.suggestion).split(/[。；！]/u);
+  return clauses.some(s=>!/无需|不需要|不涉及|不使用|不连接|不接入|不访问|模拟|合成|替身|离线|重放|仅核对文档/u.test(s)&&
+    /(?:真机|实机|实盘|签名机|真实(?:设备|账户|账号|机型|管理台|数据源)|常用\s*iPhone).{0,24}(?:对照|联调|实测|验证|收取|实收|送达|补录|登录|回查)|(?:必须|须|需要|请)(?:用|在|接入|使用|连接)(?:已授权的?)?(?:真机|实机|实盘|签名机|真实(?:设备|账户|账号|数据源))/iu.test(s));
 }
 
 // 沙箱预检和最终交付共用相同校验。实测结果只在最终交付时从 Worker 进程读取。
@@ -294,6 +320,12 @@ export function qualityIssue(manifest,rules){
       added.add(key);
     }
     if(row.status==='DEFERRED'||designed||implemented){
+      if(!assigned&&row.kind==='general'&&(rules.design||rules.development)){
+        if(rules.reserved?.includes(checkTitle(row.title)))
+          return label+'已有同名真实联调。已覆盖的不重复交接，独立需求写清不同验证目标。既有验收仍须实测';
+        if(row.status==='DEFERRED'&&externalCheck(row))
+          return label+'外部实测不能作为普通延期。核实已有排期，否则按阶段提供本地验证依据，选 integration 测试步骤；条件不足如实受阻';
+      }
       if((designed||implemented)&&!rules.targets.some(t=>t.step===row.step&&t.integration))
         return label+'真实联调只可交给标注 integration 的测试步骤';
       if(!rules.targets.some(t=>t.step===row.step&&(row.kind==='general'||t.kind===row.kind)))
@@ -323,9 +355,33 @@ export function qualityIssue(manifest,rules){
 // 对照本轮首份已验摘要的文本。模型声明本身不能替代有据可查的实测记录。
 export function phaseFileIssue(manifest,rules,name,content){
   if(!rules||!manifest.quality)return;
+  if(manifest.outcome==='completed'&&rules.localKeys){
+    if(!name?.endsWith('.txt')||content!==manifest.evidence)
+      return '关联自测请将首份 txt 与 evidence 完全对齐，包括末尾换行';
+    const lines=content.split(/\r?\n/u);
+    for(const key of rules.localKeys){
+      const records=lines.map(line=>/^本地自测「([^」]+)」(.+)$/u.exec(line))
+        .filter(hit=>hit&&titleDigest(hit[1])===key);
+      if(records.length!==1||records[0][0].length>160||records[0][2].trim().length<8)
+        return '逐项写一行 本地自测「原标题」实跑方法和具体结果，整行不超160字。外部验收仍须独立执行';
+    }
+  }
   for(const item of manifest.quality.items){
     const designed=item.status==='DESIGNED';
     const closing=item.status==='RESOLVED'&&rules.due.some(d=>d.id===item.id&&d.live);
+    const pair=closing&&rules.pairKeys?.find(([id])=>id===item.id);
+    if(pair){
+      const parts=item.evidence.split('；实测「');
+      const parse=(s,key)=>{
+        const match=/^([^」]+)」([^｜]+)｜([^｜]+)$/u.exec(s);
+        return match&&titleDigest(match[1])===key&&match[2].trim().length>=2&&match[3].trim().length>=8?
+          match[3].trim():null;
+      };
+      const one=parts[0].startsWith('实测「')&&parse(parts[0].slice(3),pair[1]);
+      const two=parts.length===2&&parse(parts[1],pair[2]);
+      if(!one||!two||one===two)
+        return '请用 实测「主项标题」环境｜实测观察；实测「关联标题」环境｜实测观察 分别记录。缺少真实依据请如实报告受阻';
+    }
     const returning=manifest.quality.repairStep!==undefined&&item===manifest.quality.items[0];
     if(!designed&&!closing&&!returning)continue;
     if(!/\.(md|txt|json)$/u.test(name||'')||!content?.includes(item.evidence)||designed&&!content.includes(item.sample))

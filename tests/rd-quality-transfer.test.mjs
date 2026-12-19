@@ -68,3 +68,42 @@ test('旧派单、返工、文档岗位、重复转交和未经平台许可的�
   delete source.quality.targets[0].integration;
   assert.ok(qualityIssue(receipt(),qualityRules(source)));
 });
+
+test('新交接把真机、实盘与独立自测分开，不向沙箱预检泄漏已排期标题',()=>{
+  const source=input();
+  source.quality.due=[];
+  source.quality.scheduled=[{step:21,title:'本人签名机实收提醒',live:true}];
+  const rules=qualityRules(source);
+  assert.doesNotMatch(JSON.stringify(rules),/本人签名机/);
+  assert.match(qualityGuide(source),/禁止用普通 DEFERRED/);
+  const defer=(title,suggestion='在授权环境逐项核验，保留测试依据')=>qualityIssue(receipt([
+    {status:'DEFERRED',step:22,kind:'general',title,evidence:'本轮尚未连接外部设备',suggestion}
+  ]),rules);
+  assert.match(defer('本人 签名机实收提醒'),/已有同名/);
+  for(const title of ['真实管理台与常用 iPhone 同轮对照','签名机登录后实际送达','实盘同步与断线补录']){
+    assert.match(defer(title),/外部实测不能/);
+  }
+  assert.match(defer('消息验收','必须用真机验证提醒'),/外部实测不能/);
+  assert.equal(defer('用模拟器复测真机提醒文案'),undefined);
+  assert.equal(defer('重复事件隔离','无需真实账户登录。离线重放对照。'),undefined);
+  assert.equal(defer('离线用例','只核对原有模拟样例'),undefined);
+  const fresh={...item,title:'签名机登录后实际送达'};
+  delete fresh.id;
+  assert.equal(qualityIssue(receipt([fresh]),rules),undefined);
+  assert.match(qualityIssue(receipt([{...fresh,title:'本人签名机实收提醒'}]),rules),/已有同名/);
+  source.quality.due=[due];
+  assert.equal(qualityIssue(receipt([{...item,title:'本人签名机实收提醒'}]),qualityRules(source)),undefined);
+});
+
+test('设计阶段明确要求真实联调时不得作为普通延期派给开发自测，旧自测回执仍可读',()=>{
+  const source=input();
+  delete source.codeDelivery;
+  delete source.quality.development;
+  Object.assign(source.quality,{design:true,kind:'general',due:[]});
+  source.config={key:6,stepType:'rd.design'};
+  const msg=receipt([{kind:'general',status:'DEFERRED',title:'真实数据源联调',suggestion:'核对本人数据归属和断线补录',step:22,evidence:'尚未联调'}]);
+  assert.match(qualityIssue(msg,qualityRules(source)),/外部实测不能/);
+  delete source.quality.design;
+  delete source.quality.targets[0].integration;
+  assert.equal(qualityIssue(msg,qualityRules(source)),undefined);
+});
