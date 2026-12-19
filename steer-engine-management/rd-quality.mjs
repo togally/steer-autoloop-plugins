@@ -25,6 +25,10 @@ export function qualityGuide(input){
     '当前问题修复后仍需补测填 OPEN，outcome 填 blocked，保留成果和复现方法。只有必须本人决定才填 DECISION，outcome 填 needs_input。'+
       (fallback?'一次列全取舍和建议。':'')+
       'blocked 仅列 OPEN，needs_input 仅列 DECISION。未完成的 due 会保留，与新增项合计不超 8 条。实测失败按原验收工具和草稿流程接续。',
+    input.quality.repairTargets&&'本轮若能稳定复现实现缺陷且明确责任，把该缺陷列在 quality.items 第一条，填 OPEN、general，outcome 填 blocked。'+
+      '第一项 evidence 写输入、预期和实际，原文放入首份 md、txt 或 json，suggestion 写修正和回归方法，各至少 8 字。'+
+      '在 quality 内与 items 同级增加整数 repairStep，只选以下对应岗位的 step，平台将退回开发并重新走评审自测。'+
+      '环境、权限、联调条件缺失、live 到期项、未复现、责任不明、本人决定均不填 repairStep。可选岗位 '+JSON.stringify(input.quality.repairTargets),
     development&&'普通开发先做完本步代码和全部本地测试。阻塞时只报本步缺口，后续联调、实盘或真机验收勿重复报作本步 OPEN。'+
       '已有 canTransfer=true 的 general 到期项在本步完成后沿用原 id，填 status=IMPLEMENTED，outcome=completed，step 选有名额的 integration=true 测试步骤。'+
       '新发现的同类联调项用同一格式且不填 id。evidence 写清本轮清单中实际修改的实现文件名（含扩展名）与已补功能，'+
