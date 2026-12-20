@@ -1,3 +1,4 @@
+import {BaseRecheck} from './rd-base-recheck.mjs';
 import {scopeNothing} from './rd-scope-receipt.mjs';
 import {confirmed} from './branch-rounds.mjs';
 import {preparationGate} from './worker-preparation.mjs';
@@ -250,7 +251,10 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
           active.savedWork??=saveWorkDraft(home,active);
           await active.savedWork;
         }
-        if(active?.inquiry){
+        // 只接收节点在写入前抛出的类型。failed 由原生执行器重领，二次领取不能再触发。
+        if(finishing&&active.firstClaim&&error instanceof BaseRecheck){
+          packet.payload={outcome:'failed',error:error.message};
+        }else if(active?.inquiry){
           packet.payload={outcome:'cancelled',summary:'答复记录不完整，请再次提问。原成果未改变。'};
         }else if(scopes.get(run)?.input.handoff&&!(error instanceof DeliveryError)){
           packet.payload={outcome:'cancelled',summary:'交付待核对，文件或归档校验中断，请核对原工作区和远端提交'};

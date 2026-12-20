@@ -1,3 +1,4 @@
+import {canRecheck,recheckBase} from './rd-base-recheck.mjs';
 import {scopeNothing,requireScopeResult,checkScopeSource} from './rd-scope-receipt.mjs';
 import {reviewInput} from './rd-review-input.mjs';
 import {checkFrontendRecheck} from './rd-recheck.mjs';
@@ -236,7 +237,7 @@ with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as z:
   } catch { return false; }
 }
 
-function snapshot(scope,summary,verify){
+function snapshot(scope,summary,verify,payload){
   const manifest=JSON.parse(file(join(scope.cwd,scope.name),65536));
   if(manifest?.event!==scope.event||manifest?.task!==scope.task)return;
   const unsafe=receiptSafetyIssue(manifest)||receiptSafetyIssue({summary});
@@ -299,6 +300,14 @@ function snapshot(scope,summary,verify){
   // 入档前核对实测，不提前领取。同步归档缺少最终 Git 树校验，不接受独立实测结案。
   const claim=data.outcome==='completed'&&checkFieldProof(scope,manifest,{defer:true});
   if(claim&&!verify)throw new DeliveryError('独立实测须先核对全部仓库的最终交付版本');
+  // 仅根目录报告不需要归档文件来准备 Git 索引，延后写入以免旧报告占用同一事件的快照。
+  if(verify&&!claim&&canRecheck(scope,data,payload))return {data,claim,deferReport:true};
+  archiveReport(scope,data);
+  return {data,claim};
+}
+
+function archiveReport(scope,data){
+  const {files}=data;
   const copy=directory(scope.doc,scope.event);
   for(const entry of files){
     let parent=copy;
@@ -309,7 +318,6 @@ function snapshot(scope,summary,verify){
     if(hash(file(dest,12*1024*1024,true))!==entry.sha256)throw Error('送审快照已变化');
   }
   data.ledgerHash=writeLedger(scope,files,data.outcome);
-  return {data,claim};
 }
 
 export function prove(scope,summary){
@@ -349,6 +357,8 @@ export async function prepareGithub(scope,job) {
     job.rule.prompt+='\n'+installPreflight(scope);
     return scope;
   }
+  scope.firstClaim=job.attempt===1&&job.session==null&&job.context?.events?.length===1&&
+    job.context.events[0].id==='steer-'+scope.event;
   configureRepair(scope,job);
   await prepareMigration(scope,job);
   await checkout(scope);
@@ -476,7 +486,7 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
       eligible=false;
     // 新清单结案必须先取得本轮实测。旧派单仍按原来的顺序核验并归档。
     if(eligible||scope.input.quality)validateChecks(scope,data,explicitBlock(data),eligible);
-  });
+  },payload);
   if (!result) throw new DeliveryError('交付清单或摘要无效，没有执行 GitHub 推送');
   const {data:initial,claim}=result;
   const scopeOnly=payload?.outcome==='nothing'||scope.input.scopeReceiptEvent!==undefined&&!explicitBlock(initial);
@@ -497,6 +507,10 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
   }
   const readOnly=scope.input.kickoff||unfinished;
   const github=readOnly?scope.repos?.map(r=>[r.before,r.before]):await planPush(scope,initial.files,{verifiedOnly:!!claim||scopeOnly});
+  if(result.deferReport){
+    await recheckBase(scope,signal);
+    archiveReport(scope,initial);
+  }
   if(!readOnly&&scope.input.documentationDelivery===1){
     initial.documentRepository=await documentRepository(scope,initial.files,github);
   }else if(!readOnly&&scope.input.codeDelivery===1){
