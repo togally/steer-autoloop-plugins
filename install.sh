@@ -6,7 +6,7 @@ if ! ( : </dev/tty ) 2>/dev/null; then
   echo '请在目标机器的交互终端运行安装命令。' >&2
   exit 1
 fi
-revision=196001dc2ba26656c27bc0bb0fffb1068b4ab7dd
+revision=2ad67497c63b43ef29f2b7b7b0651db1606218fc
 printf '正在获取当前正式发布的 Steer 节点工具 %s\n' "${revision:0:12}"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/steer-tools.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT

@@ -216,6 +216,35 @@ test('两个屏宽实按键盘检查页内导航、禁用跳过、表单提交�
   assert.match(result.summary,/模拟/);
 });
 
+test('嵌套折叠区逐层展开和收起，只核对当前可见的标题和控件',real,async()=>{
+  const html=document('<p>本轮已答复</p><details><summary>更早的意见</summary>'+
+    '<details><summary>第一轮</summary><p>首轮意见</p><button>追问</button></details></details>');
+  const result=await checkBrowser(html,{path:['--steps','text:本轮已答复','Tab','Enter','Tab','Enter',
+    'text:首轮意见','Tab','focus:追问','Shift+Tab','Enter','absent:首轮意见','Shift+Tab','Enter','absent:第一轮']});
+  assert.equal(result.ok,true,result.summary);
+  assert.deepEqual(result.viewports.map(v=>[v.width,v.enters,v.focus]),[[1280,4,1],[375,4,1]]);
+});
+
+test('折叠标题和展开后的按钮被真正挡住时仍拒绝',real,async()=>{
+  const html='<details><summary>查看意见</summary><button>追问</button></details>';
+  const cover='<div style="position:fixed;inset:0;z-index:1">遮挡</div>';
+  const closed=await checkBrowser(document(html+cover),{path:['--steps','text:查看意见']});
+  assert.equal(closed.ok,false);
+  assert.match(closed.summary,/第 1 步.*遮挡/);
+  const opened=await checkBrowser(document('<details><summary>查看意见</summary>'+
+    '<div style="position:relative"><button>追问</button><div style="position:absolute;inset:0"></div></div>'+
+    '</details>'),{path:['--steps','Tab','Enter']});
+  assert.equal(opened.ok,false);
+  assert.match(opened.summary,/第 2 步.*遮挡/);
+});
+
+test('收起的历史不占用可见控件限额，展开后仍检查数量',real,async()=>{
+  const html=document('<details><summary>查看更多</summary>'+'<button>查看</button>'.repeat(300)+'</details>');
+  const result=await checkBrowser(html,{path:['--steps','Tab','Enter']});
+  assert.equal(result.ok,false);
+  assert.match(result.summary,/第 2 步.*控件过多/);
+});
+
 test('精确定位第二条路径的窄屏问题、遮挡和键盘焦点错误，不带出页面数据',real,async()=>{
   const html=document('<style>@media(max-width:500px){aside{width:870px}}</style>'+
     '<button onclick="document.querySelector(\'aside\').hidden=false">测试</button><aside hidden>详情</aside>');
