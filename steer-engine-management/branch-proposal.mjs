@@ -169,9 +169,14 @@ async function checkMerge(r,value,ref){
              value.merge_commit_sha!==null&&!sha(value.merge_commit_sha))return result('MOVED');
   }
   await fetch(r,refs);
-  if(previewHead&&await git(r,'show','-s','--format=%P',previewHead)!==value.baseSha+' '+value.sha||
-     advanced&&await git(r,'merge-base','--all',value.baseSha,r.base)!==value.baseSha)return result('MOVED');
-  const change=await mergedTree({...r,before:value.sha},r.base);
+  if(advanced&&await git(r,'merge-base','--all',value.baseSha,r.base)!==value.baseSha)return result('MOVED');
+  // GitHub 的申请记录可能仍指向旧基准，预合并却已经刷新到新的 develop。
+  // 只接受这两个基准，当前预合并还须与本地实际合并树一致。
+  const parents=previewHead&&await git(r,'show','-s','--format=%P',previewHead);
+  const current=parents===r.base+' '+value.sha;
+  if(previewHead&&!current&&parents!==value.baseSha+' '+value.sha)return result('MOVED');
+  const change=await mergedTree({...r,before:value.sha},r.base,current?previewHead:undefined);
+  if(change==='MOVED')return result('MOVED');
   const latest=await tips(r);
   if(latest.get(ref)!==value.sha||latest.get(r.baseRef)!==r.base||
       latest.get(r.ref)!==r.before||change==='UNCHANGED')return result('MOVED');
@@ -238,11 +243,12 @@ async function sameVersion(r,refs,update,firstConflict=false){
   return status(r,pr,ref,firstConflict);
 }
 
-async function mergedTree(r,base){
+async function mergedTree(r,base,preview){
   const output=await git(r,'merge-tree','--write-tree','--no-messages','-z',base,r.before);
   const [tree,...records]=output.split('\0');
   check(sha(tree)&&records.pop()==='');
   if(records.length)return 'CONFLICT';
+  if(preview&&tree!==await git(r,'rev-parse',preview+'^{tree}'))return 'MOVED';
   return tree===await git(r,'rev-parse',base+'^{tree}')?'UNCHANGED':'CHANGED';
 }
 
