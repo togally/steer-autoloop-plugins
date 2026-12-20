@@ -696,3 +696,19 @@ for(const conflict of [true,false]){
     assert.equal(count(),0);
   });
 }
+
+test('申请仍记录旧基准但 GitHub 已重建预合并，逐一核对两端和合并树',async t=>{
+  const {run,rows,pr,initial,base,head,git,remote,update,count}=fixture(t);
+  const valid=git(remote,'merge-tree','--write-tree',base,head);
+  const preview=async(tree,first,second)=>{
+    const sha=git(remote,'commit-tree',tree,'-p',first,'-p',second,'-m','preview');
+    update('refs/pull/31/merge',sha);
+    rows([pr({baseSha:initial,merge_commit_sha:sha})]);
+    return run();
+  };
+  assert.deepEqual(await preview(valid,base,head),{state:'OPEN',number:31});
+  assert.equal((await preview(git(remote,'rev-parse',head+'^{tree}'),base,head)).state,'MOVED');
+  assert.equal((await preview(valid,base,initial)).state,'MOVED');
+  assert.equal((await preview(valid,head,base)).state,'MOVED');
+  assert.equal(count(),0);
+});
