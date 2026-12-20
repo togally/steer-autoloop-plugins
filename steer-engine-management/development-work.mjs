@@ -4,6 +4,7 @@ import {prepareUi} from './rd-ui.mjs';
 import {supplyFrontend} from './rd-frontend.mjs';
 import {configureRepair,prepareRepair} from './rd-repair.mjs';
 import {taskPrompt} from './development-guidance.mjs';
+import {prepareFieldProof,fieldInstructions,checkFieldProof} from './rd-field-proof.mjs';
 import {confirmQuality,qualityGuide} from './rd-quality.mjs';
 import {referenceGuide} from './rd-reference.mjs';
 import {javaTestGuide,prepareChecks,validateChecks,markRepair,EnvironmentUnavailable} from './rd-checks.mjs';
@@ -289,6 +290,8 @@ function snapshot(scope,summary,verify){
   verify?.(data,manifest);
   confirmQuality(scope.input,manifest,data);
   data.handoff=confirmHandoff(scope,manifest,files,data.outcome);
+  // 先完成节点实测、原件和交接核验，再绑定独立验收回执；受阻单不消费通过凭据。
+  if(data.outcome==='completed')checkFieldProof(scope,manifest);
   const copy=directory(scope.doc,scope.event);
   for(const entry of files){
     let parent=copy;
@@ -342,6 +345,7 @@ export async function prepareGithub(scope,job) {
   configureRepair(scope,job);
   await prepareMigration(scope,job);
   await checkout(scope);
+  await prepareFieldProof(scope);
   job.rule.cwd=scope.cwd;
   await selectJavaSkill(scope,job);
   await appendConflictDraft(scope);
@@ -395,7 +399,7 @@ export async function prepareGithub(scope,job) {
   }
   if (scope.repos||scope.input.kickoff) job.rule.prompt+='\n'+instructions(scope)+'\n'+installPreflight(scope);
   if(scope.input.retryStep===true&&!scope.input.authorizedAction&&!scope.input.analysis&&!scope.input.kickoff){
-    job.rule.prompt+='\n本人选择重试当前步骤，feedback 是上次意见的背景。沿用已确认范围和明确的修改意见，'+
+    job.rule.prompt+='\n本轮重试当前步骤，feedback 是上次意见的背景。沿用已确认范围和明确的修改意见，'+
       '如果此前只是问用途或要求解释，答疑已经结束，不要再次只交答复。完成当前步骤应交的成果和本轮核验，'+
       '核对曾因答疑未执行而留下的到期问题，已经完成的按原编号给出验证依据。仍有实际缺口要如实说明。重试不代表审批或额外授权。';
   }
@@ -405,6 +409,8 @@ export async function prepareGithub(scope,job) {
   if(scope.input.quality){
     const constraints=job.rule.prompt;
     job.rule.prompt+='\n'+qualityGuide(scope.input);
+    const field=fieldInstructions(scope);
+    if(field)job.rule.prompt+='\n'+field;
     if(scope.input.quality.design){
       const reference=await referenceGuide(scope.input,{signal:preparing,constraints});
       preparing.throwIfAborted();
