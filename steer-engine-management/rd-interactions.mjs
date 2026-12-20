@@ -57,16 +57,18 @@ function reachable(focus){
   if(self.origin!=='null')return false;
   const root=document.querySelector('dialog:modal')||document.body;
   const nodes=focus?[document.activeElement]:[...root.querySelectorAll('h1,h2,h3,button,a[href],input,select,textarea,summary,[tabindex="0"]')];
-  if(nodes.length>300)return false;
   if(focus&&(!document.hasFocus()||!nodes[0]||nodes[0]===document.body||nodes[0].matches(':disabled,[aria-disabled="true"]')))return false;
   const saved=new Map();
+  let count=0;
   try{
     for(const node of nodes){
-      if(!node.getClientRects().length||getComputedStyle(node).visibility!=='visible'){
+      // 收起的 details 内仍可能有布局框。浏览器只显示其标题，展开后再逐个核对内部控件。
+      if(!node.checkVisibility({visibilityProperty:true})){
         if(focus)return false;
         continue;
       }
       if(node.closest('[inert]'))continue;
+      if(++count>300)return false;
       for(let el=node;el;el=el.parentElement){
         if((el.scrollHeight>el.clientHeight||el.scrollWidth>el.clientWidth)&&!saved.has(el))saved.set(el,[el.scrollLeft,el.scrollTop]);
         if(getComputedStyle(el).opacity==='0')return false;
