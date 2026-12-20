@@ -372,6 +372,15 @@ test('本地检查期间送达的实测在原轮复读，不启动浏览器、�
     await assert.rejects(readField('extra'));
     assert.match(await readField(),/暂未收到/);
     assert.ok(!existsSync(path));
+    // 用空页面消耗离线次数，避免运行真实浏览器。第十七次离线检查被拒绝后仍可读回独立观察。
+    const token=readFileSync(join(scope.cwd,'.steer-ui.sh'),'utf8').match(/key=(\.steer-ui-[0-9a-f]+)\./)[1];
+    for(let n=1;n<=17;n++){
+      const out=join(scope.cwd,token+'.'+n+'.out');
+      writeFileSync(join(scope.cwd,token+'.ask'),n+'\n--steps\nTab\ntext:示例\n',{flag:'wx'});
+      for(let i=0;i<120&&!existsSync(out);i++)await new Promise(r=>setTimeout(r,25));
+      const output=readFileSync(out,'utf8');
+      assert.match(output,n===17?/次数已用完/:/离线自测未通过/);
+    }
     write(path,proof);
     const reply=await readField();
     assert.match(reply,/现场仓库｜闸机检测两次只通过一次/);

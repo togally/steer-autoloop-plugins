@@ -117,7 +117,7 @@ export async function prepareUi(scope,job,{signal}={}){
   const session=new AbortController();
   const created=new Map();
   const field=!!fieldInstructions(scope);
-  let timer,expiry,pending,closing,count=0,reads=0;
+  let timer,expiry,pending,closing,count=0,reads=0,rejected=0;
   async function validRoot(){
     return same(root,await lstat(cwd))&&await realpath(cwd)===cwd;
   }
@@ -140,9 +140,14 @@ export async function prepareUi(scope,job,{signal}={}){
     if(!/^[1-9]\d{0,9}$/.test(id))return;
     // 同一只读通道单独取回宿主核验过的观察，不接受路径、参数或自报结果。
     if(field&&args.length===2&&args[0]==='--field'&&args[1]===''){
-      if(++reads>2)count++;
+      if(++reads>2)rejected++;
       const note=reads<=2?await fieldUpdate(scope,session.signal,true):'本轮复读次数已用完。';
       if(!session.signal.aborted)await create(join(cwd,token+'.'+id+'.out'),note);
+      return;
+    }
+    if(count>=maxRuns){
+      rejected++;
+      await create(join(cwd,token+'.'+id+'.out'),'离线自测次数已用完。\n');
       return;
     }
     count++;
@@ -184,7 +189,9 @@ export async function prepareUi(scope,job,{signal}={}){
       if(pending||session.signal.aborted)return;
       pending=handle().catch(()=>{}).finally(()=>{
         pending=undefined;
-        if(count>=maxRuns&&!session.signal.aborted){
+        // 两种预算彼此独立。用尽一项后只允许少量误调，防止不断创建响应文件。
+        const exhausted=count>=maxRuns&&(!field||reads>=2);
+        if((exhausted||rejected>=4)&&!session.signal.aborted){
           // 给最后一次调用留出取回结果的时间，此后不得再启动浏览器。
           clearInterval(timer);
           clearTimeout(expiry);
