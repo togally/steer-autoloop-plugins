@@ -4,7 +4,7 @@ import {bundleStore} from './development-bundle.mjs';
 // 已登记 Worker 的 Broker ACL 各自只允许发布自己的上行主题。
 // 引擎按主题取身份，再由 Autoloop 原生 key 投影复核该身份。
 import {createHash} from 'node:crypto';
-import {chmodSync,mkdirSync,writeFileSync} from 'node:fs';
+import {chmodSync,mkdirSync,writeFileSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {decoded,publishPacket,runtimeQuery,UUID,WORKER_KEY,workerTopics} from './worker-mqtt-transport.mjs';
@@ -158,11 +158,16 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
       const {event,summary,hash,output}=message.proof;
       if(typeof output==='string'&&output.length<=7000&&digest(output)===hash&&/^[1-9][0-9]{0,18}$/.test(event)
           &&typeof summary==='string'&&message.payload.summary===summary&&bundles.verify(identity,message.proof)){
+        // 原生任务返回 200 不代表成果已入档。仅在本轮完整回执落盘且读回一致时确认可回收。
+        const path=join(dir,'development','proof-'+run+'.json');
+        const record=JSON.stringify({worker:workerKey,event,summary,hash,output});
         try{
-          writeFileSync(join(dir,'development','proof-'+run+'.json'),JSON.stringify({worker:workerKey,event,summary,hash,output}),
-            {flag:'wx',mode:0o600});
-        }catch{/* 重发不覆盖已核验记录 */}
+          try{writeFileSync(path,record,{flag:'wx',mode:0o600,flush:true});}
+          catch(error){if(error.code!=='EEXIST')throw error;}
+          if(readFileSync(path,'utf8')===record)return {status:response.status,payload,storedProof:hash};
+        }catch{/* 重发不覆盖原记录。无确认时节点保留现场。 */}
       }
+      return {status:response.status,payload,storedProof:null};
     }
     return {status:response.status,payload};
   }

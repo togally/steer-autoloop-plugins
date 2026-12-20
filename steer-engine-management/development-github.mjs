@@ -319,7 +319,8 @@ export async function checkout(scope) {
     }
     await git(r,'update-ref','HEAD',r.before);
     await git(r,'read-tree',r.tree||r.before);
-    await git(r,'checkout-index','--all');
+    // 交付时 Git 会刷新文件统计字段。检出时同步统计，以便按完整索引字节核对未变化的临时库。
+    await git(r,'checkout-index','--all',...(scope.draftWorker&&policy?.cleanupVersion===1&&!input.kickoff&&!r.tree?['--index']:[]));
     if(checkDocs)scope.documentProofs.push(await documentProof(r,tips.get(baseRef),pair));
     scope.repos.push(r);
   }
@@ -404,7 +405,7 @@ export function instructions(scope) {
       '清单前 4 项必须含本轮改动的正文 .md，路径须含上述完整目录前缀。需要配套本地维护工具时仅用仓库根目录 tools/ 或 scripts/ 下的 .py 或 .mjs。'+
       '完成填 outcome=completed，evidence 用含 implementation=implemented 及具体核验依据 detail 的 JSON 字符串。不能填 notApplicable。受阻如实填 outcome=blocked。':
       '业务代码只改 code 下对应仓库，需求、设计和测试文档只改 docs 下对应仓库。交付路径须含上述完整目录前缀。',
-    '编译和测试缓存放在工作区根目录的 .steer-build 下，进入仓库前先取绝对路径。Swift 用 -module-cache-path 指向该目录。缓存不列入清单。',
+    '编译和测试缓存放在工作区根目录的 .steer-build 下，进入仓库前先取绝对路径。Swift 用 -module-cache-path 指向 .steer-build/cache。缓存不列入清单。',
     '无需运行 Git 或访问凭据。只把本轮要提交的文件及准确摘要列入清单。测试等无修改步骤可在工作区根目录交付核验记录。禁止删除文件。'].join('\n');
 }
 
