@@ -55,6 +55,7 @@ test('只读原提交字节，原件改写、CRLF、行末空白和二进制附�
   assert.match(result,/行号范围 7 项（通过 2、失败 3、未核 2）/);
   assert.match(result,/快照 SHA-256 3 项（通过 2、失败 1、未核 0）/);
   assert.match(result,/其中附件摘要 2 项（通过 1、失败 1、未核 0）/);
+  assert.match(result,/同路径字节一致 1 份、内容已变 1 份、当前无同名普通文件 0 份/);
   assert.match(result,/其中图片摘要 1 项（通过 1、失败 0、未核 0）/);
   assert.doesNotMatch(result,/密件|原提交文字|禁止泄露正文|日志|https?:|\.png|[0-9a-f]{64}/);
 });
@@ -89,4 +90,19 @@ test('超出单原件上限的对象不参与通过，其他对象仍正常核�
   assert.match(result,/去重原件字节 2 项（通过 1、失败 0、未核 1）/);
   assert.match(result,/快照 SHA-256 2 项（通过 1、失败 0、未核 1）/);
   assert.match(result,/行号范围 2 项（通过 0、失败 1、未核 1）/);
+});
+
+test('已核原件和本轮活稿分开计数，重复、冲突、缺失引用不能冒充原件核验',async t=>{
+  const {dir,save,source,verify}=fixture(t);
+  save('removed.md','真实历史');
+  save('conflict.md','old');
+  const root=source();
+  rmSync(join(dir,'removed.md'));
+  save('conflict.md','new');
+  const a=snapshot(root+'removed.md','真实历史');
+  const result=await verify([a,a,snapshot(root+'conflict.md','old'),snapshot(root+'conflict.md','wrong'),
+    snapshot(root+'missing.md','any')]);
+  assert.match(result,/同路径字节一致 0 份、内容已变 0 份、当前无同名普通文件 1 份/);
+  assert.match(result,/快照 SHA-256 5 项（通过 3、失败 2、未核 0）/);
+  assert.doesNotMatch(result,/removed|conflict|真实历史/);
 });

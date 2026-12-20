@@ -152,12 +152,21 @@ export async function documentEvidence(git,r,tree,parents,relation){
   }
   if(sources.size<groups.size)evidence.push('另有 '+(groups.size-sources.size)+' 个引用版本未核实。');
   const data=await readObjects(r.meta,objects);
+  // 按固定版本和路径去重。仅当同一原件所有明确声明的摘要都匹配时，才区分原件与当前活稿。
+  let identical=0,changed=0,absent=0;
   for(const [hash,paths] of groups){
     const source=sources.get(hash);
     for(const [path,refs] of paths){
       const file=source?.get(path),body=file&&data.get(file.oid);
       const missing=!!source&&!file;
       originals.add(missing?false:body!==undefined?true:undefined);
+      const declared=refs.filter(ref=>ref.record);
+      if(body&&declared.length&&declared.every(ref=>ref.record.sha===body.sha)){
+        const live=current.get(path);
+        if(!live)absent++;
+        else if(live.oid===file.oid)identical++;
+        else changed++;
+      }
       for(const {anchor,record} of refs){
         const range=anchor?checkRange(anchor,body,missing):true;
         links.add(missing?false:body&&range);
@@ -172,5 +181,10 @@ export async function documentEvidence(git,r,tree,parents,relation){
   }
   if(groups.size||unreadable)evidence.push('节点以 git cat-file --batch 读取本仓固定版本 Git 原始字节。'+
     [originals,links,ranges,digests,attachments,pictures].map(item=>item.text()).join('，')+'。');
+  if(identical+changed+absent)evidence.push(
+    '已匹配固定摘要的原件按版本和路径去重后，与当前检出同路径字节一致 '+identical+' 份、内容已变 '+changed+' 份、当前无同名普通文件 '+absent+' 份。'+
+    '原件以固定提交核验，活稿有变化不表示原件缺失。不要把活稿当成原件运行快照测试。'+
+    '用本地样例独立验证篡改、失败和恢复，分开注明节点原件核验与工具实测范围。'+
+    '未核、摘要失败或规定必须执行但尚未实测的检查不可写成通过。');
   return evidence;
 }

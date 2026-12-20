@@ -28,7 +28,7 @@ async function page(repo,item,keys,cursor,signal){
   const query=`query($owner:String!,$name:String!,$number:Int!,$cursor:String){
     viewer { login }
     repository(owner:$owner,name:$name){nameWithOwner pullRequest(number:$number){
-      number state isDraft url baseRefName headRefName headRefOid headRepository {nameWithOwner}
+      number state isDraft url baseRefName headRefName headRefOid headRef { target { oid } } headRepository {nameWithOwner}
       ${keys.map(k=>k+'(first:40,after:$cursor){pageInfo{hasNextPage endCursor} nodes{'+nodes[k]+'}}').join('\n')}
     }}}`;
   const args=['api','--hostname','github.com','graphql','-f','query='+query,'-f','owner='+owner,
@@ -50,7 +50,23 @@ async function source(repo,item,pr){
   if(item.state!=='MERGED')check(ref===repo.ref&&hash(repo.before)&&repo.before===repo.remote);
   const heads=[item.head];
   if(item.state!=='MERGED')heads.push(repo.before);
-  if(pr.headRefName===name)return check(heads.includes(pr.headRefOid));
+  if(pr.headRefName===name){
+    if(heads.includes(pr.headRefOid))return;
+    // PR 快照可能落后于刚推送的任务分支。只允许读取同一条第一父链上的旧评审，
+    // 不替换评审版本，也不把历史评审当作最新提交的提审回执。
+    check(item.state!=='MERGED'&&pr.headRef?.target?.oid===repo.before);
+    const tmp=await mkdtemp(join(tmpdir(),'steer-pr-history-'));
+    try{
+      const r={...repo,meta:tmp,dir:tmp};
+      await git(r,'init','--quiet','--template=');
+      await git(r,'fetch','--no-tags','--no-recurse-submodules','--depth=64','--filter=blob:none',repo.url,ref);
+      check(await git(r,'rev-parse','FETCH_HEAD')===repo.before);
+      const path=(await git(r,'rev-list','--first-parent','--max-count=64',repo.before)).split('\n');
+      const at=path.indexOf(pr.headRefOid);
+      check(at>0&&path.indexOf(item.head)>at);
+    }finally{await rm(tmp,{recursive:true,force:true});}
+    return;
+  }
   check(repo.kind==='code'&&pr.headRefName===name+'-review');
   const tmp=await mkdtemp(join(tmpdir(),'steer-pr-'));
   try{
@@ -120,7 +136,8 @@ export async function readPrFeedback(repo,item,signal){
         if(hasNextPage===false)break;
         check(n<3&&hasNextPage===true&&typeof endCursor==='string'&&endCursor.length>0&&endCursor.length<=1024);
         const next=await page(repo,item,[key],endCursor,signal);
-        check(next.headRefOid===pr.headRefOid&&next.headRefName===pr.headRefName);
+        check(next.headRefOid===pr.headRefOid&&next.headRefName===pr.headRefName&&
+          next.headRef?.target?.oid===pr.headRef?.target?.oid);
         data=next[key];
       }
     }

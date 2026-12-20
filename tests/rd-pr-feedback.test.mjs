@@ -106,3 +106,37 @@ test('已合入后仍按原始提交核对，普通评论没有伪造的版本�
   write({state:'MERGED',headRefOid:older});
   await assert.rejects(read,DeliveryError);
 });
+
+test('评审页落后时以原提交到检出版本的第一父历史核对旧评审，分叉或引用变化不接收',async t=>{
+  const {write,repo,item,read}=fixture(t);
+  const dir=process.env.PATH.split(':')[0], current='d'.repeat(40), snapshot='b'.repeat(40);
+  repo.before=repo.remote=current;
+  writeFileSync(join(dir,'git'),`#!/usr/bin/env node
+const fs=require('node:fs'),args=process.argv.slice(2);
+const current=JSON.parse(fs.readFileSync(${JSON.stringify(join(dir,'history'))}));
+if(args.includes('fetch')){
+ if(args.at(-1)!==${JSON.stringify(repo.ref)}||args.at(-2)!==${JSON.stringify(repo.url)}||
+   !args.includes('--depth=64')||!args.includes('--no-recurse-submodules'))process.exit(2);
+}else if(args.includes('rev-parse'))console.log(current[0]);
+else if(args.includes('rev-list')&&args.includes('--first-parent'))console.log(current.join('\\n'));
+else if(!args.includes('init'))process.exit(2);
+`,{mode:0o700});
+  const history=rows=>writeFileSync(join(dir,'history'),JSON.stringify(rows));
+  const lag={headRefOid:snapshot,headRef:{target:{oid:current}},comments:page(comment('原评审'))};
+  write(lag);
+  history([current,snapshot,item.head]);
+  const result=await read();
+  assert.equal(result.reviewHead,snapshot);
+  assert.equal(result.head,item.head);
+  assert.equal(result.comments[0].body,'原评审');
+  for(const bad of [[current,item.head],[current,snapshot],[current,item.head,snapshot],[older,snapshot,item.head]]){
+    history(bad);
+    await assert.rejects(read,DeliveryError);
+  }
+  history([current,snapshot,item.head]);
+  write({...lag,headRef:{target:{oid:older}}});
+  await assert.rejects(read,DeliveryError);
+  write({...lag,reviews:{nodes:[],pageInfo:{hasNextPage:true,endCursor:'next'}}});
+  write({...lag,headRef:{target:{oid:older}}},'next');
+  await assert.rejects(read,DeliveryError);
+});
