@@ -20,7 +20,8 @@ export async function priorConflictFiles(scope,repo,paths){
   try{
     const record=async key=>JSON.parse(await checked(join(scope.doc,key+'-'+source+'.json'),false,65536));
     const work=await record('work'),read=await record('read');
-    if(work.task!==scope.task||work.event!==source||work.step!==i.step||
+    if(work.task!==scope.task||(work.branchTask??scope.task)!==(i.branchPolicy?.branchTask??scope.task)||
+      work.event!==source||work.step!==i.step||
       read.event!==source||!read.version||read.version!==i.handoff.version||
       work.repos.length!==scope.repos.length||scope.repos.some((r,n)=>
         r.before!==work.repos[n].base||r.prefix!==work.repos[n].prefix))return;

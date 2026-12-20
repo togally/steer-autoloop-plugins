@@ -111,6 +111,7 @@ export function prepareHandoff(scope,job,inputs){
   if(isRevision(input)&&canReportBlock(input))job.rule.prompt+='\n若缺少执行条件或必须本人决定，显式填写 outcome 为 blocked 或 needs_input，在 summary 和最终首行说明原因，保留 evidence、核验文件和 handoff，可省略 resolution、answers 和 gate。已完成评审发现问题仍应逐条答复。';
   if(scope.repos){
     const state={event,task:input.task,step:input.step,workspace:relative(join(doc,'..','..'),cwd),
+      ...(input.branchPolicy?.branchTask&&{branchTask:input.branchPolicy.branchTask}),
       repos:scope.repos.map(r=>({prefix:r.prefix,base:r.before}))};
     store(doc,'work-'+event,JSON.stringify(state));
   }

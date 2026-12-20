@@ -6,6 +6,8 @@ import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {githubAccount,githubEnvironment} from './github-account.mjs';
 import {git,remote,validate} from './development-github.mjs';
 import {reclaimRounds} from './branch-rounds.mjs';
+import {executeProposal,isProposal,validateProposal} from './branch-proposal.mjs';
+export {executeProposal};
 
 const run=promisify(execFile);
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -108,12 +110,19 @@ export function cleanupHandler(home,connection,active){
     const {engineId,engineEpoch,requestId,payload}=command;
     if(command.type!=='BRANCH_CLEANUP'||command.schemaVersion!==1||command.tenant!=='steer'||
         engineId!==connection.engineId||payload?.workerKey!==connection.workerKey||!engineEpoch)return;
-    try{validatePlan(command);}catch{return;}
-    if(running.has(requestId))return running.get(requestId);
+    const proposal=isProposal(payload.op);
+    try{if(proposal)validateProposal(command);else validatePlan(command);}catch{return;}
+    const key=JSON.stringify(payload);
+    const prior=running.get(requestId);
+    if(prior)return prior.key===key?prior.done:undefined;
     if(running.size>=2)return;
     const perform=async()=>{
       const reply={schemaVersion:1,type:'BRANCH_CLEANUP_RESULT',engineId,engineEpoch,requestId,
         workerKey:payload.workerKey,event:payload.event,task:payload.task,op:payload.op};
+      if(proposal){
+        try{return {...reply,...await executeProposal(home,command,active)};}
+        catch{return {...reply,results:payload.repositories.map(()=>({state:'ERROR',number:0}))};}
+      }
       const failed={...reply,results:payload.repositories.map(()=>'ERROR'),local:'KEPT'};
       try{
         if(payload.op==='CHECK')return {...reply,...await executeCleanup(home,command,active)};
@@ -130,7 +139,7 @@ export function cleanupHandler(home,connection,active){
       }catch{return failed;}
     };
     const done=perform().finally(()=>running.delete(requestId));
-    running.set(requestId,done);
+    running.set(requestId,{done,key});
     return done;
   };
 }

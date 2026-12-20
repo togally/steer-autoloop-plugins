@@ -554,7 +554,8 @@ export function restoreDelivery(scope){
       !scope.repos?.length||!scope.readSet||input.migration||input.authorizedAction||input.review)reject();
   const work=JSON.parse(file(join(doc,'work-'+event+'.json'),65536));
   const read=JSON.parse(file(join(doc,'read-'+event+'.json'),65536));
-  if(work.task!==task||work.event!==event||work.step!==input.step||read.event!==event||
+  if(work.task!==task||(work.branchTask??task)!==(input.branchPolicy.branchTask??task)||
+      work.event!==event||work.step!==input.step||read.event!==event||
       read.version!==input.handoff.version||!/^round-[a-zA-Z0-9]{6}\/workspace$/.test(work.workspace)||
       work.repos.length!==scope.repos.length||work.repos.some((r,i)=>r.prefix!==scope.repos[i].prefix||
         r.base!==scope.repos[i].before||r.base!==input.branchPolicy.heads[i][1]))reject();
