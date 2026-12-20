@@ -1,3 +1,4 @@
+import {checkFrontendRecheck} from './rd-recheck.mjs';
 import {appendConflictDraft} from './rd-reconcile.mjs';
 import {prepareUi} from './rd-ui.mjs';
 import {supplyFrontend} from './rd-frontend.mjs';
@@ -9,7 +10,7 @@ import {javaTestGuide,prepareChecks,validateChecks,markRepair,EnvironmentUnavail
 import {captureInputs,restoreWorkDraft,saveWorkDraft} from './rd-draft.mjs';
 import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
 import {receiptSafetyIssue,receiptIssue,verifyText,textReference,tooLarge,permitted,sensitive,fileIssue,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
-  explicitBlock,missingSummary,prototypeRequired,htmlRequired,inquiryIssue,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
+  explicitBlock,missingSummary,prototypeRequired,htmlRequired,inquiryIssue,frontendRecheckAllowed,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
 import {git,prepareMigration,checkout,instructions,planPush,documentRepository,publish,draftRequest,DeliveryError,KICKOFF_POLICY} from './development-github.mjs';
 import {writeLedger} from './development-ledger.mjs';
@@ -256,7 +257,8 @@ function snapshot(scope,summary,verify){
     const issues=manifestIssues(manifest.files,scope.name,scope.repos,!!scope.input.handoff,documentation);
     if(issues.length)throw new DeliveryError(issues.slice(0,4).join('，')+'。请按交付规则修订并复核引用，未推送');
     if(scope.input.codeDelivery===1&&!(canReportBlock(scope.input)&&explicitBlock(manifest))){
-      const issue=implementationIssue(manifest,scope.repos,Number.isInteger(scope.input.returnToReview),documentation);
+      const issue=implementationIssue(manifest,scope.repos,Number.isInteger(scope.input.returnToReview),documentation,
+        !!verify&&frontendRecheckAllowed(scope.input));
       if(issue)throw new DeliveryError(issue);
       if(JSON.parse(manifest.evidence).implementation==='blocked'){
         throw new DeliveryError('开发受阻，未推送。'+String(summary).slice(0,200));
@@ -478,7 +480,9 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
     initial.documentRepository=await documentRepository(scope,initial.files,github);
   }else if(!readOnly&&scope.input.codeDelivery===1){
     // 不信任模型自报的提交或清单。只从本次制备完成的索引中查找有实际差异的实现文件。
-    const completed=JSON.parse(initial.evidence).implementation==='implemented';
+    const {implementation}=JSON.parse(initial.evidence);
+    if(implementation==='rechecked')await checkFrontendRecheck(scope,github);
+    const completed=implementation==='implemented';
     for(const [i,repo] of scope.repos.entries()){
       if(repo.kind!=='code'||github[i][0]===github[i][1])continue;
       if(!completed)throw new DeliveryError('声明不涉及却修改了代码仓，未推送');

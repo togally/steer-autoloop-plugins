@@ -4,7 +4,7 @@ import {checkParallel,serialPublish} from './rd-migrations.mjs';
 import {stageRenumber} from './rd-renumber.mjs';
 import {swiftCache,NetworkFailure,pushWithReadback} from './delivery-recovery.mjs';
 import {hasGuidance} from './development-guidance.mjs';
-import {documentationAsset,documentationFile,documentationText} from './development-preflight.mjs';
+import {documentationAsset,documentationFile,documentationText,frontendRecheckAllowed} from './development-preflight.mjs';
 import {githubEnvironment,githubAccount,sshOptions} from './github-account.mjs';
 // 仅可信 Worker 进程访问 GitHub。执行器只看到检出的文件，Git 元数据和凭据不在工作区内。
 import {writeFileSync} from 'node:fs';
@@ -203,7 +203,10 @@ export async function checkout(scope) {
     const cache=scope.home && join(scope.home,'steer-node','module-cache',row.path+'.git');
     // 文档验收随原检出读取有界历史。只取本轮受信分支，绝不按文中链接访问网络。
     const checkDocs=documents&&row.kind==='docs';
-    const opts=['fetch','--no-tags','--no-recurse-submodules',checkDocs&&r.remote?'--depth=128':'--depth=1'];
+    // 只从既定的本任务引用多取到前端实作的第一父。不把派单内容当作 ref、URL 或 Git 参数。
+    const recheck=frontendRecheckAllowed(input)&&input.frontendRecheck.repository===pos;
+    const depth=checkDocs&&r.remote?128:recheck?2+(input.frontendRecheck.successors?.length||0):1;
+    const opts=['fetch','--no-tags','--no-recurse-submodules','--depth='+depth];
     if (cache && existsSync(cache) && realpathSync(cache)===cache) {
       const mirror={...r,meta:cache};
       if (await remote({...mirror,localSource:true,url:cache,ref:selected})!==expectedHead) {

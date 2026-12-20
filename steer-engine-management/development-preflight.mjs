@@ -158,11 +158,42 @@ export function documentationText(text){
   return body.length>=16&&/\p{L}/u.test(body)?body:'';
 }
 
-export function implementationIssue(manifest,repos,correction,documentation=false){
+// 仅使用主流程重新下发的冻结版本，历史摘要、岗位名称和用户补充不是复验授权。
+// 允许同一步普通重试。评审指定返工、文档交付和需要实现或真实联调的问题仍走原流程。
+export function frontendRecheckAllowed(i){
+  const a=i.frontendRecheck,c=i.config,q=i.quality,heads=i.branchPolicy?.heads;
+  const oid=v=>typeof v==='string'&&/^[a-f0-9]{40}$/.test(v);
+  const event=v=>typeof v==='string'&&/^[1-9]\d{0,18}$/.test(v);
+  const chain=a?.successors===undefined?[]:a.successors;
+  if(!a||!event(a.event)||!oid(a.head)||!Array.isArray(chain)||chain.length>12||
+      chain.some(r=>!event(r?.event)||!oid(r.head)||!Number.isSafeInteger(r.step)||r.step<0||r.step===i.step)||
+      new Set([a,...chain].map(r=>r.event)).size!==chain.length+1||
+      new Set([a,...chain].map(r=>r.head)).size!==chain.length+1)return false;
+  return Number.isSafeInteger(a.repository)&&
+    a.repository>=0&&Array.isArray(i.repositories)&&i.repositories[a.repository]?.kind==='code'&&
+    i.mode==='auto'&&Number.isSafeInteger(i.attempt)&&i.attempt>1&&Number.isSafeInteger(i.step)&&i.step>=0&&
+    c?.key===24&&c.ask===false&&(c.stepType||c.type)==='rd.develop'&&i.codeDelivery===1&&i.documentationDelivery==null&&
+    i.githubDelivery===true&&!!i.handoff&&i.authorizedAction===false&&!i.authorization&&!i.deliveryOnly&&
+    !i.kickoff&&!i.analysis&&!i.alignment&&!i.readOnly&&!i.migration&&!i.codeReview&&!i.review&&
+    !i.repair&&!i.rerunOf&&i.returnToReview==null&&i.branchPolicy?.skill==='@role/steer-branch-management'&&
+    Array.isArray(heads)&&heads.length===i.repositories.length&&
+    heads.every(pair=>Array.isArray(pair)&&pair.length===2&&pair.every(oid))&&heads[a.repository][1]===(chain.at(-1)||a).head&&
+    q?.version===1&&q.kind==='general'&&q.development===true&&!q.documentScope&&!q.pairedChecks&&
+    Array.isArray(q.due)&&q.due.length>0&&q.due.every(d=>d?.kind==='general'&&!d.live&&!d.implementation&&
+      !d.canTransfer&&!d.canSplit&&!d.pairedCheck&&!d.scheduled&&!d.scheduledReview&&!d.scheduledOptions);
+}
+
+export function implementationIssue(manifest,repos,correction,documentation=false,recheck=false){
   let body;
   try{body=JSON.parse(manifest.evidence)}catch{return '开发证据请使用 JSON 字符串';}
-  if(!['implemented','blocked','notApplicable'].includes(body?.implementation)||
+  if(!['implemented','blocked','notApplicable','rechecked'].includes(body?.implementation)||
      typeof body.detail!=='string'||body.detail.trim().length<8)return '请填写 implementation 和具体核验依据 detail';
+  if(body.implementation==='rechecked'){
+    if(!recheck||documentation||correction||manifest.outcome!=='completed')return '本轮未开放前端原版复验';
+    if(manifest.files?.length!==1||!/^[^/]+[.]txt$/.test(manifest.files[0]?.name))
+      return '原版复验只交一份根目录 txt，改动实现时须按实际代码交付';
+    return;
+  }
   if(body.implementation==='notApplicable'&&correction)return '返工不得声明本岗位不涉及';
   if(documentation){
     if(body.implementation!=='implemented'||manifest.outcome!=='completed')
@@ -194,7 +225,8 @@ export function qualityRules(input){
   // 原排期和独立复测分开计数。复测只认平台从已提交缺陷回执保留的编号。
   const extra=Array.isArray(q.due)?q.due.filter(d=>d?.repairRetest===true).length:0;
   const capacity=8+extra;
-  if(extra>2||extra&&((input.config?.stepType||input.config?.type)!=='rd.verify'||
+  const recheck=frontendRecheckAllowed(input);
+  if(extra>2||extra&&!recheck&&((input.config?.stepType||input.config?.type)!=='rd.verify'||
       ![10,11,12,14,22,23].includes(input.config?.key)||q.kind!=='general'))
     throw Error('独立复测清单只能跟随原测试步骤');
   const design=q.design===true;
@@ -242,12 +274,20 @@ export function qualityRules(input){
         d.pairedCheck.step!==input.step||!text(d.pairedCheck.title)))throw Error('本轮关联核验与测试岗位不一致');
   const localKeys=local?.map(t=>titleDigest(t.title));
   const pairKeys=paired.map(d=>[d.id,titleDigest(d.title),titleDigest(d.pairedCheck.title)]);
-  return {kind:q.kind,...(localKeys&&{localKeys}),...(paired.length&&{pairKeys}),...(reserved.length&&{reserved}),...(qa&&{repairTargets:qa.map(t=>t.step)}),...(design&&{design}),...(development&&{development}),
+  return {kind:q.kind,...(recheck&&{frontendRecheck:true}),
+    ...(localKeys&&{localKeys}),...(paired.length&&{pairKeys}),...(reserved.length&&{reserved}),...(qa&&{repairTargets:qa.map(t=>t.step)}),...(design&&{design}),...(development&&{development}),
     targets:q.targets.map(({step,kind,remaining=8,integration})=>({step,kind,remaining,...(integration&&{integration})})),
-    due:q.due.map(({id,kind,canSplit,canTransfer,live,repairRetest})=>({id,kind,...(repairRetest&&{repairRetest}),...(canSplit&&{canSplit}),
+    due:q.due.map(({id,kind,title,canSplit,canTransfer,live,repairRetest})=>({id,kind,...(recheck&&{titleHash:titleDigest(title)}),
+      ...(repairRetest&&{repairRetest}),...(canSplit&&{canSplit}),
       ...(canTransfer&&{canTransfer}),...(live&&{live})}))};
 }
 
+// 原版复验只记本轮已实跑并通过的结果。其他步骤的未决项另行保留，不得混入本轮结案依据。
+function failedRecheck(text){
+  // 允许测试框架原样输出的零失败计数，不把正常结果误拦成失败。
+  const body=String(text).replace(/\b(?:0[ \t]+fail(?:ed|ures?)?|fail(?:ed|ures?)?[ \t]*[=:]?[ \t]*0)\b/giu,'');
+  return /未(?:能)?(?:通过|执行|复测|复验|实测|验证|运行|实现|完成)|(?:测试|自测|编译|构建|断言|复验|复测|用例|检查)(?:仍|尚)?(?:失败|报错|不通过)|尚未开发|代码缺失|\b(?:FAIL(?:ED|URES?)?|NOT (?:RUN|TESTED))\b/iu.test(body);
+}
 const titleDigest=s=>createHash('sha256').update(s).digest('hex');
 function checkTitle(title){
   return createHash('sha256').update(title.normalize('NFC').replace(/\s+/gu,'')).digest('hex');
@@ -360,6 +400,15 @@ export function qualityIssue(manifest,rules,reference){
   if(q.items.length||rules.due.length){
     let body;
     try{body=JSON.parse(manifest.evidence);}catch{/* 普通核验依据可以是文本 */}
+    if(body?.implementation==='rechecked'){
+      if(!rules.frontendRecheck||outcome!=='completed'||q.items.length!==rules.due.length||
+          q.items.some(row=>!row.id||row.status!=='RESOLVED'||row.kind!=='general'||row.evidence.trim().length<8||
+            rules.due.find(d=>d.id===row.id)?.titleHash!==titleDigest(row.title))||
+          new Set(q.items.map(row=>checkTitle(row.evidence))).size!==q.items.length)
+        return '原版复验只按本轮编号、原标题逐一填写 RESOLVED，分别写明操作与结果，每项至少8字';
+      if(failedRecheck(body.detail)||q.items.some(row=>failedRecheck(row.evidence)))
+        return '本轮仍有失败或未验项目，请修复复测或如实报告受阻';
+    }
     if(body?.implementation==='notApplicable')return '有待办或交接问题时不能声明本岗位不涉及';
   }
   const note=JSON.stringify({evidence:reference||manifest.evidence,quality:q});
@@ -369,6 +418,16 @@ export function qualityIssue(manifest,rules,reference){
 // 对照本轮首份已验摘要的文本。模型声明本身不能替代有据可查的实测记录。
 export function phaseFileIssue(manifest,rules,name,content){
   if(!rules||!manifest.quality)return;
+  if(manifest.outcome==='completed'&&rules.frontendRecheck){
+    let body;
+    try{body=JSON.parse(manifest.evidence);}catch{/* 开发证据由 implementationIssue 报错 */}
+    if(body?.implementation==='rechecked'){
+      if(!content?.includes(body.detail)||content.includes('\0')||content.includes('\ufffd')||
+          manifest.quality.items.some(item=>!content.includes(item.evidence)))
+        return '原版复验须把 detail 和每项 evidence 原文写入本轮 txt 文件';
+      if(failedRecheck(content))return '原版复验报告仍有未通过或未执行项，请复测或如实报告受阻';
+    }
+  }
   if(manifest.outcome==='completed'&&rules.localKeys){
     if(!name?.endsWith('.txt')||content!==manifest.evidence)
       return '关联自测请将首份 txt 与 evidence 完全对齐，包括末尾换行';
@@ -494,7 +553,7 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
   }
   if(prototype&&!blocked&&!issues.length&&!manifest.files.some(f=>f.name.endsWith('.html')))issues.push(htmlRequired);
   if(!blocked&&!issues.length&&codeDelivery){
-    const issue=implementationIssue(manifest,repos,correction,documentation);
+    const issue=implementationIssue(manifest,repos,correction,documentation,quality?.frontendRecheck);
     if(issue)issues.push(issue);
   }
   if(!blocked&&codeReview){
