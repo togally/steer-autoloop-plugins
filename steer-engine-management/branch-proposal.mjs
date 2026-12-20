@@ -86,18 +86,47 @@ async function history(r,ref){
   throw Error('合并申请历史过多，未提交');
 }
 
+async function openProposal(r){
+  const direct=await history(r,r.ref);
+  const alternate=r.kind==='code'?await history(r,r.ref+'-review'):[];
+  const same=direct.filter(pr=>pr.state==='open'||pr.sha===r.before);
+  check(same.length+alternate.length===1);
+  const open=same[0]||alternate[0];
+  check(open.state==='open'&&(!same.length||open.sha===r.before));
+  return open;
+}
+
 // 续用原分支仅允许在申请仍开放时追加本轮提交。强制租约只防止误补建已删除分支，不能回退历史。
 export async function checkContinuation(r){
   try{
     check(r.method==='gh'&&r.remote===r.before&&sha(r.remote)&&sha(r.after)&&
       await git(r,'rev-parse',r.after+'^1')===r.remote);
-    const direct=await history(r,r.ref);
-    const alternate=r.kind==='code'?await history(r,r.ref+'-review'):[];
-    const matches=direct.filter(pr=>pr.state==='open'||pr.sha===r.before);
-    check(matches.length+alternate.length===1);
-    const open=matches[0]||alternate[0];
-    check(open.state==='open'&&(!matches.length||open.sha===r.before));
+    return await openProposal(r);
   }catch{throw new DeliveryError(r.path+' · 续用分支的原申请已合并、关闭或版本不符，未推送');}
+}
+
+// 返工只认平台指向的唯一开放申请。候选分支也必须能由原任务提交和历史 develop 逐轮复演。
+export async function reviewSource(r,expected,proposal){
+  try{
+    check(r.method==='gh'&&r.baseRef==='refs/heads/develop'&&number(expected));
+    const pr=proposal||await openProposal(r);
+    const ref='refs/heads/'+pr.head;
+    check(pr.number===expected&&(ref===r.ref||ref===r.ref+'-review'));
+    const detail=await api(r,'/'+expected,projection);
+    check(matches(r,detail,pr.head)&&detail.state==='open'&&detail.number===expected&&
+      !detail.draft&&detail.sha===pr.sha);
+    if(ref===r.ref)check(detail.sha===r.before);
+    else{
+      const {verifyProposalHead}=await import('./proposal-conflict.mjs');
+      await fetch(r,[[ref,detail.sha]]);
+      check(await verifyProposalHead(r,detail.sha));
+    }
+    // GitHub 可能暂时展示创建申请时的基线。只能接受已确认的快进，用当前 develop 重算冲突。
+    if(detail.baseSha!==r.base)check(await git(r,'merge-base','--all',detail.baseSha,r.base)===detail.baseSha);
+    const current=await tips(r);
+    check(current.get(r.ref)===r.before&&current.get(ref)===detail.sha&&current.get(r.baseRef)===r.base);
+    return detail.sha;
+  }catch{throw new DeliveryError(r.path+' · 原合并申请、来源分支或 develop 版本已变化，未推送');}
 }
 
 async function tips(r){

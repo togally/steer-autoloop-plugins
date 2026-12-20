@@ -1,14 +1,16 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {mkdtempSync,mkdirSync,realpathSync,existsSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {cleanupHandler,executeCleanup,executeProposal} from '../steer-engine-management/branch-cleanup.mjs';
 import {isolate,prepareGithub} from '../steer-engine-management/development-work.mjs';
-import {git as workerGit,publish} from '../steer-engine-management/development-github.mjs';
+import {checkout,git as workerGit,planPush,publish} from '../steer-engine-management/development-github.mjs';
+import {reconcileHint} from '../steer-engine-management/rd-reconcile.mjs';
+import {validateChecks} from '../steer-engine-management/rd-checks.mjs';
 import {workerMqttHub} from '../steer-engine-management/worker-mqtt-hub.mjs';
 import {workerTopics} from '../steer-engine-management/worker-mqtt-transport.mjs';
 
@@ -28,7 +30,7 @@ function fixture(t,options={}){
   };
   mkdirSync(join(root,'team'));
   git('','init','-b','develop','seed');
-  const file=options.indent?'Job.java':'app.ts';
+  const file=options.file||(options.indent?'Job.java':'app.ts');
   const initial=edit(file,options.base||'initial\n');
   git('seed','branch','main');
   git('seed','switch','-c',name);
@@ -89,6 +91,110 @@ function fixture(t,options={}){
   const run=async(op='INSPECT')=>(await handler(command(op))).results[0];
   return {task,branchTask,root,command,run,handler,git,remote,pin,repo,initial,head,base,ref,name,target,tip,update,count,rows,pr};
 }
+
+function rework(f,key=24){
+  const {task,head,repo,root}=f,branchTask=randomUUID();
+  const policy={skill:'@role/steer-branch-management',version:'1',branchTask,
+    continuations:[{branchTask:f.branchTask,head}],reconcile:[{index:0,number:31,head}]};
+  let event=400;
+  return async(changes={},worker={checkBranchWrite:async()=>{}})=>{
+    const scope={task,event:String(++event),home:root,cwd:mkdtempSync(join(root,'project-')),doc:join(root,'store'),
+      draftWorker:worker,checkActive:async()=>{},input:{task,mode:'auto',step:4,attempt:1,githubDelivery:true,
+        config:{type:'rd.develop',key},quality:{version:1,kind:key===8?'java':'general'},handoff:{},
+        authorizedAction:false,codeDelivery:1,repositories:[{kind:'code',path:repo,branch:'develop'}],
+        branchPolicy:{...structuredClone(policy),...changes}}};
+    await checkout(scope);
+    return scope;
+  };
+}
+
+function resolution(scope,content,file='app.ts'){
+  const r=scope.repos[0],name=r.prefix+'/'+file;
+  mkdirSync(join(scope.doc,scope.event,r.prefix),{recursive:true});
+  writeFileSync(join(scope.doc,scope.event,name),content);
+  writeFileSync(join(r.dir,file),content);
+  return [{name,content,sha256:createHash('sha256').update(content).digest('hex')}];
+}
+
+test('首次冲突返工从真实提交推导清单，不用本地许可，只更新原分支且保留两个版本',async t=>{
+  const f=fixture(t,{develop:'upstream\n'}),open=rework(f);
+  f.rows([f.pr({mergeable:false})]);
+  const first=await open();
+  assert.match(reconcileHint(first.repos[0]),/app\.ts/);
+  assert.equal(existsSync(join(f.root,'steer-node','reconcile')),false);
+  assert.match(readFileSync(join(first.repos[0].dir,'app.ts'),'utf8'),/^<<<<<<< .*\nchanged\n=======\nupstream\n>>>>>>>/);
+  await assert.rejects(planPush(first,resolution(first,'changed\n')),/冲突与本轮核对范围/);
+  const current=await open({heads:[[f.head,f.head]]}),r=current.repos[0];
+  await planPush(current,resolution(current,'changed and upstream\n'));
+  f.rows([f.pr({number:44,mergeable:false})]);
+  await assert.rejects(publish(current),/原合并申请/);
+  f.rows([f.pr({mergeable:false})]);
+  f.update(f.target,f.initial);
+  await assert.rejects(publish(current),/基准更新/);
+  f.update(f.target,f.base);
+  assert.equal(f.tip(f.ref),f.head);
+  await publish(current);
+  assert.equal(f.tip(f.ref),r.after);
+  assert.equal(f.tip(f.target),f.base);
+  assert.equal(f.git(f.remote,'show','-s','--format=%P',r.after),f.head+' '+f.base);
+  assert.equal(f.count(),0);
+  await assert.rejects(open({heads:[[f.head,r.after]]}),/冲突与本轮核对范围/);
+});
+
+test('原申请、旧 pin、现场身份和岗位均需一致，普通反馈不能借用冲突许可',async t=>{
+  const f=fixture(t,{develop:'upstream\n'}),open=rework(f);
+  f.rows([f.pr({mergeable:false})]);
+  await assert.rejects(open({},{}),/冲突与本轮核对范围/);
+  await assert.rejects(open({}, {checkBranchWrite:async()=>{throw Error('任务已取消');}}),/任务已取消/);
+  for(const entry of [{index:0,number:31,head:f.initial},{index:0,number:0,head:f.head},
+      {index:0,number:31,head:f.head,paths:['app.ts']},{index:1,number:31,head:f.head}]){
+    await assert.rejects(open({reconcile:[entry]}),/冲突与本轮核对范围/);
+  }
+  const wrong=await rework(f,8)();
+  assert.equal(wrong.repos[0].tree,undefined);
+  await assert.rejects(planPush(wrong,resolution(wrong,'edit\n')),/对应开发岗位/);
+  const dir=join(f.root,'steer-node','reconcile');
+  mkdirSync(dir);
+  writeFileSync(join(dir,f.task+'.json'),JSON.stringify({repo:f.repo,task:f.task,key:24,branch:'develop',
+    head:f.head,base:f.base,until:Date.now()+300000,paths:['app.ts']}),{mode:0o600});
+  const ordinary=await open({reconcile:undefined,heads:[[f.head,f.head]]});
+  assert.equal(ordinary.repos[0].tree,undefined);
+  for(const changes of [{number:33},{draft:true},{state:'closed'},{base:'main'},{sha:f.initial},
+      {source:'fork/catalog'},{head:f.name+'-review',sha:f.base}]){
+    f.rows([f.pr(changes)]);
+    await assert.rejects(open(),/原合并申请/);
+  }
+  f.rows([f.pr()]);
+  writeFileSync(f.pin,JSON.stringify([{prefix:'code/team/other',branch:'main',head:f.initial}]));
+  await assert.rejects(open(),/原任务或仓库/);
+  assert.equal(f.tip(f.ref),f.head);
+});
+
+test('原 PR 冲突已消失时保留普通开发路径，不创建额外合并提交',async t=>{
+  const f=fixture(t),open=rework(f);
+  f.rows([f.pr({mergeable:false})]);
+  const scope=await open();
+  assert.equal(scope.repos[0].tree,undefined);
+  assert.deepEqual(await planPush(scope,[]),[[f.head,f.head]]);
+  assert.equal(f.tip(f.ref),f.head);
+});
+
+test('自动推导 Java 冲突仍须本轮最终字节的节点实测依据',async t=>{
+  const f=fixture(t,{indent:true,develop:'upstream\n'}),open=rework(f,8);
+  f.rows([f.pr({mergeable:false})]);
+  const scope=await open(),r=scope.repos[0];
+  const hash=path=>createHash('sha256').update(readFileSync(join(r.dir,path))).digest('hex');
+  scope.originalFiles=new Map(['Job.java','latest.txt'].map(path=>[r.prefix+'/'+path,hash(path)]));
+  const files=resolution(scope,'changed and upstream\n','Job.java');
+  await assert.rejects(planPush(scope,files),/冲突与本轮核对范围/);
+  const evidence=new Map(),record={files:new Map([['Job.java',hash('Job.java')],['latest.txt',hash('latest.txt')]]),summary:'fixture'};
+  scope.verification={plan:{kind:'java',repos:[r]},evidence};
+  assert.throws(()=>validateChecks(scope,{files},false),/尚未完成实测/);
+  evidence.set(r.prefix,record);
+  validateChecks(scope,{files},false);
+  await planPush(scope,files);
+  assert.equal(f.tip(f.ref),f.head);
+});
 
 test('引擎与接单节点按原主题往返，只转发匹配当前身份的提审和逐仓结果',async t=>{
   const {root,command,handler,count}=fixture(t);
@@ -208,7 +314,7 @@ test('信封、权限、任务绑定和过期检查不能转换为删除或创�
   assert.equal(tip(ref),head);
 });
 
-test('缩进冲突只新建核准的提审分支，合并且两条分支均删除后复核 PR 原件',async t=>{
+function indentFixture(t){
   const source=[
     'class Job {','    void process() {','        setup();','        open();','        first();',
     '        run();','        next();','        save();','        close();','    }','}',''
@@ -216,7 +322,37 @@ test('缩进冲突只新建核准的提审分支，合并且两条分支均删�
   const work=source.replace(/^        /gm,'            ')
     .replace('        setup();','    try {\n            setup();')
     .replace('            close();','            close();\n        } finally { finish(); }');
-  const f=fixture(t,{indent:true,base:source,task:work,develop:source.replace('run();','run();\n        check();')});
+  return fixture(t,{indent:true,base:source,task:work,develop:source.replace('run();','run();\n        check();')});
+}
+
+test('专用提审分支按复验后的候选和当前 develop 推导冲突，拒绝调换候选',async t=>{
+  const f=indentFixture(t);
+  const {git,remote,run,tip,ref,base,head,update,target,rows,pr,name}=f;
+  assert.deepEqual(await run('PROPOSE'),{state:'OPEN',number:31});
+  const candidate=tip(ref+'-review');
+  // 旧任务提交从未包含 check。新冲突发生于第一次提审合入的 check 和最新 develop 之间。
+  const original=git('seed','show','HEAD:Job.java');
+  writeFileSync(join(f.root,'seed','Job.java'),original.replace('check();','verify();')+'\n');
+  git('seed','commit','-am','next');
+  git('seed','push','../'+remote,'develop');
+  const current=tip(target);
+  assert.notEqual(current,base);
+  rows([pr({head:name+'-review',sha:candidate,mergeable:false})]);
+  const open=rework(f,8);
+  const scope=await open();
+  const text=readFileSync(join(scope.repos[0].dir,'Job.java'),'utf8');
+  assert.match(text,/<<<<<<<[\s\S]*check\(\);[\s\S]*=======[\s\S]*verify\(\);[\s\S]*>>>>>>>/);
+  assert.equal(scope.repos[0].base,current);
+  assert.equal(scope.repos[0].before,head);
+  update(ref+'-review',base);
+  rows([pr({head:name+'-review',sha:base,mergeable:false})]);
+  await assert.rejects(open(),/原合并申请/);
+  assert.equal(tip(ref),head);
+  assert.equal(tip(target),current);
+});
+
+test('缩进冲突只新建核准的提审分支，合并且两条分支均删除后复核 PR 原件',async t=>{
+  const f=indentFixture(t);
   const {git,remote,run,tip,count,ref,base,head,update,target,rows,pr,name}=f;
   const alt=ref+'-review';
   assert.equal((await run()).state,'CONFLICT');
