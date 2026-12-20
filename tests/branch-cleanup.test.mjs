@@ -5,10 +5,11 @@ import {createHash,randomUUID} from 'node:crypto';
 import {mkdtempSync,mkdirSync,realpathSync,existsSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
+import {confirmed} from '../steer-engine-management/branch-rounds.mjs';
 import {cleanupHandler} from '../steer-engine-management/branch-cleanup.mjs';
 import {isolate,prepareGithub,deliver} from '../steer-engine-management/development-work.mjs';
 
-async function fixture(t){
+async function fixture(t,readOnly=false){
   const root=realpathSync(mkdtempSync(join(tmpdir(),'cleanup-')));
   const path=process.env.PATH, real=execFileSync('which',['git'],{encoding:'utf8'}).trim();
   t.after(()=>{process.env.PATH=path;rmSync(root,{recursive:true,force:true});});
@@ -56,11 +57,11 @@ else process.exit(3);
   const job={rule:{},context:{events:[{id:'steer-121'}]},development:{task,step:0,attempt:1,
     config:{type:'rd.develop'},githubDelivery:true,repositories,
     branchPolicy:{skill:'@role/steer-branch-management',version:'1.0.0',cleanupVersion:1}}};
-  const scope=await prepareGithub({...isolate(base,job),home:root},job);
-  const file='code/'+repo+'/file.txt';
+  const scope=await prepareGithub({...isolate(base,job),home:root,draftWorker:readOnly},job);
+  const file=readOnly?'review.txt':'code/'+repo+'/file.txt';
   writeFileSync(join(scope.cwd,file),'ready');
   const files=[{name:file,sha256:createHash('sha256').update('ready').digest('hex')}];
-  writeFileSync(join(scope.cwd,scope.name),JSON.stringify({files,event:scope.event,task,evidence:'测试任务已经核对归档'}));
+  writeFileSync(join(scope.cwd,scope.name),JSON.stringify({files,event:scope.event,task,...(readOnly&&{outcome:'completed'}),evidence:'测试任务已经核对归档'}));
   const proof=await deliver(scope,'完成',async()=>{});
   const sha=JSON.parse(proof.output).github[0][1];
   git(remote,'update-ref','refs/heads/develop',sha);
@@ -75,7 +76,7 @@ else process.exit(3);
   };
   const handler=cleanupHandler(root,{engineId:'1',workerKey:'worker'},()=>false);
   const tip=()=>git(remote,'for-each-ref','--format=%(objectname)','refs/heads/'+name);
-  return {root,name,repo,command,handler,status,scope,tip,git,remote,sha,before};
+  return {root,name,repo,command,handler,status,scope,tip,git,remote,sha,before,proof};
 }
 
 test('只读核对、授权删除、回执重放不能删除重建的分支，保留归档',async t=>{
@@ -131,4 +132,15 @@ test('本地有新增文件时独立保留工作区，已授权且已合并的�
   assert.equal(tip(),'');
   assert.equal(result.local,'KEPT');
   assert.equal(readFileSync(draft,'utf8'),'keep');
+});
+
+test('无修改的真实检出经远程回读和 Worker 回执后释放 Git 副本，保留归档与源码',async t=>{
+  const {scope,proof,remote,sha,git}=await fixture(t,true);
+  const repo=scope.repos[0];
+  assert.ok(existsSync(repo.meta));
+  await confirmed(scope,{payload:{outcome:'done'},proof},{status:200,storedProof:proof.hash});
+  assert.equal(existsSync(repo.meta),false);
+  assert.equal(readFileSync(join(repo.dir,'file.txt'),'utf8'),'base');
+  assert.equal(readFileSync(join(scope.doc,scope.event,'review.txt'),'utf8'),'ready');
+  assert.equal(git(remote,'rev-parse','develop'),sha);
 });

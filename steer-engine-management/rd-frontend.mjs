@@ -33,7 +33,7 @@ export async function supplyFrontend(scope,job){
   const i=scope.input;
   if(scope.draftWorker&&process.platform==='darwin'&&i.config?.key===9&&i.githubDelivery&&i.handoff&&
      !i.kickoff&&!i.alignment&&!i.analysis&&!i.authorizedAction&&!i.migration&&!i.deliveryOnly){
-    job.rule.prompt+='\n若交付 iOS 原生 Swift 应用，先确认工程和最低系统版本。在 .steer-build 设置独立的 HOME、TMPDIR、CLANG_MODULE_CACHE_PATH 和 -module-cache-path。'+
+    job.rule.prompt+='\n若交付 iOS 原生 Swift 应用，先确认工程和最低系统版本。在 .steer-build 设置独立的 HOME 和 TMPDIR，CLANG_MODULE_CACHE_PATH 和 -module-cache-path 均指向 .steer-build/cache。'+
       '按当前 Xcode 的 iPhoneSimulator 版本化 SDK 实际路径设置 SDKROOT 和 -sdk，使用 swiftc -target 对应架构-apple-ios最低版本-simulator -parse-as-library -emit-executable -Xlinker -no_adhoc_codesign，'+
       '对实际 App 源码分别执行 Debug（-Onone -D DEBUG）和 Release（-O）编译与链接，独立复测纯逻辑。仅依据真实运行结果报告；链接不代表启动、签名、登录、推送或真机通过。';
   }
@@ -55,6 +55,7 @@ export async function supplyFrontend(scope,job){
       await writeFile(join(scope.cwd,'.steer-node.gz'),runtime,{mode:0o400,flag:'wx'});
       const name='.steer-web-'+key+'.tgz';
       await writeFile(join(scope.cwd,name),bytes,{mode:0o400,flag:'wx'});
+      scope.frontendCache={key,sha,prefix:repo.prefix};
       job.rule.prompt+='\n本轮已提供与 '+repo.prefix+' 检出时两份 npm 清单完全匹配的离线依赖包 '+name+'。'+
         '若需核验网页代码，在工作区根用 mkdir -p .steer-build/web && cp -R '+repo.prefix+'/. .steer-build/web/ && tar -xzf '+name+' -C .steer-build/web ，'+
         '在工作区根用 gzip -dc .steer-node.gz >.steer-build/node && chmod 700 .steer-build/node ，仅在当前离线构建进程 export PATH="$PWD/.steer-build:$PATH" OPENSSL_CONF=/dev/null 。'+

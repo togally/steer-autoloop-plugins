@@ -1,3 +1,4 @@
+import {confirmed} from './branch-rounds.mjs';
 import {preparationGate} from './worker-preparation.mjs';
 import {EnvironmentUnavailable} from './rd-checks.mjs';
 import {saveWorkDraft} from './rd-draft.mjs';
@@ -131,7 +132,14 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     throw new Error('Worker MQTT 本机配置无效');
   }
   const topics = workerTopics(connection.engineId,connection.workerKey);
-  const cleanup=cleanupHandler(home,connection,task=>signal.aborted||[...scopes.values()].some(s=>s.task===task));
+  const sealing=new Map();
+  const handleCleanup=cleanupHandler(home,connection,task=>signal.aborted||[...scopes.values()].some(s=>s.task===task));
+  const cleanup=async command=>{
+    // 仅最终删除操作等待本任务封存，避免按旧清单回收。正常提审和后续接单不等待。
+    if(command.payload?.op==='DELETE')await Promise.allSettled([...sealing]
+      .filter(([scope])=>scope.task===command.payload.task).map(([,pending])=>pending));
+    return handleCleanup(command);
+  };
   const chatTopics=discussionTopics(connection);
   const discussion=chatTopics && {...chatTopics,handle:discussionHandler({home,signal})};
   const rpc = requestClient(connection,topics,{signal,cleanup,discussion,log:code=>log('Worker MQTT '+code)});
@@ -296,7 +304,12 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
           }
         }
       }else if(kind==='run'&&req.url.endsWith('/result')&&answer.status===200){
-        scopes.delete(run);
+        // 仅在本轮凭据与回执均获确认后异步回收，磁盘异常不得让已交付任务再次执行。
+        if(finishing&&active===scopes.get(run)){
+          scopes.delete(run);
+          sealing.set(active,confirmed(active,packet,answer).catch(()=>log?.('研发临时副本已保留'))
+            .finally(()=>sealing.delete(active)));
+        }
         preparations.settled(run,token);
       }
       reply(res,answer.status,answer.payload);
