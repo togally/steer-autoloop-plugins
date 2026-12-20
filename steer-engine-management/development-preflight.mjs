@@ -469,10 +469,72 @@ export function phaseFileIssue(manifest,rules,name,content){
   }
 }
 
+// 只认当前派单指定的核对点。历史材料里的同名字段不能切换本步的交付要求。
+export function checkpointKind(input){
+  const kind=input.checkpoint;
+  if(kind===undefined)return;
+  const {key,stepType,type}=input.config||{};
+  if(kind==='ARCHITECTURE'&&key===55||kind==='DELIVERY'&&[12,14].includes(key)&&(stepType||type)==='rd.verify')
+    return kind;
+  throw Error('架构与交付核对须对应本轮技术评审或测试步骤');
+}
+
+// 沙箱和归档使用相同的清单与首件原文。声明可供判断，不替代质量记录、实测器或本人确认。
+export function checkpointIssue(kind,manifest,quality,name,content){
+  if(!kind)return;
+  const completed=manifest.outcome==='completed';
+  if(!completed&&!explicitBlock(manifest))return '请在核对清单填写本轮 outcome';
+  let body;
+  try{body=JSON.parse(manifest.evidence);}catch{/* 未完成时可以只交回受阻说明。 */}
+  const architecture=kind==='ARCHITECTURE';
+  const blockers=body?.gate?.blockers;
+  if(architecture&&completed&&(!Array.isArray(blockers)||blockers.some(v=>missingSummary(v))))
+    return '技术评审请填写 gate.blockers 数组，无问题填 []';
+  if(!Object.hasOwn(body??{},'checkpoint')){
+    if(!completed||architecture&&blockers.length)return;
+    return '请在 evidence 的 JSON 字符串中补齐本轮 checkpoint';
+  }
+  const item=body.checkpoint;
+  const fields=architecture?['recommendation','repositories','environment','delivery']:['entry','verified','remaining'];
+  if(item?.kind!==kind||Object.keys(item).length!==fields.length+2)
+    return 'checkpoint 只能包含本轮规定的字段及对应 kind';
+  for(const field of fields){
+    const value=item[field],min=field==='verified'?8:4;
+    if(typeof value!=='string'||value!==value.trim()||value.length<min||value.length>120||
+        /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value))
+      return 'checkpoint.'+field+' 请填写 '+min+' 至 120 字单行文本，去掉首尾空白';
+  }
+  if(sensitiveField(item))return unsafeReceipt('checkpoint');
+  if(architecture){
+    if(!['KEEP','DECIDE'].includes(item.decision))return '架构 decision 只能填 KEEP 或 DECIDE';
+    if(item.decision==='DECIDE'&&missingSummary(body.gate?.question))
+      return '有待决定的资源或关键取舍，请在 gate.question 一次列清并给出建议';
+    return;
+  }
+  const state=item.readiness;
+  if(!['VERIFIED','MANUAL','BLOCKED'].includes(state)||completed!==(state==='VERIFIED'))
+    return '只有 VERIFIED 能填 completed，缺少实现填 BLOCKED 并报告受阻';
+  if(state==='BLOCKED')return;
+  if(fields.some(k=>/未实现|未开放|无法登录|尚未接通|仅限调试|入口不可用|核心功能缺失/u.test(item[k])))
+    return '当前入口或核心功能仍不可用，请填 BLOCKED 并按缺陷处理';
+  if(state==='MANUAL'){
+    // 只有到期的实测可以交还本人，不能夹带新缺陷或丢掉原编号。最终移交仍由服务端逐仓核对。
+    const q=manifest.quality,due=quality?.due;
+    if(manifest.outcome!=='blocked'||q?.repairStep!==undefined||!Array.isArray(q?.items)||
+        !due?.some(d=>d.live)||q.items.length!==due.length||due.some(d=>d.repairRetest||
+          !q.items.some(row=>row?.id===d.id&&row.kind==='general'&&row.status==='OPEN')))
+      return 'MANUAL 仅限等待真实验证，须填 blocked，逐项保留原实测编号为 OPEN，缺陷应退回修复';
+  }else if(/仅(?:做|有|用|通过)?(?:模拟|离线|编译|静态)|未实测|未验证|mock only|not tested/iu.test(item.verified)){
+    return '模拟或未验证的结果不能作为 VERIFIED 的实测依据';
+  }
+  if(!/\.(?:md|txt|json)$/u.test(name||'')||!content?.includes(item.verified))
+    return '请在首份 md、txt 或 json 中逐字保留 checkpoint.verified 的实测依据';
+}
+
 // 只有普通核验可以复用附件。关联自测要逐字核对原文，评审、开发或审批绝不能用引用代替。
 export function verifyText(input){
   const type=input.config?.stepType||input.config?.type;
-  return type==='rd.verify'&&[10,11,12,14,22,23].includes(input.config.key)&&
+  return !input.checkpoint&&type==='rd.verify'&&[10,11,12,14,22,23].includes(input.config.key)&&
     input.githubDelivery===true&&!!input.handoff&&input.quality?.kind==='general'&&
     !input.quality.pairedChecks&&!input.quality.due?.some(d=>d.pairedCheck)&&
     !input.review&&!input.codeReview&&!input.codeDelivery&&!input.documentationDelivery&&!input.repair&&
@@ -531,7 +593,7 @@ export function receiptIssue(output){
   if(tooLarge(output))return '交付回执过长，请缩短摘要或拆分任务';
 }
 
-function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,documentation,correction,codeReview,kickoff,canBlock,choices,quality,prototype,inquiry,verify}){
+function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,documentation,correction,codeReview,kickoff,canBlock,choices,quality,prototype,inquiry,verify,checkpoint}){
 
   const cwd=realpathSync(process.cwd());
   function read(name,max){
@@ -598,7 +660,7 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
     }
   }
   if(issues.length)return issues;
-  if(quality){
+  if(quality||checkpoint){
     // 预留最终生成的交接、版本和分片索引。附加文件仍独立验签，不计入正文预算。
     const files=manifest.files.slice(0,4).map(({name,sha256})=>({name,sha256}));
     const preview={files,summary:manifest.summary,quality:manifest.quality,resolution:manifest.resolution,
@@ -619,7 +681,9 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
          documentationFile(entry.name.slice(r.prefix.length+1)))&&documentationText(body.toString()))hasBody=true;
       if(general&&!hasEvidence)hasEvidence=!!body.toString().trim();
       if(!index){
-        const phaseIssue=phaseFileIssue(manifest,quality,entry.name,body.toString());
+        const content=body.toString();
+        const phaseIssue=phaseFileIssue(manifest,quality,entry.name,content)||
+          checkpointIssue(checkpoint,manifest,quality,entry.name,content);
         if(phaseIssue)issues.push(phaseIssue);
       }
       const issue=choices&&alignmentFileIssue(body);
@@ -644,6 +708,7 @@ export function installPreflight({cwd,name,event,task,repos=[],input,readSet}){
   options.codeReview=input.codeReview===1;
   options.choices=restartChoices(input);
   options.quality=qualityRules(input);
+  options.checkpoint=checkpointKind(input);
   options.verify=verifyText(input);
   if(readSet)options.inputs=readSet.index.map(row=>row.event);
   if(input.handoff&&((input.config?.key===51&&input.review?.mode==='revise')||
