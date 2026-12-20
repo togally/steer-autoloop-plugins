@@ -144,6 +144,55 @@ test('后端返工须有后续复审和有效界面仓，离线自测不能改�
   assert.deepEqual((await readdir(cwd)).sort(),['.steer-ui.html','code']);
 });
 
+test('代码初审和有父事件的正式复审只读核对界面组件，答疑、重放及无界面仓时不提供工具',async t=>{
+  const {scope,job,start,page,request,cwd,baseDir}=await fixture(t);
+  const web=scope.repos[0],manifest=join(web.dir,'package.json'),source=join(web.dir,'Button.vue');
+  const component='<template><button>原件</button></template>',meta='{"name":"web"}';
+  const review={mode:'verify',parent:'123'};
+  delete scope.input.codeDelivery;
+  Object.assign(scope.input,{config:{key:32,stepType:'rd.review'},codeReview:1});
+  scope.verification={plan:{kind:'java'}};
+  await writeFile(source,component);
+  const denied=async(patch={},repos=scope.repos)=>{
+    assert.equal(await prepareUi({...scope,repos,input:{...scope.input,...patch}},job),undefined);
+  };
+  await denied();
+  await denied({review});
+  const outside=join(baseDir,'package.json');
+  await writeFile(outside,meta);
+  await symlink(outside,manifest);
+  await denied({review});
+  await unlink(manifest);
+  await writeFile(manifest,meta);
+  await denied({},[{...web,kind:'docs'}]);
+  await denied({review},[{...web,prefix:'code/example/other'}]);
+  for(const patch of [{codeReview:undefined},{codeReview:'1'},{codeDelivery:1},{returnToReview:0},
+    {config:{key:32,stepType:'rd.develop'}},{config:{key:24,stepType:'rd.review'}},
+    {branchPolicy:{skill:'@role/steer-branch-integration'}},{inquiry:true},{review:{...review,userInquiry:true}},
+    {review:{...review,mode:'ask'}},{review,rerunOf:'123'},{review,authorization:{}},{readOnly:true}])
+    await denied(patch);
+  for(const parent of [undefined,123,'','0','01','-1','1.2',' 1','1x'])await denied({review:{...review,parent}});
+  assert.equal(job.rule.prompt,'');
+  assert.deepEqual(await readdir(cwd),['code']);
+  for(const pass of [1,2]){
+    if(pass===2)scope.input.review=review;
+    job.rule.prompt='';
+    const before=structuredClone(scope);
+    const handle=await start();
+    assert.match(job.rule.prompt,/代码审查.*只读/);
+    await writeFile(page,example);
+    assert.match(await request(pass),/离线自测通过/);
+    await handle.close();
+    await unlink(page);
+    assert.deepEqual(scope,before);
+    assert.deepEqual(await readdir(cwd),['code']);
+    assert.deepEqual((await readdir(web.dir)).sort(),['Button.vue','package.json']);
+    assert.equal(await readFile(source,'utf8'),component);
+    assert.equal(await readFile(manifest,'utf8'),meta);
+  }
+  assert.deepEqual(calls.map(call=>call.html),[example,example]);
+});
+
 test('仅把单文件和经校验的操作传给隔离浏览器，结果不写入正式检查',async t=>{
   const {scope,job,page,start,invoke,cwd}=await fixture(t);
   scope.verification={plan:{kind:'java'}};

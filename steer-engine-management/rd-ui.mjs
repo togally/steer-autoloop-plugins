@@ -79,16 +79,27 @@ async function hasWebProject({repos,cwd}){
   return false;
 }
 
+// 只接受正式审查或有父事件的复审，不给答疑、重放或交付类任务额外能力。
+function codeInspection(i){
+  const c=i.config,r=i.review;
+  return i.codeReview===1&&c.key===32&&(c.stepType||c.type)==='rd.review'&&
+    i.branchPolicy?.skill==='@role/steer-branch-management'&&i.codeDelivery==null&&
+    i.returnToReview==null&&!i.inquiry&&(r==null||r.mode==='verify'&&!r.userInquiry&&
+      typeof r.parent==='string'&&/^[1-9]\d{0,18}$/.test(r.parent));
+}
+
 function allowed(scope,job){
   const i=scope?.input,c=i?.config;
   if(!scope?.draftWorker||!i?.handoff||i.githubDelivery!==true||i.authorizedAction!==false||
     i.documentationDelivery!=null||i.quality?.documentScope||
-    i.authorization||i.kickoff||i.analysis||i.migration||i.alignment||i.deliveryOnly||i.codeReview||
-    i.readOnly||i.rerunOf||i.repair||i.review||scope.inquiry||!c||typeof job?.rule?.prompt!=='string'||
+    i.authorization||i.kickoff||i.analysis||i.migration||i.alignment||i.deliveryOnly||
+    i.readOnly||i.rerunOf||i.repair||scope.inquiry||!c||typeof job?.rule?.prompt!=='string'||
     !['edit','full'].includes(job.agent?.access))return false;
   const type=c.stepType||c.type;
   const develop=type==='rd.develop'&&(c.key===24||backendRework(i))&&i.codeDelivery===1&&i.branchPolicy?.skill==='@role/steer-branch-management';
-  if(!develop&&!verificationStep(i))return false;
+  if(i.codeReview!=null||i.review!=null){
+    if(!codeInspection(i))return false;
+  }else if(!develop&&!verificationStep(i))return false;
   const {task,cwd,baseDir}=scope;
   return task===i.task&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(task)&&
     /^round-[A-Za-z0-9]{6}$/.test(basename(dirname(cwd)))&&
@@ -131,7 +142,7 @@ export async function prepareUi(scope,job,{signal}={}){
     if(signal?.aborted||!allowed(scope,job))return;
     root=await lstat(scope.cwd);
     if(!root.isDirectory()||await realpath(scope.cwd)!==scope.cwd)return;
-    if(backendRework(scope.input)&&!await hasWebProject(scope))return;
+    if((backendRework(scope.input)||codeInspection(scope.input))&&!await hasWebProject(scope))return;
   }catch{return;}
   const {cwd}=scope;
   const token='.steer-ui-'+randomBytes(12).toString('hex');
@@ -214,6 +225,11 @@ export async function prepareUi(scope,job,{signal}={}){
       '由节点隔离浏览器检查 1280×800 和 375×667，每轮最多 '+maxRuns+' 次。先核实构建成功，再合并路径自测，至少留两次给最终版。耗时和渲染次数须用页面内的明确断言核对，工具只返回断言结果。仅作离线排错，不能证明源码一致、真实联调或替代正式检查。不要交付该文件和工具。';
     if(backendRework(scope.input))job.rule.prompt+='\n后端复审涉及界面时，只读使用本轮前端组件，临时回放文件放在工作区根，不改前端仓库。'+
       '用隔离测试核对服务序列化结果，再离线回放。若只能使用相同字段和值的合成样本，须分别注明两段证据和差异，不得声称直连服务。';
+    if(backendRework(scope.input)||codeInspection(scope.input))job.rule.prompt+=
+      '跨端验证优先复用由服务测试逐字段核对序列化结果的固定样本，界面读取同一份样本。未覆盖字段和动态值单列，不能把手填提示当作服务回包。';
+    if(codeInspection(scope.input))job.rule.prompt+='\n代码审查只读核对本轮检出原件，临时回放只用工作区根目录，禁止修改仓库。'+
+      '已有确凿代码缺陷时，将本次评审按已完成交回，逐项填写 gate.blockers、对应 ownerKeys、复现依据和修复后应补的验证，不能判通过。'+
+      '其他尚未实测的路径如实列作待复验，不因这些路径缺工具而搁置已确认的缺陷。确实无法作出评审判断时才报 blocked。';
     signal?.addEventListener('abort',close,{once:true});
     expiry=setTimeout(close,4*60*60*1000);
     expiry.unref();
