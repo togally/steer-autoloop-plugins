@@ -1,7 +1,7 @@
 // 仅供开发现场排错。页面由任务生成，离线结果永不进入正式验收。独立实测复读不接受页面输入。
 import {randomBytes} from 'node:crypto';
 import {constants} from 'node:fs';
-import {lstat,open,realpath,unlink} from 'node:fs/promises';
+import {link,lstat,open,realpath,unlink} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {checkBrowser,maxHtml} from './rd-browser.mjs';
 import {routes,usage} from './rd-interactions.mjs';
@@ -123,11 +123,19 @@ export async function prepareUi(scope,job,{signal}={}){
   }
   async function create(path,text){
     if(!await validRoot())throw Error();
-    const file=await open(path,'wx',0o400);
+    // 先在本轮私有目录写完，再一次性公开结果。link 和 wx 一样拒绝覆盖已有文件或符号链接。
+    const temp=join(dirname(cwd),'.ui-'+randomBytes(16).toString('hex'));
+    const file=await open(temp,'wx',0o400);
     try{
-      created.set(path,await file.stat());
       await file.writeFile(text);
-    }finally{await file.close();}
+      const stat=await file.stat();
+      if(!await validRoot()||!same(stat,await lstat(temp)))throw Error();
+      await link(temp,path);
+      created.set(path,stat);
+    }finally{
+      await file.close();
+      await unlink(temp);
+    }
   }
   async function handle(){
     if(!await validRoot())return;

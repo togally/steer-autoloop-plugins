@@ -60,7 +60,7 @@ export function checkedPins(home,branchTask){
   return pins;
 }
 
-function checkPriorPins(scope,items){
+export function checkPriorPins(scope,items){
   const seen=new Map();
   for(const [n,c] of items.entries()){
     if(!c)continue;
@@ -70,6 +70,7 @@ function checkPriorPins(scope,items){
         pin.task!==(c.branchTask===scope.task?undefined:scope.task)||pin.branchTask!==undefined||
         typeof pin.head!=='string'||!oid.test(pin.head))throw new DeliveryError('续用分支与原任务或仓库不符');
   }
+  return seen;
 }
 
 // 不读取业务目录的 Git 配置，不接受替换 URL、子模块、hooks 或交互式密码。
@@ -505,12 +506,14 @@ async function publishChecked(scope,signal,developer){
       try{
         await pushWithReadback(r,repo=>remote(repo,migrationChecks.get(repo)),async repo=>{
           // 无改动、仅回读的仓库不轮询，普通写入和网络重试都必须重新核对。
+          let proposal;
           if(continued.has(repo)){
             const {checkContinuation}=await import('./branch-proposal.mjs');
-            await checkContinuation(repo);
+            proposal=await checkContinuation(repo);
           }
-          await scope.checkActive?.();
-          await checkPermit(scope,repo);
+          if(!proposal)await scope.checkActive?.();
+          await checkPermit(scope,repo,proposal);
+          if(proposal)await scope.checkActive?.();
           signal?.throwIfAborted();
           const lease=continued.has(repo)?['--force-with-lease='+repo.ref+':'+repo.remote]:[];
           await git(repo,'push','--no-follow-tags',...lease,repo.url,repo.after+':'+repo.ref);

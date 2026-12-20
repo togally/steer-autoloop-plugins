@@ -56,6 +56,17 @@ export async function publishPacket(client, topic, message, expiry) {
   await client.publishAsync(topic,json,{qos:1,retain:false,properties:{messageExpiryInterval:expiry}});
 }
 
+// 仅记录实际完成 MQTT 发送的提审结果。日志不包含仓库、分支、人员、正文或认证资料。
+export async function sendBranchReceipt(client,topic,result,log){
+  if(!result)return;
+  await publishPacket(client,topic,result,60);
+  if(!['PROPOSE','INSPECT'].includes(result.op)||!ENGINE_ID.test(result.event)||
+      !Array.isArray(result.results)||result.results.length>32)return;
+  const states=result.results.map(row=>['OPEN','DRAFT','MERGED','UNCHANGED','MOVED','ERROR','MISSING',
+    'CLOSED','CONFLICT','NO_DEVELOP'].includes(row?.state)?row.state:'UNKNOWN');
+  log('研发提审回执已发送 event='+result.event+' '+states.join(','));
+}
+
 export function requestClient(connection, topics, {signal,cleanup,discussion,log = () => {}} = {}) {
   const client = mqttClient(connection);
   let ready = false;
@@ -94,8 +105,8 @@ export function requestClient(connection, topics, {signal,cleanup,discussion,log
     if (topic !== topics.down) return;
     const message = decoded(packet,bytes);
     if(message?.type==='BRANCH_CLEANUP' && cleanup){
-      cleanup(message).then(result=>result && publishPacket(client,topics.up,result,60))
-        .catch(()=>log('分支清理回执未送达'));
+      cleanup(message).then(result=>sendBranchReceipt(client,topics.up,result,log))
+        .catch(()=>log('分支操作回执未送达'));
       return;
     }
     if (message) pending.get(message.requestId)?.finish(message);
