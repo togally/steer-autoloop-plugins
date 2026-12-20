@@ -253,11 +253,12 @@ export function qualityRules(input){
       (input.config?.stepType||input.config?.type)!=='rd.verify'||![10,11,12,14,22,23].includes(input.config.key)||
       qa.some(t=>!Number.isSafeInteger(t?.step)||t.step<0||t.step>=input.step||!text(t.name))||
       new Set(qa.map(t=>t.step)).size!==qa.length))throw Error('测试返工目标不属于本轮允许的上游步骤');
-  // 原排期和独立复测分开计数。复测只认平台从已提交缺陷回执保留的编号。
+  // 第三个复测编号占用一份常规容量，独立名额仍只有两个。
   const extra=Array.isArray(q.due)?q.due.filter(d=>d?.repairRetest===true).length:0;
-  const capacity=8+extra;
+  const capacity=8+Math.min(2,extra);
   const recheck=frontendRecheckAllowed(input);
-  if(extra>2||extra&&!recheck&&((input.config?.stepType||input.config?.type)!=='rd.verify'||
+  const distinct=q.newDefectOnly===true,extended=q.extendedRetest===true;
+  if(extra>(extended?3:2)||extra&&!recheck&&((input.config?.stepType||input.config?.type)!=='rd.verify'||
       ![10,11,12,14,22,23].includes(input.config?.key)||q.kind!=='general'))
     throw Error('独立复测清单只能跟随原测试步骤');
   const design=q.design===true;
@@ -291,6 +292,17 @@ export function qualityRules(input){
         q.kind&&d.kind!=='general'&&d.kind!==q.kind)||
       new Set(q.due.map(d=>d.id)).size!==q.due.length)
     throw Error('本轮问题清单、步骤或交接范围不匹配，请核对派单');
+  // 本轮是否有新额度由平台核对原驳回和前两次修复提交。节点只接受互斥的测试派单，不从清单申请权限。
+  if(q.newDefectOnly!==undefined||q.extendedRetest!==undefined){
+    const titles=q.due.filter(d=>d.repairRetest).map(d=>checkTitle(d.title));
+    if(q.newDefectOnly!==undefined&&!distinct||q.extendedRetest!==undefined&&!extended||distinct===extended||
+        input.mode!=='auto'||input.config?.ask!==false||input.authorizedAction!==false||
+        !Number.isSafeInteger(input.step)||!Array.isArray(input.branchPolicy?.heads)||!input.branchPolicy.heads.length||
+        input.readOnly||input.review||input.repair||input.rerunOf||input.returnToReview!=null||input.codeDelivery!=null||
+        input.documentationDelivery!=null||input.branchPolicy.autoReconcile||input.mergeRepair||recheck||
+        new Set(titles).size!==extra||distinct&&(!qa||extra!==2||q.due.length!==2)||extended&&(qa||extra!==3))
+      throw Error('新增缺陷返工仅限原自动测试的两个不同复测项，第三项复测须保留三个原编号且不再退回');
+  }
   // 不向沙箱预检复制项目文字。相同标题只能提示重复交接，不能据此合并或关闭两项测试。
   const reserved=(design||development)&&Array.isArray(q.scheduled)?q.scheduled
     .filter(t=>t?.live===true&&Number.isSafeInteger(t.step)&&t.step>input.step&&text(t.title))
@@ -306,9 +318,12 @@ export function qualityRules(input){
   const localKeys=local?.map(t=>titleDigest(t.title));
   const pairKeys=paired.map(d=>[d.id,titleDigest(d.title),titleDigest(d.pairedCheck.title)]);
   return {kind:q.kind,...(recheck&&{frontendRecheck:true}),...(clientScope&&{clientScope:true}),
+    ...(distinct&&{newDefectOnly:true}),...(extended&&{extendedRetest:true}),
     ...(localKeys&&{localKeys}),...(paired.length&&{pairKeys}),...(reserved.length&&{reserved}),...(qa&&{repairTargets:qa.map(t=>t.step)}),...(design&&{design}),...(development&&{development}),
     targets:q.targets.map(({step,kind,remaining=8,integration})=>({step,kind,remaining,...(integration&&{integration})})),
-    due:q.due.map(({id,kind,title,canSplit,canTransfer,live,repairRetest})=>({id,kind,...((recheck||clientScope)&&{titleHash:titleDigest(title)}),
+    due:q.due.map(({id,kind,title,canSplit,canTransfer,live,repairRetest})=>({id,kind,
+      ...((recheck||clientScope||repairRetest&&(distinct||extended))&&{titleHash:titleDigest(title)}),
+      ...(distinct&&{normalizedTitleHash:checkTitle(title)}),
       ...(repairRetest&&{repairRetest}),...(canSplit&&{canSplit}),
       ...(canTransfer&&{canTransfer}),...(live&&{live})}))};
 }
@@ -369,12 +384,17 @@ export function qualityIssue(manifest,rules,reference){
   if(explicitBlock(manifest)&&!Object.hasOwn(manifest,'quality'))return;
   const fields=(o,keys)=>o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).every(k=>keys.includes(k));
   const extra=rules.due.filter(d=>d.repairRetest).length;
+  if(rules.extendedRetest&&q?.repairStep!==undefined)
+    return '本轮三项复测不能再次退回开发，请移除 repairStep，未通过的按原编号和原标题报 OPEN、blocked';
   const additional=q?.repairStep!==undefined&&q?.items?.[0]?.id===undefined;
-  const capacity=8+extra+(additional?1:0);
+  const capacity=8+(rules.extendedRetest?2:extra)+(additional&&!rules.newDefectOnly?1:0);
   if(capacity>10||!fields(q,['version','items','repairStep'])||q.version!==1||!Array.isArray(q.items)||q.items.length>capacity)
-    return '请在清单顶层填 quality，version 为 1，items 最多 8 项，无问题填空数组';
+    return '请在清单顶层填 quality，version 为 1，items 最多 '+Math.min(capacity,10)+' 项，无问题填空数组';
   if(Object.hasOwn(q,'repairStep')){
     const defect=q.items[0];
+    if(rules.newDefectOnly&&(q.items.length!==1||typeof defect?.title!=='string'||Object.hasOwn(defect,'id')||
+        rules.due.some(d=>d.normalizedTitleHash===checkTitle(defect.title))))
+      return '仅可退回一个全新独立缺陷，不填 id。旧问题仍未通过请沿用原编号报 OPEN、blocked，不填 repairStep';
     if(outcome!=='blocked'||!rules.repairTargets?.includes(q.repairStep)||defect?.status!=='OPEN'||
         defect.kind!=='general'||rules.due.some(d=>d.id===defect.id&&d.live)||
         typeof defect.suggestion!=='string'||defect.suggestion.trim().length<8||
@@ -396,6 +416,8 @@ export function qualityIssue(manifest,rules,reference){
     const designed=row.status==='DESIGNED';
     const implemented=row.status==='IMPLEMENTED';
     const assigned=rules.due.find(d=>d.id===row.id);
+    if((rules.newDefectOnly||rules.extendedRetest)&&assigned?.repairRetest&&assigned.titleHash!==titleDigest(row.title))
+      return label+'请沿用原复测编号及原标题，不得调换或修改原问题';
     const closing=resolved&&!!assigned?.live;
     if(designed&&(!rules.design||row.kind!=='general'||assigned&&!assigned.canSplit))
       return label+'只有允许分开验证的技术设计问题才可用 DESIGNED';
@@ -459,7 +481,7 @@ export function qualityIssue(manifest,rules,reference){
       return label+'受阻只列 OPEN，等待本人决定只列 DECISION，均不可结案或延期';
   }
   if(outcome==='completed'&&pending.size)return '请逐项答复本轮 due，不能漏报或重复延期';
-  if(pending.size+q.items.length>capacity)return '本轮已有和新增问题合计最多 8 条，请合并同类项';
+  if(pending.size+q.items.length>capacity)return '本轮已有和新增问题合计最多 '+capacity+' 条，请合并同类项';
   if(q.items.length||rules.due.length){
     let body;
     try{body=JSON.parse(manifest.evidence);}catch{/* 普通核验依据可以是文本 */}
