@@ -66,8 +66,9 @@ async function changes(run,from,to,left,right){
     requireMatch(pieces.length<maxHunks&&a>=old&&b>=next&&a-old===b-next&&
       part(left.lines,old,a)===part(right.lines,next,b)&&removed+added>0);
     old=a+removed;next=b+added;count+=removed+added;
-    requireMatch(count<=512&&[left.states[a],left.states[old],right.states[b],right.states[next]].every(s=>s==='code'));
-    pieces.push({a,old,removed,added,minus:part(left.lines,a,old),plus:part(right.lines,b,next)});
+    requireMatch(count<=512);
+    const code=[left.states[a],left.states[old],right.states[b],right.states[next]].every(s=>s==='code');
+    pieces.push({a,old,b,next,code,removed,added,minus:part(left.lines,a,old),plus:part(right.lines,b,next)});
   }
   requireMatch(pieces.length&&left.lines.length-old===right.lines.length-next&&
     part(left.lines,old)===part(right.lines,next));
@@ -82,17 +83,37 @@ function context(file,hunk){
   return {key,original:part(file.lines,start,end)};
 }
 
+// 仅当两个分支和候选在同一个祖先区间作出完全相同的增删或替换，才从待应用改动中扣除。
+// 两侧都要有唯一的完整上下文。原文、状态、空白均逐字比较，不在文本块内做缩进推断。
+function sharedReplacement(h,ancestor,versions) {
+  const old=context(ancestor,h);
+  return versions.every(([file,pieces])=>{
+    const match=pieces.find(v=>v.a===h.a&&v.old===h.old&&v.added===h.added&&v.minus===h.minus&&v.plus===h.plus);
+    if(!match)return false;
+    const after=context(file,{a:match.b,old:match.next});
+    const lines=ancestor.lines;
+    const expected=[...lines.slice(h.a-3,h.a),...file.lines.slice(match.b,match.next),...lines.slice(h.old,h.old+3)].join('\n');
+    return after.original===expected&&old.original!==expected&&
+      ancestor.states[h.a]===file.states[match.b]&&ancestor.states[h.old]===file.states[match.next];
+  });
+}
+
 async function verifyFile(run,ids){
   const files=[];
   for(const id of ids)files.push(await readSource(run,id));
   const [ancestor,task,base,candidate]=files;
-  const main=await changes(run,ids[0],ids[2],ancestor,base);
+  let main=await changes(run,ids[0],ids[2],ancestor,base);
   const applied=await changes(run,ids[1],ids[3],task,candidate);
+  if(main.length>applied.length){
+    const versions=[[base,main],[task,await changes(run,ids[0],ids[1],ancestor,task)],
+      [candidate,await changes(run,ids[0],ids[3],ancestor,candidate)]];
+    main=main.filter(h=>!sharedReplacement(h,ancestor,versions));
+  }
   requireMatch(main.length===applied.length);
   let indent=false;
   for(const [n,h] of main.entries()){
     const actual=applied[n];
-    requireMatch(h.removed===actual.removed&&h.added===actual.added&&h.minus===actual.minus&&h.plus===actual.plus);
+    requireMatch(h.code&&actual.code&&h.removed===actual.removed&&h.added===actual.added&&h.minus===actual.minus&&h.plus===actual.plus);
     const left=context(ancestor,h),right=context(task,actual);
     requireMatch(left.key===right.key);
     if(left.original!==right.original)indent=true;
