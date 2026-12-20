@@ -217,7 +217,32 @@ export function implementationIssue(manifest,repos,correction,documentation=fals
 }
 
 // 交接去向由平台冻结。预检工具只需候选下标、类型和本轮待核对的编号，不含上游正文或操作权限。
+// 原文档申请误派到客户端时，平台可要求原岗再查一次。只绑定一条旧问题，不豁免其他待办或指定返工。
+function clientScopeCheck(input){
+  const a=input.clientScopeReview;
+  if(a===undefined)return false;
+  const q=input.quality,policy=input.branchPolicy,c=input.config,pr=input.pullRequestReviews;
+  const issue=q?.due?.[0],doc=pr?.items?.[0];
+  const event=v=>typeof v==='string'&&/^[1-9][0-9]{0,18}$/.test(v);
+  if(a?.version!==1||input.scopeCheckVersion!==1||!event(a.event)||policy?.sourceEvent!==a.event||
+      policy.skill!=='@role/steer-branch-management'||!event(pr?.event)||BigInt(pr.event)>=BigInt(a.event)||
+      pr.version!==1||!Array.isArray(pr.items)||pr.items.length!==1||!Number.isSafeInteger(doc?.index)||
+      doc.base!=='develop'||input.repositories?.[doc.index]?.kind!=='docs'||input.repositories[doc.index].branch!=='develop'||
+      !Array.isArray(policy.heads)||!Array.isArray(input.repositories)||policy.heads.length!==input.repositories.length||
+      !policy.heads.every(pair=>Array.isArray(pair)&&pair.length===2&&pair[0]===pair[1]&&/^[0-9a-f]{40}$/.test(pair[0]))||
+      input.mode!=='auto'||!Number.isSafeInteger(input.attempt)||input.attempt<2||input.feedback!==''||
+      c?.key!==9||c.ask!==false||(c.stepType||c.type)!=='rd.develop'||input.codeDelivery!==1||
+      input.githubDelivery!==true||input.authorizedAction!==false||input.retryStep!=null||input.readOnly||
+      input.frontendRecheck||input.handoff?.resumeFrom||input.workDraft?.resumeFrom||!input.workDraft||
+      q?.development!==true||q.kind!=='general'||q.pairedChecks||!Array.isArray(q.due)||q.due.length!==1||
+      !issue||issue.kind!=='general'||issue.id!==a.id||issue.repairRetest||issue.live||issue.implementation||
+      issue.canTransfer||issue.canSplit||issue.pairedCheck||issue.scheduled||issue.scheduledOptions||issue.scheduledReview)
+    throw Error('客户端范围复核必须绑定原文档申请、未变动的受阻提交和同一条待核对记录');
+  return true;
+}
+
 export function qualityRules(input){
+  const clientScope=clientScopeCheck(input);
   const q=input.quality;
   if(q==null)return;
   const text=v=>typeof v==='string'&&v.trim();
@@ -280,10 +305,10 @@ export function qualityRules(input){
         d.pairedCheck.step!==input.step||!text(d.pairedCheck.title)))throw Error('本轮关联核验与测试岗位不一致');
   const localKeys=local?.map(t=>titleDigest(t.title));
   const pairKeys=paired.map(d=>[d.id,titleDigest(d.title),titleDigest(d.pairedCheck.title)]);
-  return {kind:q.kind,...(recheck&&{frontendRecheck:true}),
+  return {kind:q.kind,...(recheck&&{frontendRecheck:true}),...(clientScope&&{clientScope:true}),
     ...(localKeys&&{localKeys}),...(paired.length&&{pairKeys}),...(reserved.length&&{reserved}),...(qa&&{repairTargets:qa.map(t=>t.step)}),...(design&&{design}),...(development&&{development}),
     targets:q.targets.map(({step,kind,remaining=8,integration})=>({step,kind,remaining,...(integration&&{integration})})),
-    due:q.due.map(({id,kind,title,canSplit,canTransfer,live,repairRetest})=>({id,kind,...(recheck&&{titleHash:titleDigest(title)}),
+    due:q.due.map(({id,kind,title,canSplit,canTransfer,live,repairRetest})=>({id,kind,...((recheck||clientScope)&&{titleHash:titleDigest(title)}),
       ...(repairRetest&&{repairRetest}),...(canSplit&&{canSplit}),
       ...(canTransfer&&{canTransfer}),...(live&&{live})}))};
 }
@@ -415,7 +440,14 @@ export function qualityIssue(manifest,rules,reference){
       if(failedRecheck(body.detail)||q.items.some(row=>failedRecheck(row.evidence)))
         return '本轮仍有失败或未验项目，请修复复测或如实报告受阻';
     }
-    if(body?.implementation==='notApplicable')return '有待办或交接问题时不能声明本岗位不涉及';
+    if(body?.implementation==='notApplicable'){
+      if(!rules.clientScope)return '有待办或交接问题时不能声明本岗位不涉及';
+      const row=q.items[0];
+      if(outcome!=='completed'||q.items.length!==1||row.id!==rules.due[0].id||row.status!=='RESOLVED'||
+          row.kind!=='general'||titleDigest(row.title)!==rules.due[0].titleHash||row.evidence.trim().length<8||
+          typeof body.detail!=='string'||!body.detail.includes(row.id)||!body.detail.includes(row.evidence))
+        return '客户端范围复核须按唯一原编号和标题填写 RESOLVED，在 detail 中写入原编号和实际核验依据原文（至少 8 字）';
+    }
   }
   const note=JSON.stringify({evidence:reference||manifest.evidence,quality:q});
   if(tooLarge(note))return '核验依据和问题记录过长，请压缩文字，保留交接和文件索引空间';
@@ -424,6 +456,14 @@ export function qualityIssue(manifest,rules,reference){
 // 对照本轮首份已验摘要的文本。模型声明本身不能替代有据可查的实测记录。
 export function phaseFileIssue(manifest,rules,name,content){
   if(!rules||!manifest.quality)return;
+  if(manifest.outcome==='completed'&&rules.clientScope){
+    let body;
+    try{body=JSON.parse(manifest.evidence);}catch{return '请用 JSON 记录本轮客户端范围核验依据';}
+    const row=manifest.quality.items?.[0];
+    if(body?.implementation==='notApplicable'&&(!row||!content?.includes(row.id)||!content.includes(row.evidence)||
+        content.includes('\0')||content.includes('\ufffd')))
+      return '客户端范围复核须将原编号和本轮 evidence 原文写入首份附件';
+  }
   if(manifest.outcome==='completed'&&rules.frontendRecheck){
     let body;
     try{body=JSON.parse(manifest.evidence);}catch{/* 开发证据由 implementationIssue 报错 */}
