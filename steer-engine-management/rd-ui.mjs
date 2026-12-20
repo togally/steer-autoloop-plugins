@@ -1,4 +1,4 @@
-// 仅供开发现场排错。单文件由任务生成，不能证明其对应某次提交，结果永不进入正式验收。
+// 仅供开发现场排错。页面由任务生成，离线结果永不进入正式验收。独立实测复读不接受页面输入。
 import {randomBytes} from 'node:crypto';
 import {constants} from 'node:fs';
 import {lstat,open,realpath,unlink} from 'node:fs/promises';
@@ -6,6 +6,7 @@ import {basename,dirname,join} from 'node:path';
 import {checkBrowser,maxHtml} from './rd-browser.mjs';
 import {routes,usage} from './rd-interactions.mjs';
 import {verificationStep} from './rd-frontend.mjs';
+import {fieldUpdate,fieldInstructions} from './rd-field-proof.mjs';
 
 const page='.steer-ui.html',tool='.steer-ui.sh',maxRequest=65536,maxRuns=16;
 const invalid='请核对工作区根的 .steer-ui.html，须为非空、无链接的 UTF-8 单文件，最多 12 MiB。';
@@ -13,16 +14,22 @@ const help='用法 sh .steer-ui.sh --steps Tab "focus:查看" Enter "text:详情
   usage.split('\n').slice(1,8).join('\n');
 
 // 与正式检查分开。调用者只能给出按键和断言，不能传文件、脚本、URL、浏览器参数或执行器。
-function requestScript(token){
+function requestScript(token,field){
   return `#!/bin/sh
 set -eu
 if [ "$#" = 1 ] && [ "$1" = --help ]; then
 cat <<'STEER_HELP'
-${help}
+${help}${field?'\n--field 单独复读本版独立实测回执，不执行浏览器操作。':''}
 STEER_HELP
 exit 0
 fi
-test "$#" -ge 2 && test "$#" -le 105 && test "$1" = --steps || { echo '请用 --help 核对参数。'; exit 2; }
+if [ "$#" -ge 2 ] && [ "$#" -le 105 ] && [ "$1" = --steps ]; then
+  mode=steps
+${field?'elif [ "$#" = 1 ] && [ "$1" = --field ]; then mode=field':''}
+else
+  echo '请用 --help 核对参数。'
+  exit 2
+fi
 for arg do
   case "$arg" in *'
 '*) echo '每个参数限一行。'; exit 2;; esac
@@ -42,7 +49,11 @@ while [ ! -s "$key.out" ]; do
 done
 test ! -L "$key.out" && test -f "$key.out" || exit 1
 cat "$key.out"
-grep -q '^离线自测通过 ' "$key.out"
+if [ "$mode" = field ]; then
+  grep -q '^独立实测回执' "$key.out"
+else
+  grep -q '^离线自测通过 ' "$key.out"
+fi
 `;
 }
 
@@ -105,7 +116,8 @@ export async function prepareUi(scope,job,{signal}={}){
   const request=join(cwd,token+'.ask');
   const session=new AbortController();
   const created=new Map();
-  let timer,expiry,pending,closing,count=0;
+  const field=!!fieldInstructions(scope);
+  let timer,expiry,pending,closing,count=0,reads=0,rejected=0;
   async function validRoot(){
     return same(root,await lstat(cwd))&&await realpath(cwd)===cwd;
   }
@@ -126,12 +138,26 @@ export async function prepareUi(scope,job,{signal}={}){
     await unlink(request);
     const [id,...args]=raw.split('\n');
     if(!/^[1-9]\d{0,9}$/.test(id))return;
+    // 同一只读通道单独取回宿主核验过的观察，不接受路径、参数或自报结果。
+    if(field&&args.length===2&&args[0]==='--field'&&args[1]===''){
+      if(++reads>2)rejected++;
+      const note=reads<=2?await fieldUpdate(scope,session.signal,true):'本轮复读次数已用完。';
+      if(!session.signal.aborted)await create(join(cwd,token+'.'+id+'.out'),note);
+      return;
+    }
+    if(count>=maxRuns){
+      rejected++;
+      await create(join(cwd,token+'.'+id+'.out'),'离线自测次数已用完。\n');
+      return;
+    }
     count++;
     const result=await inspect(cwd,args,session.signal).catch(()=>null);
     if(session.signal.aborted)return;
+    const update=result?.ok&&field?await fieldUpdate(scope,session.signal):'';
+    if(session.signal.aborted)return;
     const prefix=result?.ok?'离线自测通过 ':'离线自测未通过 ';
     const note=typeof result==='string'?result:result?.summary||'未能完成隔离浏览器检查。';
-    await create(join(cwd,token+'.'+id+'.out'),prefix+note.slice(0,300)+'\n本轮剩余 '+(maxRuns-count)+' 次。仅限合成页面，不能证明真实联调或正式验收。\n');
+    await create(join(cwd,token+'.'+id+'.out'),prefix+note.slice(0,300)+'\n本轮剩余 '+(maxRuns-count)+' 次。仅限合成页面，不能证明真实联调或正式验收。\n'+update);
   }
   function close(){
     if(closing)return closing;
@@ -150,7 +176,7 @@ export async function prepareUi(scope,job,{signal}={}){
     return closing;
   }
   try{
-    await create(join(cwd,tool),requestScript(token));
+    await create(join(cwd,tool),requestScript(token,field));
     if(signal?.aborted){await close();return;}
     job.rule.prompt+='\n可选离线界面自测。仅在沙箱副本内从实际组件、合成数据和模拟宿主打包，内联全部 JS、CSS 和图标，'+
       '生成工作区根 .steer-ui.html（最多 12 MiB）。不访问网络、账号、存储或本机服务。不要启动浏览器。'+
@@ -163,7 +189,9 @@ export async function prepareUi(scope,job,{signal}={}){
       if(pending||session.signal.aborted)return;
       pending=handle().catch(()=>{}).finally(()=>{
         pending=undefined;
-        if(count>=maxRuns&&!session.signal.aborted){
+        // 两种预算彼此独立。用尽一项后只允许少量误调，防止不断创建响应文件。
+        const exhausted=count>=maxRuns&&(!field||reads>=2);
+        if((exhausted||rejected>=4)&&!session.signal.aborted){
           // 给最后一次调用留出取回结果的时间，此后不得再启动浏览器。
           clearInterval(timer);
           clearTimeout(expiry);

@@ -10,6 +10,7 @@ import {migrationGuide} from './rd-migrations.mjs';
 import {usage,routes} from './rd-interactions.mjs';
 import {checkBrowser,probeBrowser,maxHtml} from './rd-browser.mjs';
 import {verificationStep} from './rd-frontend.mjs';
+import {fieldUpdate} from './rd-field-proof.mjs';
 import {checkJava,javaCheckSeconds,probeJava,sourceDigest,withJavaSlot} from './rd-java.mjs';
 import {DeliveryError,git} from './development-github.mjs';
 import {prototypeRequired,htmlRequired,qualityRules,frontendRecheckAllowed} from './development-preflight.mjs';
@@ -345,7 +346,9 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
         failures.set(name,{summary:'未取得完整实测结果。',missing:true});
       last=await run(name,path).catch(()=>fail(invalid));
       if(lifetime.aborted)return;
-      await writeFile(join(scope.cwd,token+'.'+id+'.out'),(last.ok?'通过 ':last.code==='BUSY'?'未执行 ':'未通过 ')+message(last)+'\n',
+      const update=plan.verify&&last.ok?await fieldUpdate(scope,lifetime):'';
+      if(lifetime.aborted)return;
+      await writeFile(join(scope.cwd,token+'.'+id+'.out'),(last.ok?'通过 ':last.code==='BUSY'?'未执行 ':'未通过 ')+message(last)+'\n'+update,
         {flag:'wx',mode:0o400});
     }catch{/* 不信任沙箱回传的文件，输出失败不放宽交付检查。 */}
     finally{inFlight=false;}
