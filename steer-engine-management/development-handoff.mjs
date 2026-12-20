@@ -3,6 +3,7 @@ import {resolutionIssue,canReportBlock,explicitBlock,missingSummary} from './dev
 import {renameSync,readFileSync,writeFileSync,realpathSync,lstatSync,mkdtempSync,mkdirSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {join,relative} from 'node:path';
+import {reviewGuide} from './rd-review-input.mjs';
 import {digest,pack,unpack} from './development-bundle.mjs';
 import {DeliveryError,changedFiles} from './development-github.mjs';
 
@@ -73,7 +74,7 @@ export function localDraft(doc,input){
     output:JSON.stringify({files:unpack(data.bundle),summary:'原节点未验收草稿，先核对基线和剩余事项'})});
 }
 
-export function prepareHandoff(scope,job,inputs){
+export function prepareHandoff(scope,job,inputs,pullRequestReviews){
   const {input,cwd,event,doc}=scope;
   if(!input.handoff)return;
   if(input.handoff.resumeFrom&&!inputs.some(group=>group.draft)){
@@ -100,10 +101,11 @@ export function prepareHandoff(scope,job,inputs){
       evidence:group.evidence,resolution:group.resolution,files:entries});
   }
   const manifest=join(dir,'index.json');
-  const data=JSON.stringify({task:input.task,event,ledger:input.ledger,inputs:index},null,2);
+  const data=JSON.stringify({task:input.task,event,ledger:input.ledger,inputs:index,pullRequestReviews},null,2);
   writeFileSync(manifest,data,{flag:'wx',mode:0o400});
   files.push({local:manifest,sha256:digest(data)});
   scope.readSet={index,files};
+  if(pullRequestReviews)job.rule.prompt+=reviewGuide(pullRequestReviews);
   job.rule.prompt+='\n'+input.handoff.instructions+'\n交接索引 '+relative(cwd,manifest)+
     '。交接文件位于索引同目录/<event>/<name>。在本轮结果 JSON 顶层增加 handoff 数组，按索引 inputs 顺序每项写 {event:字符串,note:具体依据及对本步的影响或不适用原因，至少8字}，无输入填 []。'+
     '每完成一项更新工作区根目录 steer-progress.md，注明完成、未完成和验证情况。交接目录及进度草稿不列入交付。';
