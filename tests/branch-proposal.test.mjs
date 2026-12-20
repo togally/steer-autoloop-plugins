@@ -677,3 +677,22 @@ test('旧申请显示可合并时仍检查实际 develop 的新冲突',async t=>
   assert.deepEqual(await run(),{state:'CONFLICT',number:31});
   assert.equal(count(),0);
 });
+
+for(const conflict of [true,false]){
+  test('接口清空预合并但旧引用仍在，核对父链及实测冲突 '+conflict,async t=>{
+    const {run,rows,pr,initial,head,git,remote,update,count}=fixture(t,conflict?{develop:'other change\n'}:{});
+    const tree=git(remote,'rev-parse',head+'^{tree}');
+    const prior=git(remote,'commit-tree',tree,'-p',initial,'-p',head,'-m','previous preview');
+    update('refs/pull/31/merge',prior);
+    for(const mergeable of [false,null]){
+      rows([pr({baseSha:initial,merge_commit_sha:null,mergeable})]);
+      assert.deepEqual(await run(),conflict?{state:'CONFLICT',number:31}:{state:'MOVED',number:0});
+    }
+    rows([pr({baseSha:initial,merge_commit_sha:null,mergeable:true})]);
+    assert.equal((await run()).state,'MOVED');
+    update('refs/pull/31/merge',git(remote,'commit-tree',tree,'-p',head,'-p',initial,'-m','wrong'));
+    rows([pr({baseSha:initial,merge_commit_sha:null,mergeable:false})]);
+    assert.equal((await run()).state,'MOVED');
+    assert.equal(count(),0);
+  });
+}

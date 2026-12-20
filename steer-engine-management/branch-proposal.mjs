@@ -154,19 +154,22 @@ async function fetch(r,refs){
 // 当前有冲突时 GitHub 可能已经移除旧的预合并引用。缺少该引用只能确认冲突，不能判为通过。
 async function checkMerge(r,value,ref){
   const advanced=value.baseSha!==r.base,refs=[[ref,value.sha],[r.baseRef,r.base]];
-  let verifiedPreview=false;
+  let previewHead;
   if(advanced){
     const preview='refs/pull/'+value.number+'/merge';
     const named=await git(r,'ls-remote','--refs',r.url,preview);
     if(named){
-      if(!sha(value.merge_commit_sha)||named!==value.merge_commit_sha+'\t'+preview)return result('MOVED');
-      refs.push([preview,value.merge_commit_sha]);
-      verifiedPreview=true;
+      // 冲突时接口可能已清空合并结果，但 Git 仍保留上次的预合并。只核实其父链，不把它当成通过。
+      previewHead=named.split('\t')[0];
+      if(!sha(previewHead)||named!==previewHead+'\t'+preview||
+         (value.merge_commit_sha!==previewHead&&!(value.merge_commit_sha===null&&
+           (value.mergeable===false||value.mergeable===null))))return result('MOVED');
+      refs.push([preview,previewHead]);
     }else if(value.mergeable!==false&&value.mergeable!==null||
              value.merge_commit_sha!==null&&!sha(value.merge_commit_sha))return result('MOVED');
   }
   await fetch(r,refs);
-  if(verifiedPreview&&await git(r,'show','-s','--format=%P',value.merge_commit_sha)!==value.baseSha+' '+value.sha||
+  if(previewHead&&await git(r,'show','-s','--format=%P',previewHead)!==value.baseSha+' '+value.sha||
      advanced&&await git(r,'merge-base','--all',value.baseSha,r.base)!==value.baseSha)return result('MOVED');
   const change=await mergedTree({...r,before:value.sha},r.base);
   const latest=await tips(r);
@@ -178,7 +181,7 @@ async function checkMerge(r,value,ref){
         latestPr.draft||latestPr.sha!==value.sha||![value.baseSha,r.base].includes(latestPr.baseSha))return result('MOVED');
     return result('CONFLICT',value.number);
   }
-  return verifiedPreview&&value.mergeable===true?result('OPEN',value.number):result('MOVED');
+  return previewHead&&previewHead===value.merge_commit_sha&&value.mergeable===true?result('OPEN',value.number):result('MOVED');
 }
 
 async function status(r,pr,ref,firstConflict){
