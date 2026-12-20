@@ -102,3 +102,38 @@ test('上下文重复时宁可拒绝也不推断应插入哪个位置',async t=>
   const {repo}=await project(t,{ancestor:repeat(base),task:repeat(task),main:repeat(main)});
   await assert.rejects(indentMerge(repo,git),/不能证明/);
 });
+
+test('同一文件另有双方已做的相同修改时，按祖先位置和原文复核，仍不忽略文本块或候选差异',async t=>{
+  const block=[
+    'class Config {','    String label() {','        return """',
+    '            SELECT order_id','            FROM inventory',
+    '            ORDER BY created_at','            LIMIT 1','            """;',
+    '    }','}',''
+  ].join('\n');
+  const current=block.replace('created_at','version');
+  const {repo,run,save}=await project(t,{ancestor:block+base,task:current+task,main:current+main});
+  const tree=await indentMerge(repo,git);
+  assert.equal(await run('cat-file','blob',tree+':'+path),(current+expected).trimEnd());
+  for(const value of [block,current.replace('ORDER BY','ORDER  BY'),current.replace('SELECT','  SELECT')]){
+    const head=await save({[path]:value+expected,'notes/other.txt':'ready'},repo.before);
+    const wrong=await run('rev-parse',head+'^{tree}');
+    await assert.rejects(indentMerge(repo,(r,...args)=>args.includes('-Xignore-space-change')?wrong+'\0':git(r,...args)),/不能证明/);
+  }
+  for(const source of [block,current.replace('ORDER BY','ORDER  BY'),current.replace('inventory','orders')]){
+    const changed=await project(t,{ancestor:block+base,task:source+task,main:current+main});
+    await assert.rejects(indentMerge(changed.repo,git),/不能证明/);
+  }
+});
+
+test('独立位置已同步的导入增删无需人工合并，但移动或改写不算共同改动',async t=>{
+  const before=['// Example','package demo;','','import a.Order;','import a.Line;','import a.Store;','import a.Check;','','// Begin',''].join('\n');
+  const after=before.replace('import a.Line;','import a.Detail;\nimport a.Line;');
+  for(const [previous,shared] of [[before,after],[after,before]]){
+    const {repo,run}=await project(t,{ancestor:previous+base,main:shared+main,task:shared+task});
+    const tree=await indentMerge(repo,git);
+    assert.equal(await run('cat-file','blob',tree+':'+path),(shared+expected).trimEnd());
+  }
+  const alternate=after.replace('import a.Detail;','import a.Alternative;');
+  const {repo}=await project(t,{ancestor:before+base,main:after+main,task:alternate+task});
+  await assert.rejects(indentMerge(repo,git),/不能证明/);
+});
