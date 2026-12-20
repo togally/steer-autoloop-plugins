@@ -30,7 +30,9 @@ async function baseline(repo,signal){
   if(!/^[0-9a-f]{40}$/.test(repo.migrationBase))throw Error();
   if(repo.before!==repo.migrationBase){
     signal.throwIfAborted();
-    await git(repo,'fetch','--depth=1','--no-tags','--no-recurse-submodules',repo.url,'refs/heads/'+repo.branch);
+    // 已核验的冲突合并树仍需在推送时复读完整父链。浅拉取会截断这里已经取全的历史。
+    const depth=repo.tree&&repo.base===repo.migrationBase?[]:['--depth=1'];
+    await git(repo,'fetch',...depth,'--no-tags','--no-recurse-submodules',repo.url,'refs/heads/'+repo.branch);
     if(await git(repo,'rev-parse','--verify','FETCH_HEAD^{commit}')!==repo.migrationBase)throw Error();
   }
   signal.throwIfAborted();

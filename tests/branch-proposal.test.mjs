@@ -4,11 +4,12 @@ import {execFileSync} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {mkdtempSync,mkdirSync,realpathSync,existsSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {cleanupHandler,executeCleanup,executeProposal} from '../steer-engine-management/branch-cleanup.mjs';
-import {isolate,prepareGithub} from '../steer-engine-management/development-work.mjs';
-import {checkout,git as workerGit,planPush,publish} from '../steer-engine-management/development-github.mjs';
+import {deliver,isolate,prepareGithub} from '../steer-engine-management/development-work.mjs';
+import {checkout,git as workerGit,instructions,planPush,publish} from '../steer-engine-management/development-github.mjs';
+import {migrationGuide} from '../steer-engine-management/rd-migrations.mjs';
 import {reconcileHint} from '../steer-engine-management/rd-reconcile.mjs';
 import {validateChecks} from '../steer-engine-management/rd-checks.mjs';
 import {workerMqttHub} from '../steer-engine-management/worker-mqtt-hub.mjs';
@@ -23,6 +24,7 @@ function fixture(t,options={}){
   const git=(dir,...args)=>execFileSync(real,['-C',join(root,dir),'-c','user.name=Test','-c','user.email=test@example.org',...args],
     {encoding:'utf8',stdio:'pipe'}).trim();
   const edit=(f,text)=>{
+    mkdirSync(dirname(join(root,'seed',f)),{recursive:true});
     writeFileSync(join(root,'seed',f),text);
     git('seed','add',f);
     git('seed','commit','-m','fixture');
@@ -78,7 +80,7 @@ function fixture(t,options={}){
     ' if(field("base")!=="develop"||field("draft")!=="false")process.exit(2);',
     ' fs.appendFileSync(data.posts,head+"\\n");',
     ' const sha=require("node:child_process").execFileSync(data.real,["-C",data.root+"/"+data.remote,"rev-parse","refs/heads/"+head],{encoding:"utf8"}).trim();',
-    ' all.push({...'+JSON.stringify(pr({})) +',head,sha});fs.writeFileSync(data.status,JSON.stringify(all));',
+    ' all.push({...'+JSON.stringify(pr(options.afterPost)) +',head,sha});fs.writeFileSync(data.status,JSON.stringify(all));',
     ' process.exit(1); // 写成功后丢失响应',
     '}',
     'if(args[5]!=="GET")process.exit(3);',
@@ -115,6 +117,123 @@ function resolution(scope,content,file='app.ts'){
   writeFileSync(join(r.dir,file),content);
   return [{name,content,sha256:createHash('sha256').update(content).digest('hex')}];
 }
+
+function workflow(f,number){
+  const {root,task,head,repo}=f;
+  const workplace=mkdtempSync(join(root,'worker-'));
+  const repositories=[{kind:'code',path:repo,branch:'develop'}],branchTask=randomUUID();
+  const continuations=[{branchTask:f.branchTask,head}];
+  const id={skill:'@role/steer-branch-management',version:'1',branchTask,continuations};
+  const prepare=async output=>{
+    const reviewing=!!output;
+    const job={rule:{prompt:''},context:{events:[{id:'steer-'+(reviewing?'9102':'9101')}]},
+      development:{task,mode:'auto',step:reviewing?5:4,attempt:1,githubDelivery:true,repositories,
+        config:reviewing?{type:'rd.review',key:32}:{type:'rd.develop',key:8},
+        handoff:{version:'1',instructions:'按本轮原件交接'},authorizedAction:false,ledger:[],
+        previous:reviewing?[{step:4,event:'9101',output}]:[],
+        ...(reviewing?{codeReview:1,branchPolicy:{...id,heads:JSON.parse(output).github}}:{
+          codeDelivery:1,quality:{version:1,kind:'java',development:true,targets:[],due:[]},
+          branchPolicy:{...id,autoReconcile:true,reconcile:[{index:0,head,number}]}
+        })}};
+    const scope=await prepareGithub({...isolate(workplace,job),home:root,draftWorker:{checkBranchWrite:async()=>{}}},job);
+    scope.checkActive=async()=>{};
+    return {scope,prompt:job.rule.prompt};
+  };
+  const finish=async(scope,files,evidence)=>{
+    const manifest={event:scope.event,task:scope.task,outcome:'completed',files,evidence:JSON.stringify(evidence),
+      handoff:scope.readSet.index.map(row=>({event:row.event,note:'按原件检查双方行为是否保留'})),
+      ...(scope.input.quality&&{quality:{version:1,items:[]}})};
+    writeFileSync(join(scope.cwd,scope.name),JSON.stringify(manifest));
+    execFileSync(process.execPath,['.steer-check.mjs'],{cwd:scope.cwd,stdio:'pipe'});
+    return (await deliver(scope,'已核对本次申请的两端行为与交接',async()=>{})).output;
+  };
+  const propose=async sha=>{
+    const command=f.command('PROPOSE');
+    Object.assign(command.payload,{repositories,branchTask,continuations,heads:[sha]});
+    return (await f.handler(command)).results[0];
+  };
+  return {prepare,finish,propose};
+}
+
+function verifyFile(scope,name,content){
+  writeFileSync(join(scope.cwd,name),content);
+  return {name,sha256:createHash('sha256').update(content).digest('hex')};
+}
+
+for(const [number,route] of [[71,'inbox'],[72,'reports']]){
+  test('Java 同路径冲突无需用户反馈，复核精确版本后交接审查和复提 · '+route,async t=>{
+    // 仅用隔离文本模拟两项不同需求先后触及同一访问规则。节点验收回执由测试替身提供。
+    const file='src/main/java/org/example/access/RouteGuard.java';
+    const f=fixture(t,{file,base:'home\n',task:'home '+route+'\n',develop:'home account\n',
+      afterPost:{number,mergeable:false}});
+    const {prepare,finish,propose}=workflow(f,number);
+    assert.deepEqual(await f.run('PROPOSE'),{state:'CONFLICT',number});
+    f.rows([f.pr({number,baseSha:f.initial,mergeable:null})]);
+    const {scope,prompt}=await prepare(),r=scope.repos[0];
+    assert.equal(scope.input.feedback,undefined);
+    assert.match(prompt,/平台自动派发/);
+    assert.match(prompt,/RouteGuard\.java/);
+    assert.equal(existsSync(join(f.root,'steer-node','reconcile')),false);
+    await migrationGuide(r,new AbortController().signal);
+    assert.equal(await workerGit(r,'rev-parse','--is-shallow-repository'),'false');
+    const digest=path=>createHash('sha256').update(readFileSync(join(r.dir,path))).digest('hex');
+    scope.originalFiles=new Map([file,'latest.txt'].map(path=>[r.prefix+'/'+path,digest(path)]));
+    const changed=verifyFile(scope,r.prefix+'/'+file,'home account '+route+'\n');
+    const evidence=new Map();
+    scope.verification={plan:{kind:'java',repos:[r]},evidence};
+    const decision={implementation:'implemented',detail:'核对任务入口和基准新增的账号入口均保留'};
+    await assert.rejects(finish(scope,[changed],decision),/尚未完成实测/);
+    evidence.set(r.prefix,{files:new Map([[file,digest(file)],['latest.txt',digest('latest.txt')]]),summary:'fixture'});
+    const output=await finish(scope,[changed],decision),receipt=JSON.parse(output);
+    assert.deepEqual(receipt.github,[[f.head,r.after]]);
+    assert.equal(receipt.checks.passed,true);
+    assert.equal(f.git(f.remote,'show','-s','--format=%P',r.after),f.head+' '+f.base);
+    assert.equal(f.tip(f.target),f.base);
+    f.rows([f.pr({number,sha:r.after})]);
+    const {scope:review}=await prepare(output);
+    assert.equal(review.repos[0].before,r.after);
+    assert.equal(readFileSync(join(review.repos[0].dir,file),'utf8'),'home account '+route+'\n');
+    const report=verifyFile(review,'review.txt','对照两端版本，检查规则和验收输入');
+    const result=JSON.parse(await finish(review,[report],{gate:{blockers:[],ownerKeys:[]}}));
+    assert.deepEqual(result.github,[[r.after,r.after]]);
+    assert.deepEqual(await propose(r.after),{state:'OPEN',number});
+    assert.equal(f.count(),1);
+    assert.equal(f.tip(f.target),f.base);
+  });
+}
+
+test('自动冲突消失时只交回核对说明，按真实预检和交付入口约束代码写入',async t=>{
+  const f=fixture(t);
+  f.rows([f.pr()]);
+  const {prepare,finish}=workflow(f,31);
+  const {scope,prompt}=await prepare();
+  assert.match(prompt,/已无待解决冲突/);
+  const report=verifyFile(scope,'check.txt','已复核最新主线和本轮任务版本，目前无冲突');
+  const receipt=JSON.parse(await finish(scope,[report],{implementation:'notApplicable',detail:'核对同一申请与当前开发分支已无冲突'}));
+  assert.deepEqual(receipt.github,[[f.head,f.head]]);
+  const fresh=await rework(f)({autoReconcile:true});
+  await assert.rejects(planPush(fresh,resolution(fresh,'unrequested rewrite\n')),/冲突与本轮核对/);
+  assert.equal(f.tip(f.ref),f.head);
+});
+
+test('自动指令只许修改已核验的冲突和配套测试，无关内容和岗位或格式不明的冲突拒绝交付',async t=>{
+  const f=fixture(t,{develop:'diff\n'});
+  f.rows([f.pr({mergeable:false})]);
+  const open=rework(f);
+  await assert.rejects(open({autoReconcile:true,reconcile:undefined}),/冲突与本轮核对/);
+  const scope=await open({autoReconcile:true});
+  const other=resolution(scope,'replacement\n','latest.txt');
+  await assert.rejects(planPush(scope,[...other,...resolution(scope,'both\n')]),/只可修改/);
+  const valid=await open({autoReconcile:true});
+  await planPush(valid,[...resolution(valid,'test\n','app.test.ts'),...resolution(valid,'both\n')]);
+  assert.equal(f.tip(f.ref),f.head);
+});
+
+test('不支持的代码冲突不按无需修复交回',async t=>{
+  const f=fixture(t,{file:'data.sql',develop:'different\n'});
+  f.rows([f.pr({mergeable:false})]);
+  await assert.rejects(rework(f)({autoReconcile:true}),/冲突与本轮核对/);
+});
 
 test('首次冲突返工从真实提交推导清单，不用本地许可，只更新原分支且保留两个版本',async t=>{
   const f=fixture(t,{develop:'upstream\n'}),open=rework(f);
@@ -251,7 +370,7 @@ test('正式提审只投 develop，复用同版并容忍历史及丢包，原分
 test('已有草稿不升级，已关闭不重开，拒绝错仓、漂移、重复、冲突和缺少 develop',async t=>{
   const {run,rows,pr,initial,update,target,ref,count}=fixture(t);
   for(const [list,state] of [
-    [[pr({draft:true})],'DRAFT'],[[pr({state:'closed'})],'CLOSED'],[[pr({mergeable:false})],'CONFLICT'],
+    [[pr({draft:true})],'DRAFT'],[[pr({state:'closed'})],'CLOSED'],[[pr({mergeable:false})],'MOVED'],
     [[pr({sha:initial})],'MOVED'],[[pr({baseSha:initial})],'MOVED'],[[pr({source:'fork/catalog'})],'ERROR'],
     [[pr({target:'team/other'})],'ERROR'],[[pr(),pr({number:32})],'CONFLICT']
   ]){
@@ -286,10 +405,56 @@ test('历史提交已在最新树内时跳过',async t=>{
   assert.equal(a.count(),0);
 });
 
-test('真实冲突不创建申请',async t=>{
-  const b=fixture(t,{develop:'different\n'});
-  assert.deepEqual(await b.run('PROPOSE'),{state:'CONFLICT',number:0});
+test('真冲突只在正式授权后提交原分支，回读原 PR 编号，不替用户合入或改写任何分支',async t=>{
+  const b=fixture(t,{develop:'different\n',afterPost:{mergeable:null}});
+  assert.deepEqual(await b.run(),{state:'CONFLICT',number:0});
   assert.equal(b.count(),0);
+  assert.deepEqual(await b.run('PROPOSE'),{state:'CONFLICT',number:31});
+  b.rows([b.pr({mergeable:false})]);
+  assert.deepEqual(await b.run('PROPOSE'),{state:'CONFLICT',number:31});
+  assert.equal(b.count(),1);
+  assert.equal(readFileSync(join(b.root,'posts'),'utf8').trim(),b.name);
+  assert.equal(b.tip(b.ref),b.head);
+  assert.equal(b.tip(b.target),b.base);
+  assert.equal(b.tip(b.ref+'-review'),'');
+});
+
+test('真冲突有旧草稿、已关申请、多义记录、来源不符或异常候选时不能另开申请',async t=>{
+  const f=fixture(t,{develop:'different\n'});
+  for(const [rows,state] of [
+    [[f.pr({draft:true,mergeable:false,baseSha:f.initial})],'DRAFT'],[[f.pr({state:'closed'})],'CLOSED'],
+    [[f.pr(),f.pr({number:32})],'CONFLICT'],[[f.pr({sha:f.initial})],'MOVED']
+  ]){
+    f.rows(rows);
+    assert.equal((await f.run('PROPOSE')).state,state);
+  }
+  f.rows([]);
+  f.update(f.ref+'-review',f.base);
+  assert.equal((await f.run('PROPOSE')).state,'MOVED');
+  assert.equal(f.count(),0);
+});
+
+test('develop 已推进且历史预合并引用消失，只有远端真实冲突才交回可派单的编号',async t=>{
+  const f=fixture(t,{develop:'different\n'});
+  for(const mergeable of [false,null]){
+    f.rows([f.pr({baseSha:f.initial,mergeable,merge_commit_sha:mergeable===null?null:f.initial})]);
+    assert.deepEqual(await f.run(),{state:'CONFLICT',number:31});
+  }
+  f.rows([f.pr({baseSha:f.head,mergeable:false})]);
+  assert.equal((await f.run()).state,'MOVED');
+  f.rows([f.pr({baseSha:f.initial,mergeable:false,merge_commit_sha:f.initial})]);
+  f.update('refs/pull/31/merge',f.head);
+  assert.equal((await f.run()).state,'MOVED');
+  assert.equal(f.count(),0);
+});
+
+test('旧预合并引用不在且本地没有冲突，不能把异常状态算作冲突或已经通过',async t=>{
+  const f=fixture(t);
+  for(const mergeable of [false,null,true]){
+    f.rows([f.pr({baseSha:f.initial,mergeable})]);
+    assert.equal((await f.run()).state,'MOVED');
+  }
+  assert.equal(f.count(),0);
 });
 
 test('信封、权限、任务绑定和过期检查不能转换为删除或创建操作',async t=>{

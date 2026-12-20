@@ -1,5 +1,5 @@
 import {canInspectIndent,markIndentCandidate,canDeliverTree,requiresIndentTest} from './rd-merge-guard.mjs';
-import {checkPermit,prepareReconcile,reconcileHint,requireReconciled} from './rd-reconcile.mjs';
+import {autoReconcileHint,checkAutoReconcile,checkPermit,prepareReconcile,reconcileHint,requireReconciled} from './rd-reconcile.mjs';
 import {checkParallel,serialPublish} from './rd-migrations.mjs';
 import {stageRenumber} from './rd-renumber.mjs';
 import {swiftCache,NetworkFailure,pushWithReadback} from './delivery-recovery.mjs';
@@ -138,6 +138,7 @@ async function localKickoff(scope){
 
 export async function checkout(scope) {
   const {input} = scope;
+  checkAutoReconcile(scope);
   if (!input.githubDelivery) {
     if(input.kickoff)await localKickoff(scope);
     return;
@@ -394,6 +395,7 @@ export function instructions(scope) {
   return ['已从 GitHub 检出本任务仓库。目录对应关系如下',
     ...scope.repos.map(r => r.prefix+' · '+(r.kind==='code'?'代码':'文档')+' · '+(scope.input.branchPolicy?r.ref:r.branch)+' · '+r.before+(reconcileHint(r)?' 合并预览，待解决冲突 '+r.base:r.tree?' 已集成 '+r.base+'，须验证合并结果':'')),
     ...scope.repos.map(reconcileHint).filter(Boolean),
+    ...[autoReconcileHint(scope)].filter(Boolean),
     ...scope.repos.filter(requiresIndentTest).map(r=>r.prefix+' 已核对缩进合并。必须在本轮原树上运行节点 Java 验收，不能改动代码。请复核双方业务行为。'),
     ...(scope.input.quality?.documentScope===true?scope.documentProofs||[]:[]),
     scope.input.documentationDelivery===1?

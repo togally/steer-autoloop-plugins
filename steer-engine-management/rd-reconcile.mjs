@@ -6,11 +6,41 @@ import {checkPriorPins,git,DeliveryError,validContinuations} from './development
 
 const approved=new WeakMap();
 const deferred=new WeakSet();
+const automatic=new WeakSet();
 const fail=()=>{throw new DeliveryError('主线冲突与本轮核对范围、解决清单或复测依据不一致，未推送');};
 const marker=/^(?:<{7}|>{7}|={7}|\|{7})/mu;
 
 const allowed=(key,name)=>typeof name==='string'&&/^([a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_.$-]+$/.test(name)&&
   (key===8?/\.java$/:/\.(?:[jt]sx?|css|vue)$/).test(name);
+
+function eligible(scope){
+  const i=scope.input,c=i.config;
+  return scope.home&&scope.draftWorker&&i.quality&&i.handoff&&i.githubDelivery&&i.task===scope.task&&
+    i.branchPolicy?.skill==='@role/steer-branch-management'&&i.authorizedAction===false&&!i.authorization&&
+    !i.analysis&&!i.deliveryOnly&&!i.migration&&!i.alignment&&!i.kickoff&&!i.review&&!i.repair&&!i.rerunOf&&
+    i.returnToReview==null&&!i.readOnly&&i.documentationDelivery==null&&i.codeDelivery===1&&
+    (c.stepType||c.type)==='rd.develop'&&[8,24].includes(c.key);
+}
+
+export function checkAutoReconcile(scope){
+  const i=scope.input,p=i.branchPolicy;
+  if(p?.autoReconcile===undefined)return;
+  if(p.autoReconcile!==true||!eligible(scope)||!Array.isArray(p.reconcile)||!p.reconcile.length||
+      !p.branchTask||p.branchTask===i.task||!Array.isArray(p.continuations)||
+      !p.reconcile.every(row=>i.repositories?.[row?.index]?.kind==='code'&&p.continuations[row.index]))fail();
+}
+
+export function autoReconcileHint(scope){
+  if(!scope.input.branchPolicy?.autoReconcile)return '';
+  if(scope.repos.some(r=>approved.has(r)))return '本轮由平台自动派发，直接修复上列合并冲突并回归双方场景。'+
+    '只改列出的冲突文件及同仓配套测试，保留安全检查和测试断言，不重做其他功能。'+
+    '完成时按 implemented 交回代码和实测依据，由平台继续审查，不能自行合入或代替验收。';
+  const reason=scope.repos.some(r=>deferred.has(r))?'已核对的冲突不属于当前开发岗位，留给对应岗位。':
+    '当前版本复核时已无待解决冲突。';
+  return reason+'本轮只核对原件，不修改任何仓库，不要声称已经修复。'+
+    '没有其他到期问题时 outcome 填 completed，evidence 的 JSON 中 implementation 填 notApplicable，'+
+    'detail 说明实际核对结果。保留交接，在工作区根目录只交一份核对记录 txt。有未解决的本岗事项则如实填 blocked。';
+}
 
 function reviewPermit(scope,r,base,index){
   const i=scope.input,policy=i.branchPolicy,entries=policy.reconcile;
@@ -34,17 +64,13 @@ function reviewPermit(scope,r,base,index){
   // 首派可以没有 heads。只认原任务对应仓位和版本，从不以新批次的 pin 代替原件。
   const pins=checkPriorPins(scope,continuations);
   return {task:i.task,event:scope.event,key:i.config.key,repo:r.path,branchTask,base,head:entry.head,
-    index,number:entry.number,source:source.branchTask,origin:pins.get(source.branchTask)[index].head};
+    index,number:entry.number,source:source.branchTask,origin:pins.get(source.branchTask)[index].head,
+    auto:policy.autoReconcile===true};
 }
 
 async function permit(scope,r,base){
   const i=scope.input,c=i.config;
-  if(!scope.home||!scope.draftWorker||!i.quality||!i.handoff||!i.githubDelivery||i.task!==scope.task||
-      i.branchPolicy?.skill!=='@role/steer-branch-management'||i.authorizedAction!==false||i.authorization||
-      i.analysis||i.deliveryOnly||i.migration||i.alignment||i.kickoff||i.review||i.repair||i.rerunOf||
-      i.returnToReview!=null||i.readOnly||i.documentationDelivery!=null||i.codeDelivery!==1||
-      (c?.stepType||c?.type)!=='rd.develop'||![8,24].includes(c.key)||r.kind!=='code'||!r.remote||
-      r.remote!==r.before)return;
+  if(!eligible(scope)||r.kind!=='code'||!r.remote||r.remote!==r.before)return;
   const index=scope.repos.includes(r)?scope.repos.indexOf(r):scope.repos.length;
   // 有新分支身份的普通意见不会借用旧节点许可。后端没有下发 reconcile 时按普通开发处理。
   if(i.branchPolicy.reconcile!==undefined||i.branchPolicy.continuations!==undefined||
@@ -71,6 +97,7 @@ async function permit(scope,r,base){
 }
 
 export async function prepareReconcile(scope,r,baseRef,base){
+  if(scope.input.branchPolicy?.autoReconcile===true)automatic.add(r);
   const p=await permit(scope,r,base);
   if(!p)return;
   const review=p.number?JSON.stringify(p):null;
@@ -163,10 +190,24 @@ export function verifiedReconcile(r,passed){
   if(item)item.java=passed;
 }
 
+// 只约束自动派发的冲突轮次。以实际索引对照核验树，不把随主线带来的其他文件算作模型改动。
+async function checkAutoFiles(r,permit){
+  const changed=(await git(r,'diff-index','--cached','--name-only','--no-renames','-z',r.tree||r.before,'--'))
+    .split('\0').filter(Boolean);
+  for(const path of changed){
+    if(!permit?.auto)fail();
+    if(permit.paths.includes(path))continue;
+    const test=permit.key===8?/(?:^|\/)src\/test\/java\/.+\.java$/:
+      /(?:\.spec|\.test|(?:^|\/)__tests__\/.+)\.[jt]sx?$/;
+    if(!test.test(path))throw new DeliveryError(r.path+' · 自动返工只可修改本轮冲突文件和配套测试，未推送');
+  }
+}
+
 export async function requireReconciled(r,files){
   if(deferred.has(r)&&await git(r,'diff-index','--cached','--name-only','-z',r.before,'--'))
     throw new DeliveryError(r.path+' · 这个仓库的冲突须由对应开发岗位解决，本轮未推送');
   const item=approved.get(r);
+  if(automatic.has(r))await checkAutoFiles(r,item?.p);
   if(!item)return;
   const {p,tree,stages}=item;
   if(r.tree!==tree||r.before!==p.head||r.base!==p.base||(!p.number&&p.until<=Date.now())||p.key===8&&!item.java)fail();
