@@ -496,6 +496,8 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
     // 不信任模型自报的提交或清单。只从本次制备完成的索引中查找有实际差异的实现文件。
     const {implementation}=JSON.parse(initial.evidence);
     if(implementation==='rechecked')await checkFrontendRecheck(scope,github);
+    if(scope.input.clientScopeReview&&implementation==='notApplicable'&&github.some(([from,to])=>from!==to))
+      throw new DeliveryError('客户端范围复核声明无改动，但仓库内容已变化，未推送');
     const completed=implementation==='implemented';
     for(const [i,repo] of scope.repos.entries()){
       if(repo.kind!=='code'||github[i][0]===github[i][1])continue;

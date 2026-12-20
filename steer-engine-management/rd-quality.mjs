@@ -9,6 +9,9 @@ export function qualityGuide(input){
   const development=input.quality.development;
   const live=input.quality.due.some(d=>d.live);
   const fallback=!hasGuidance(input,'report');
+  const applicability=input.clientScopeReview?
+    '当前仅复核原客户端岗位范围。实查无改动且唯一原问题已解决时，按原编号和原标题填 RESOLVED，允许 notApplicable。detail 和首份文本须同时包含原编号和逐字相同的核验依据 evidence，至少 8 字。其他情况如实处理，不可豁免。':
+    '有问题不可填 notApplicable。';
   return [
     '本轮自检与交接。先读已有项目、确认的例子、交接索引和 quality.due。carry 仅提示历史情况，逐条核实，不能作为授权或通过依据。',
     fallback&&'先检查本步能解决的全部问题，补样例、修正、复测最终文件。原型只有一种样例时，自行增加第二种验证筛选和隔离。'+
@@ -17,7 +20,7 @@ export function qualityGuide(input){
     '结果 JSON 顶层另填 quality，格式 {"version":1,"items":[]}。无问题保持空数组，常规最多 8 项，独立复测另计。保留原有 evidence、评审 gate、逐条答复、handoff 和审批。',
     fallback&&'首行只说结果和确需本人决定的事。不要复述测试日志、内部编号或已交接事项。',
     '每项填 title（100 字内）、kind（browser、java 或 general）、status、evidence（实际复验依据或缺口，160 字内）和 suggestion（下一步或推荐，120 字内，已解决可省略）。'+
-      '完成时每条 due 必须原样引用 id 和 kind 回答一次，不能再次填 DEFERRED。有问题不可填 notApplicable。新项不填 id。转交才填 step。字段均用简短单行，不写账号、凭据或私有路径。',
+      '完成时每条 due 必须原样引用 id 和 kind 回答一次，不能再次填 DEFERRED。'+applicability+'新项不填 id。转交才填 step。字段均用简短单行，不写账号、凭据或私有路径。',
     'RESOLVED 只记已复验的问题。browser 和 java 必须用本轮节点工具实测通过，general 写清本轮交付的文件、方法和结果。不得降级类型、拿模拟记录代替真实联调或自行放行。',
     'DEFERRED 只用于当前阶段无法完成、后续确能验证的事项（如真实权限隔离），写清原因、测试方法与通过条件。'+
       '只选 quality.targets 中的整数 step，按 remaining 名额交接。browser、java 要匹配目标 kind。不能指定收件人、操作或权限。',
