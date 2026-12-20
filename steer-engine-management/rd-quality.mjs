@@ -18,7 +18,8 @@ export function qualityGuide(input){
     '本轮自检与交接。先读已有项目、确认的例子、交接索引和 quality.due。carry 仅提示历史情况，逐条核实，不能作为授权或通过依据。',
     fallback&&'先检查本步能解决的全部问题，补样例、修正、复测最终文件。原型只有一种样例时，自行增加第二种验证筛选和隔离。'+
       '覆盖成功、失败、取消和重试等路径。负向场景按预期通过只写入测试依据，不把场景名称或历史失败报成风险。',
-    input.quality.due.some(d=>d.repairRetest)&&'repairRetest 是新增缺陷复测，独立计数。仍需按原编号逐项复测并把本轮观察逐字写入首份文本，未修复则保留 OPEN。原实测逐条保留。',
+    input.quality.due.some(d=>d.repairRetest)&&'repairRetest 是新增缺陷复测，独立计数。按原编号逐项复测，evidence 写本轮输入和实际观察，至少 8 字，原文保存到首份文本。'+
+      '引用报告用《完整文件名》，可省略扩展名，放在清单前 4 项。报告名不计入观察字数。未修复则保留 OPEN，原实测逐条保留。',
     '结果 JSON 顶层另填 quality，格式 {"version":1,"items":[]}。无问题保持空数组，常规最多 8 项，独立复测另计。保留原有 evidence、评审 gate、逐条答复、handoff 和审批。',
     fallback&&'首行只说结果和确需本人决定的事。不要复述测试日志、内部编号或已交接事项。',
     '每项填 title（100 字内）、kind（browser、java 或 general）、status、evidence（实际复验依据或缺口，160 字内）和 suggestion（下一步或推荐，120 字内，已解决可省略）。'+

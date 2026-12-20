@@ -331,6 +331,36 @@ function externalCheck(row){
     /(?:真机|实机|实盘|签名机|真实(?:设备|账户|账号|机型|管理台|数据源)|常用\s*iPhone).{0,24}(?:对照|联调|实测|验证|收取|实收|送达|补录|登录|回查)|(?:必须|须|需要|请)(?:用|在|接入|使用|连接)(?:已授权的?)?(?:真机|实机|实盘|签名机|真实(?:设备|账户|账号|数据源))/iu.test(s));
 }
 
+// 与服务的 DevelopmentQuality.retestObservation 和 DevelopmentPairedChecks.defect 对齐。
+// 只在判定时区分报告名和观察，首件正文、原始证据和所有文件摘要仍须逐一核验。
+function retestIssue(evidence,files){
+  const defect=/(?:测试|自测|编译|构建|断言|联调|用例|验收|实测|检查|验证|回归|实现)(?:仍|尚)?(?:失败|未通过|报错|不通过)|未实现|尚未开发|代码缺失|缺陷|待修复|需要修复|待决定|请决定/u;
+  const exception=/异常未修|无法通过|仍失败|断言错误|不符合预期|仍有问题|实际不符|未修复|本步必须|不可延期|不能延期|必须先/u;
+  const failed=text=>defect.test(text)||exception.test(text);
+  const reports=new Map();
+  // 分片回执只携带清单前四项，预检时还不知道是否会分片。
+  for(const [index,file] of (Array.isArray(files)?files:[]).entries()){
+    const name=file?.name;
+    if(typeof name!=='string'||typeof file.sha256!=='string'||!/^[a-f0-9]{64}$/u.test(file.sha256))continue;
+    const base=name.slice(name.lastIndexOf('/')+1);
+    if(!/^.+\.(md|txt|json)$/u.test(base))continue;
+    for(const title of [base,base.slice(0,base.lastIndexOf('.'))]){
+      if(!reports.has(title))reports.set(title,index);
+    }
+  }
+  let invalidTitle=false,unlisted=false;
+  const observation=evidence.replace(/《([^《》]+)》/gu,(match,title)=>{
+    if(!reports.has(title))return match;
+    if(reports.get(title)>=4)unlisted=true;
+    if(failed(title.replaceAll('缺陷','')))invalidTitle=true;
+    return '';
+  }).trim();
+  if(unlisted)return '请将书名号引用的复测报告放到清单前 4 项，确保分片后仍能核对文件名';
+  if(invalidTitle||failed(observation))return '复测依据仍有失败、缺陷或待处理表述，未解决请保留 OPEN 并填 blocked。'+
+    '引用报告请用《完整文件名》，可省略扩展名，文件须在本轮清单前 4 项且摘要正确';
+  if(observation.length<8)return '复测依据须在报告名之外写明本轮输入和实际观察，至少 8 字，原文保存到首份文本';
+}
+
 // 沙箱预检和最终交付共用相同校验。实测结果只在最终交付时从 Worker 进程读取。
 export function qualityIssue(manifest,rules,reference){
   if(!rules)return;
@@ -389,8 +419,10 @@ export function qualityIssue(manifest,rules,reference){
       return label+'真实核验必须有本轮联调依据并声明 verification=INTEGRATION，模拟结果不能结案';
     if(closing&&/仅(?:做|用|有|通过)?(?:模拟|离线|替身|本地)|未(?:能|做|经|进行|完成)?(?:真机|实测|验证|联调|实盘|接入|授权)|待(?:实测|联调|验证)|(?:真机|实际|实盘|联调|真实环境)(?:仍|尚)?(?:未|待)|模拟器|模拟数据|桩服务|未执行/u.test(row.evidence))
       return label+'缺少真实观察，请保留到期项并报告受阻';
-    if(resolved&&assigned?.repairRetest&&row.evidence.trim().length<8)
-      return label+'缺陷复测需要填写本轮输入和实际观察';
+    if(resolved&&assigned?.repairRetest){
+      const issue=retestIssue(row.evidence,manifest.files);
+      if(issue)return label+issue;
+    }
     if((designed||implemented||closing)&&row.evidence.trim().length<8)return label+'请补充可追溯的设计依据或联调实际结果';
     const text=JSON.stringify(row);
     if(sensitive.test(text)||/ghp_\w{20}|github_pat_\w{20}/i.test(text))
