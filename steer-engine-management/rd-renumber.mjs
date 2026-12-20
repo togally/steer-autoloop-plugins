@@ -11,10 +11,11 @@ const invalid=()=>{throw new DeliveryError('迁移换号与节点核准或实测
 
 export async function renumberGuide(scope,repo){
   const i=scope.input;
+  const branchTask=i.branchPolicy?.continuations?.[scope.repos?.indexOf(repo)]?.branchTask??i.branchPolicy?.branchTask??scope.task;
   if(!scope.home||!scope.draftWorker||!i.githubDelivery||!i.handoff||i.authorizedAction!==false||
      (i.config.stepType||i.config.type)!=='rd.develop'||![8,13].includes(i.config.key)||i.deliveryOnly||
      i.migration||i.analysis||i.alignment||i.kickoff||i.documentationDelivery||i.repair||repo.kind!=='code'||
-     !/^[a-f0-9-]{36}$/.test(scope.task)||repo.ref!=='refs/heads/steer/'+scope.task+'/code'||
+     !/^[a-f0-9-]{36}$/.test(scope.task)||repo.ref!=='refs/heads/steer/'+branchTask+'/code'||
      repo.before!==repo.remote||!repo.migrationFiles||repo.before===repo.migrationBase)return '';
   const path=join(scope.home,'steer-node','unreleased-migrations',scope.task+'.json');
   const info=await lstat(path).catch(()=>null);

@@ -1,0 +1,266 @@
+// 单独的提审处理器。与清理共用传输信封，绝不接收删除许可，也不改写原任务分支。
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {join} from 'node:path';
+import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {setTimeout as delay} from 'node:timers/promises';
+import {githubAccount,githubEnvironment} from './github-account.mjs';
+import {checkedPins,git,validate,validContinuations,DeliveryError} from './development-github.mjs';
+
+const run=promisify(execFile);
+const valid=(v,r)=>typeof v==='string'&&r.test(v);
+const uuid=v=>valid(v,/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+const sha=v=>valid(v,/^[a-f0-9]{40}$/);
+const number=v=>Number.isSafeInteger(v)&&v>0;
+const check=ok=>{if(!ok)throw Error('提审材料或远端版本不匹配');};
+const only=(o,keys)=>o&&typeof o==='object'&&!Array.isArray(o)&&
+  Object.keys(o).length===keys.length&&keys.every(k=>Object.hasOwn(o,k));
+const result=(state,number=0)=>({state,number});
+export const isProposal=op=>op==='PROPOSE'||op==='INSPECT';
+export function validateProposal(command){
+  const {payload:p,createdAt,expiresAt,operationId}=command;
+  const start=Date.parse(createdAt),end=Date.parse(expiresAt);
+  check(command.type==='BRANCH_CLEANUP'&&command.schemaVersion===1&&command.tenant==='steer'&&
+    valid(command.engineId,/^[1-9]\d{0,18}$/)&&typeof command.engineEpoch==='string'&&command.engineEpoch&&
+    uuid(operationId)&&operationId===command.requestId&&operationId===command.traceId&&
+    typeof createdAt==='string'&&typeof expiresAt==='string'&&start<=Date.now()+30000&&end>Date.now()&&
+    end>start&&end-start<=600000&&only(p,['op','version','skill','task','branchTask','event','workerKey',
+      'login','finished','repositories','heads',...(p?.continuations===undefined?[]:['continuations'])])&&
+    isProposal(p.op)&&p.version===1&&p.finished===true&&
+    p.skill==='@role/steer-branch-management'&&uuid(p.task)&&uuid(p.branchTask)&&
+    valid(p.event,/^[1-9]\d{0,18}$/)&&valid(p.workerKey,/^[a-zA-Z0-9][a-zA-Z0-9_.:@-]{0,159}$/)&&
+    valid(p.login,/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/));
+  validate(p.repositories);
+  check(p.repositories.every(r=>only(r,['path','kind','branch'])&&!r.branch.startsWith('steer/')&&
+    (p.branchTask===p.task||r.branch==='develop'))&&Array.isArray(p.heads)&&
+    p.heads.length===p.repositories.length&&p.heads.every(sha)&&
+    validContinuations(p.task,p.branchTask,p.repositories,p.continuations));
+  return p;
+}
+
+export function validProposalResults(items){
+  return Array.isArray(items)&&items.length>0&&items.length<=32&&items.every(r=>only(r,['state','number'])&&
+    (['OPEN','DRAFT','CLOSED','MERGED'].includes(r.state)?number(r.number):
+      r.state==='CONFLICT'?r.number===0||number(r.number):
+      ['UNCHANGED','MISSING','MOVED','ERROR','NO_DEVELOP'].includes(r.state)&&r.number===0));
+}
+
+function pinsFor(home,p){
+  const pins=checkedPins(home,p.branchTask);
+  check(Array.isArray(pins)&&pins.length===p.repositories.length&&p.repositories.every((r,n)=>{
+    const pin=pins[n],continued=p.continuations?.[n];
+    return pin?.prefix===r.kind+'/'+r.path&&pin.branch===r.branch&&sha(pin.head)&&
+      pin.branchTask===continued?.branchTask&&pin.fromHead===continued?.head&&
+      pin.task===(p.task===p.branchTask?undefined:p.task);
+  }));
+  return pins;
+}
+
+// 始终核验本仓的完整来源及目标。状态查询不向执行器转发正文、账号信息或命令错误。
+async function api(repo,path,jq,fields=[],method='GET'){
+  const args=['api','--hostname','github.com','repos/'+repo.path+'/pulls'+path,'-X',method,'--jq',jq];
+  for(const v of fields)args.push('-f',v);
+  if(method==='POST')args.push('-F','draft=false');
+  const {stdout}=await run('gh',args,{env:githubEnvironment(),cwd:process.env.HOME,timeout:30000,maxBuffer:131072});
+  return JSON.parse(stdout);
+}
+const projection='{number,state,draft,merged_at,merge_commit_sha,source:.head.repo.full_name,target:.base.repo.full_name,'+
+  'head:.head.ref,base:.base.ref,sha:.head.sha,baseSha:.base.sha,mergeable}';
+function matches(repo,pr,name){
+  return number(pr?.number)&&['open','closed'].includes(pr.state)&&typeof pr.draft==='boolean'&&
+    pr.source?.toLowerCase()===repo.path.toLowerCase()&&pr.target?.toLowerCase()===repo.path.toLowerCase()&&
+    pr.head===name&&pr.base==='develop'&&sha(pr.sha)&&sha(pr.baseSha)&&
+    (pr.merged_at===null||pr.state==='closed'&&typeof pr.merged_at==='string'&&
+      Number.isFinite(Date.parse(pr.merged_at))&&sha(pr.merge_commit_sha));
+}
+async function history(r,ref){
+  const name=ref.slice(11);
+  const found=[];
+  for(let page=1;page<=3;page++){
+    const rows=await api(r,'','[.[] | '+projection+']',
+      ['state=all','head='+r.path.split('/')[0]+':'+name,'base=develop','per_page=100','page='+page]);
+    check(Array.isArray(rows)&&rows.length<=100&&rows.every(pr=>matches(r,pr,name)));
+    found.push(...rows);
+    if(rows.length<100)return found;
+  }
+  throw Error('合并申请历史过多，未提交');
+}
+
+// 续用原分支仅允许在申请仍开放时追加本轮提交。强制租约只防止误补建已删除分支，不能回退历史。
+export async function checkContinuation(r){
+  try{
+    check(r.method==='gh'&&r.remote===r.before&&sha(r.remote)&&sha(r.after)&&
+      await git(r,'rev-parse',r.after+'^1')===r.remote);
+    const direct=await history(r,r.ref);
+    const alternate=r.kind==='code'?await history(r,r.ref+'-review'):[];
+    const matches=direct.filter(pr=>pr.state==='open'||pr.sha===r.before);
+    check(matches.length+alternate.length===1);
+    const open=matches[0]||alternate[0];
+    check(open.state==='open'&&(!matches.length||open.sha===r.before));
+  }catch{throw new DeliveryError(r.path+' · 续用分支的原申请已合并、关闭或版本不符，未推送');}
+}
+
+async function tips(r){
+  const refs=[...new Set([r.ref,r.ref+'-review',r.baseRef,'refs/heads/'+r.branch])];
+  const map=new Map();
+  const output=await git(r,'ls-remote','--refs',r.url,...refs);
+  for(const line of output.split('\n').filter(Boolean)){
+    const [hash,name,...rest]=line.split('\t');
+    check(!rest.length&&sha(hash)&&refs.includes(name)&&!map.has(name));
+    map.set(name,hash);
+  }
+  return map;
+}
+
+// 使用隔离的完整对象库，不写工作树。对照远端固定版本，检出期间变更立即停止。
+async function fetch(r,refs){
+  const list=[...new Map(refs)];
+  check(list.every(([ref,head])=>ref.startsWith('refs/')&&sha(head)));
+  await git(r,'fetch','--no-tags','--no-recurse-submodules',r.url,...list.map(([ref],n)=>'+'+ref+':refs/steer-check/'+n));
+  check(await git(r,'rev-parse','--is-shallow-repository')==='false');
+  for(const [n,[,head]] of list.entries())
+    check(await git(r,'rev-parse','--verify','refs/steer-check/'+n+'^{commit}')===head);
+}
+
+async function status(r,pr,ref){
+  if(pr.state==='closed'){
+    if(!pr.merged_at)return result('CLOSED',pr.number);
+    // 分支合并后可能被删，squash 和 rebase 也不一定保留原提交。只认 GitHub 回读的合入提交与 develop 的祖先关系。
+    check(await git(r,'merge-base',pr.merge_commit_sha,r.base)===pr.merge_commit_sha);
+    return result('MERGED',pr.number);
+  }
+  for(let n=0;n<3;n++){
+    if(n)await delay(750);
+    const value=await api(r,'/'+pr.number,projection);
+    check(matches(r,value,ref.slice(11))&&value.number===pr.number);
+    if(value.sha!==pr.sha||value.baseSha!==r.base||value.state!=='open')return result('MOVED');
+    if(value.draft)return result('DRAFT',pr.number);
+    if(typeof value.mergeable==='boolean')return result(value.mergeable?'OPEN':'CONFLICT',pr.number);
+  }
+  return result('ERROR');
+}
+
+async function sameVersion(r,refs,update){
+  const direct=await history(r,r.ref);
+  const same=direct.filter(v=>v.sha===r.before);
+  if(direct.some(v=>v.state==='open'&&v.sha!==r.before))return result('MOVED');
+  // 原 PR 和专用缩进分支不能有两个开放版本。关闭且不属本版的原分支历史不影响新版本。
+  const alt=r.ref+'-review';
+  const review=r.kind==='code'?await history(r,alt):[];
+  if(!same.length&&!review.length)return;
+  if(same.length+review.length!==1)return result('CONFLICT');
+  const pr=same[0]||review[0],ref=same.length?r.ref:alt;
+  const head=refs.get(ref);
+  if(head&&head!==pr.sha)return result('MOVED');
+  if(!head&&pr.state==='open')return result('MISSING');
+  const needed=[[r.baseRef,r.base]];
+  if(ref===alt)needed.push([head?ref:'refs/pull/'+pr.number+'/head',pr.sha]);
+  if(ref===alt&&update&&pr.state==='open')needed.push([r.ref,r.before]);
+  if(ref===alt||pr.merged_at)await fetch(r,needed);
+  if(ref===alt){
+    const {verifyProposalHead,updateProposalConflict}=await import('./proposal-conflict.mjs');
+    if(!await verifyProposalHead(r,pr.sha)){
+      if(!update||pr.state!=='open'||!updateProposalConflict)return result('MOVED');
+      const next=await updateProposalConflict(r,update.command,pr.sha,update.checkActive);
+      if(!next)return result('CONFLICT',pr.number);
+      const current=await tips(r);
+      if(next.ref!==ref||current.get(ref)!==next.head||current.get(r.baseRef)!==r.base||
+          current.get(r.ref)!==r.before)return result('MOVED');
+      const after=await sameVersion(r,current);
+      return after?.number===pr.number?after:result('MOVED');
+    }
+  }
+  return status(r,pr,ref);
+}
+
+async function mergedTree(r,base){
+  const output=await git(r,'merge-tree','--write-tree','--no-messages','-z',base,r.before);
+  const [tree,...records]=output.split('\0');
+  check(sha(tree)&&records.pop()==='');
+  if(records.length)return 'CONFLICT';
+  return tree===await git(r,'rev-parse',base+'^{tree}')?'UNCHANGED':'CHANGED';
+}
+
+async function processRepo(r,index,command,active,allowCreate){
+  const p=command.payload;
+  const checkActive=async()=>{
+    const account=await githubAccount(r.home);
+    check(account?.method==='gh'&&account.login===p.login&&Date.parse(command.expiresAt)>Date.now()&&
+      !active(p.task)&&!active(p.branchTask));
+  };
+  const refs=await tips(r);
+  r.base=refs.get(r.baseRef);
+  const source='refs/heads/'+r.branch;
+  const original=refs.get(source);
+  const tip=refs.get(r.ref);
+  if(tip&&tip!==r.before)return result('MOVED');
+  if(r.base){
+    const known=await sameVersion(r,refs,allowCreate&&tip&&{command,checkActive});
+    if(known)return known;
+  }
+  if(!tip)return result('MISSING');
+  if(!original)return result(r.base?'MISSING':'NO_DEVELOP');
+  const needed=[[r.ref,r.before],[source,original]];
+  if(r.base)needed.push([r.baseRef,r.base]);
+  await fetch(r,needed);
+  // 原任务可能从 main 开始，亦可能仅合入了新主线。即便提交号不同也不能错提主线或空变更。
+  if(original!==r.base&&await mergedTree(r,original)==='UNCHANGED')return result('UNCHANGED');
+  if(!r.base)return result('NO_DEVELOP');
+  const change=await mergedTree(r,r.base);
+  if(change==='UNCHANGED')return result(change);
+  if(!allowCreate)return result(change==='CONFLICT'?'CONFLICT':'MISSING');
+  let ref=r.ref,head=r.before;
+  if(change==='CONFLICT'){
+    const {prepareProposalConflict,verifyProposalHead}=await import('./proposal-conflict.mjs');
+    const prepared=await prepareProposalConflict(r,{command,index,active,checkActive});
+    if(!prepared)return result('CONFLICT');
+    check(prepared.ref===r.ref+'-review'&&await verifyProposalHead(r,prepared.head));
+    ({ref,head}=prepared);
+    if(await git(r,'rev-parse',head+'^{tree}')===await git(r,'rev-parse',r.base+'^{tree}'))return result('UNCHANGED');
+  }
+  const fresh=await tips(r);
+  if(fresh.get(r.ref)!==r.before||fresh.get(r.baseRef)!==r.base||fresh.get(ref)!==head||
+      fresh.get(source)!==original)return result('MOVED');
+  await checkActive();
+  // 创建失败可能是成功后的断线。任何情况都只读回一次，不能以返回编号代替远端核实。
+  const created=await api(r,'','.number',['head='+ref.slice(11),'base=develop',
+    'title=Steer '+p.task+' '+r.kind,'body=已完成研发流程，提交 develop 验收。原版本 '+r.before],'POST').catch(()=>null);
+  const current=await tips(r);
+  if(current.get(r.baseRef)!==r.base||current.get(r.ref)!==r.before||current.get(ref)!==head)return result('MOVED');
+  const after=await sameVersion(r,current);
+  check(after&&number(after.number)&&(created===null||after.number===created));
+  return after;
+}
+
+// 领取操作号只约束写操作。读取失败不能重发 POST，下一轮状态查询可以核对远端已经发生的操作。
+export async function executeProposal(home,command,active=()=>false){
+  const p=validateProposal(command);
+  pinsFor(home,p);
+  const identity=await githubAccount(home);
+  check(identity?.method==='gh'&&identity.login===p.login);
+  let allowCreate=p.op==='PROPOSE';
+  if(allowCreate){
+    const path=join(home,'steer-node','propose-'+command.operationId);
+    const text=JSON.stringify(p);
+    try{await writeFile(path,text,{flag:'wx',mode:0o600});}
+    catch(e){
+      check(e.code==='EEXIST'&&await readFile(path,'utf8')===text);
+      allowCreate=false;
+    }
+  }
+  const results=[];
+  for(const [index,row] of p.repositories.entries()){
+    let dir;
+    try{
+      check(Date.parse(command.expiresAt)>Date.now()&&!active(p.task)&&!active(p.branchTask));
+      dir=await mkdtemp(join(home,'steer-node','proposal-'));
+      const r={...row,meta:dir,home,method:'gh',url:'https://github.com/'+row.path+'.git',
+        ref:'refs/heads/steer/'+(p.continuations?.[index]?.branchTask??p.branchTask)+'/'+row.kind,
+        baseRef:'refs/heads/develop',before:p.heads[index]};
+      await git(r,'init','--bare','--quiet','--template=');
+      results.push(await processRepo(r,index,command,active,allowCreate));
+    }catch{results.push(result('ERROR'));}
+    finally{if(dir)await rm(dir,{recursive:true,force:true});}
+  }
+  return {results};
+}

@@ -9,6 +9,7 @@ import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {decoded,publishPacket,runtimeQuery,UUID,WORKER_KEY,workerTopics} from './worker-mqtt-transport.mjs';
 import {attachInput} from './development-run.mjs';
+import {isProposal,validateProposal,validProposalResults} from './branch-proposal.mjs';
 import {serveWorkerRuntime} from './worker-runtime-relay.mjs';
 
 const HASH = /^[a-f0-9]{64}$/;
@@ -173,7 +174,11 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
        command.engineId!==engineId||command.engineEpoch!==engineEpoch||!UUID.test(operationId)||
        operationId!==traceId||!WORKER_KEY.test(worker)||!currentCredential(worker)||
        !(Date.parse(createdAt)<=Date.now()+30000&&Date.parse(expiresAt)>Date.now()))return;
-    await publishPacket(client,workerTopics(engineId,worker).down,{...command,requestId:operationId},60);
+    const packet={...command,requestId:operationId};
+    if(isProposal(payload.op)){
+      try{validateProposal(packet);}catch{return;}
+    }
+    await publishPacket(client,workerTopics(engineId,worker).down,packet,60);
   }
 
   function message(topic,bytes,packet) {
@@ -183,10 +188,15 @@ export function workerMqttHub({home,native,handle,settings,client,send,signal,lo
     if (signal.aborted || !WORKER_KEY.test(workerKey)) return true;
     const data = decoded(packet,bytes);
     if(data?.type==='BRANCH_CLEANUP_RESULT'){
+      if(isProposal(data.op)&&(!validProposalResults(data.results)||data.local!==undefined||
+          !UUID.test(data.task)||!ID.test(data.event)))return true;
       if(data.engineId===engineId && data.engineEpoch===engineEpoch && data.workerKey===workerKey &&
           currentCredential(workerKey) && Array.isArray(data.results) && data.results.length<=32){
         send(data.type,data.requestId,{clientId:settings.clientId,workerKey,task:data.task,event:data.event,
-          op:data.op,results:data.results,local:data.local},data.requestId).catch(()=>log('分支清理回执转发失败'));
+          op:data.op,results:data.results,local:data.local},data.requestId).then(()=>{
+            // 区分 Worker 结果已发送与服务端已确认，日志只保留事件号和逐仓枚举。
+            if(isProposal(data.op))log?.('研发提审回执已发送 event='+data.event+' '+data.results.map(r=>r.state).join(','));
+          }).catch(()=>log?.('分支核对回执转发失败'));
       }
       return true;
     }

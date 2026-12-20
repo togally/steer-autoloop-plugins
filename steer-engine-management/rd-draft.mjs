@@ -36,7 +36,8 @@ function binding(scope,decisions=scope.input.userDecisions){
   const pins=repos.map((r,n)=>{
     const row=i.repositories[n];
     if(r.kind!==row.kind||r.path!==row.path||r.branch!==row.branch||r.prefix!==r.kind+'/'+r.path||
-      r.ref!=='refs/heads/steer/'+task+'/'+r.kind||r.tree||!/^[a-f0-9]{40}$/.test(r.before)||
+      r.ref!=='refs/heads/steer/'+(i.branchPolicy.continuations?.[n]?.branchTask??i.branchPolicy.branchTask??task)+'/'+r.kind||
+      r.tree||!/^[a-f0-9]{40}$/.test(r.before)||
       (r.remote!==''&&r.remote!==r.before)||
       r.dir!==join(scope.cwd,r.prefix)||dirname(r.meta)!==dirname(scope.cwd)||!/^git-[a-zA-Z0-9]{6}$/.test(basename(r.meta)))invalid();
     return [r.prefix,r.branch,r.ref,r.before,r.remote,r.method];

@@ -65,7 +65,9 @@ function binding(scope){
       due.push({id:item.id,title:label(item.title,due.length+1),titleHash:hash(item.title),pairedWith:item===row?'':row.id});
     }
   }
-  return {task:i.task,step:i.step,template:i.config.key,requirement,repos,due};
+  const revision=i.branchPolicy.branchTask;
+  return {task:i.task,step:i.step,template:i.config.key,requirement,repos,due,
+    ...(revision&&revision!==i.task&&{branchTask:revision})};
 }
 
 function checkedDirectory(path,mode){
