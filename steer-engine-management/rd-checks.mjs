@@ -12,7 +12,7 @@ import {checkBrowser,probeBrowser,maxHtml} from './rd-browser.mjs';
 import {verificationStep} from './rd-frontend.mjs';
 import {checkJava,javaCheckSeconds,probeJava,sourceDigest,withJavaSlot} from './rd-java.mjs';
 import {DeliveryError,git} from './development-github.mjs';
-import {prototypeRequired,htmlRequired,qualityRules} from './development-preflight.mjs';
+import {prototypeRequired,htmlRequired,qualityRules,frontendRecheckAllowed} from './development-preflight.mjs';
 
 export class EnvironmentUnavailable extends DeliveryError {}
 const tools={checkBrowser,probeBrowser,checkJava,probeJava};
@@ -209,7 +209,8 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     (plan.deferred?'独立 PostgreSQL 正忙，尚未预检。先核对代码，实际测试时自动排队。':'JDK 21、离线 Maven 和独立 PostgreSQL 已就绪。')+
     '在工作区执行 '+plan.repos.map(r=>'sh .steer-verify.sh "'+r.prefix+'"').join(' 或 ')+
     '，只传实际仓库相对目录。验收器忙时会自动排队，等待结束仍占用不扣次数。等待脚本给出结果，勿重复启动。'+
-    '交付变更前每个改动的 Java 仓库都需通过，修改后请再测。';
+    '交付变更前每个改动的 Java 仓库都需通过，修改后请再测。'+
+    (frontendRecheckAllowed(scope.input)?'原版复验时需在本轮逐仓执行以上所有 Java 核验，版本不变也须全部通过。':'');
   if(plan.deferred)job.rule.prompt+='\n隔离库占用不是测试失败。等待验收工具返回结果，不要重复派单或因排队交回。即使只提交评审报告，给出通过结论前也必须跑本轮原件。';
   job.rule.prompt+='\n'+prompt+' 在本轮工作区根目录串行运行。验收器在沙箱外隔离执行，不能凭本地 which 结果判断缺少工具。'+
     '不访问系统浏览器、Docker、本机凭据或外部环境。'+
@@ -375,6 +376,9 @@ export function validateChecks(scope,initial,blocked,allowRepair=false){
   const check=scope.verification;
   if(!check)return;
   const {plan,evidence,failures}=check;
+  // 原版复验没有改动文件，仍须逐仓核对本轮节点的实际输入与通过记录。
+  const recheck=plan.kind==='java'&&frontendRecheckAllowed(scope.input)&&initial.outcome==='completed'&&
+    JSON.parse(initial.evidence).implementation==='rechecked';
   const results=[],failed=[],missing=[];
   // 业务未完成与实测结果分开。只使用最终交付字节对应的节点证据，不把模型的说明当作测试错误。
   delete initial.checks;
@@ -404,6 +408,10 @@ export function validateChecks(scope,initial,blocked,allowRepair=false){
     for(const r of plan.repos){
       const changed=initial.files.some(f=>f.name.startsWith(r.prefix+'/')&&scope.originalFiles?.get(f.name)!==f.sha256);
       const record=evidence.get(r.prefix),failure=failures?.get(r.prefix);
+      if(recheck){
+        requireProof(!changed&&sameInputs(scope,r,[],record),record,sameInputs(scope,r,[],failure)?failure:null);
+        continue;
+      }
       if(plan.verify){
         // 验证岗位通常只交报告。已用的工具仍须校验原件，不能靠省略代码清单消除失败。
         if(!plan.required&&!record&&!failure)continue;

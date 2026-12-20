@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
 import {chmodSync,existsSync,linkSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,
   renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {checkFieldProof,fieldInstructions,prepareFieldProof} from '../steer-engine-management/rd-field-proof.mjs';
+import {checkFieldProof,fieldInstructions,prepareFieldProof,refreshFieldProof} from '../steer-engine-management/rd-field-proof.mjs';
 import {confirmQuality} from '../steer-engine-management/rd-quality.mjs';
 
 const read=path=>JSON.parse(readFileSync(path,'utf8'));
@@ -32,9 +33,10 @@ function fixture(t){
   return {cwd,home,parent,dir,scope,attempt};
 }
 
-async function pending(t){
+async function pending(t,setupGit){
   const setup=fixture(t);
   const {scope,dir}=setup;
+  if(setupGit)await setupGit(scope);
   await prepareFieldProof(scope);
   assert.match(fieldInstructions(scope),/暂未收到/);
   const request=join(dir,readdirSync(dir)[0]),doc=read(request);
@@ -217,31 +219,136 @@ test('过期请求生成独立新请求，已准备的旧回执随即失效',asy
   assert.throws(()=>checkFieldProof(s,manifest(s)),refused);
 });
 
-test('最终交付入口拒绝假通过，真实外部回执与首件逐字一致时才允许生成本轮归档',async t=>{
-  const {createHash}=await import('node:crypto');
+test('有效新申请在工具准备期间或短等期间收到结果，本事件即可核验，无需另起一轮',async t=>{
+  for(const before of [true,false]){
+    const {scope,path,proof,manifest,claim}=await pending(t);
+    if(before)write(path,proof);
+    const refreshing=refreshFieldProof(scope);
+    if(!before)write(path,proof);
+    await refreshing;
+    const packet=manifest(scope);
+    assert.ok(packet.quality.items.every(item=>fieldInstructions(scope).includes(item.evidence)));
+    const collect=checkFieldProof(scope,packet,{defer:true});
+    assert.ok(!existsSync(claim));
+    collect();
+    assert.equal(read(claim).event,scope.event);
+  }
+});
+
+test('短等可取消，旧单、无效回执或已掉换的请求不补等、不重签、不领取',async t=>{
+  const {scope,attempt,request,doc,claim,path,proof}=await pending(t);
+  const controller=new AbortController();
+  const refreshing=refreshFieldProof(scope,controller.signal);
+  controller.abort();
+  await assert.rejects(refreshing,{name:'AbortError'});
+  const retry=attempt();
+  await prepareFieldProof(retry);
+  await refreshFieldProof(retry,AbortSignal.timeout(300));
+  assert.match(fieldInstructions(retry),/暂未收到/);
+  write(path,{...proof,nonce:'0'.repeat(64)});
+  await refreshFieldProof(retry,AbortSignal.timeout(300));
+  assert.match(fieldInstructions(retry),/未通过核对/);
+  write(request,{...doc,nonce:'1'.repeat(64)});
+  await refreshFieldProof(scope,AbortSignal.timeout(300));
+  assert.match(fieldInstructions(scope),/未通过核对/);
+  assert.equal(read(request).nonce,'1'.repeat(64));
+  assert.ok(!existsSync(claim));
+});
+
+function setupReport(s,packet){
+  s.name='steer-result-6-1.json';
+  s.doc=join(s.home,'history-'+s.event);
+  mkdirSync(s.doc);
+  s.input.ledger=[];
+  s.readSet={index:[],files:[]};
+  s.repos.forEach(r=>r.prefix=r.kind+'/'+r.path);
+  const body=packet.quality.items.map(i=>i.evidence).join('\n');
+  const name='联调核对.txt',sha256=createHash('sha256').update(body).digest('hex');
+  writeFileSync(join(s.cwd,name),body);
+  write(join(s.cwd,s.name),{...packet,evidence:'逐项核对当前设备入库与跨店操作结果',files:[{name,sha256}],handoff:[]});
+}
+
+test('同步归档入口缺少最终 Git 树核对，有无实测回执都不能结案或占用回执',async t=>{
   const {prove}=await import('../steer-engine-management/development-work.mjs');
   const {scope,path,proof,manifest,claim,attempt}=await pending(t);
-  const setup=s=>{
-    s.name='steer-result-6-1.json';
-    s.doc=join(s.home,'history-'+s.event);
-    mkdirSync(s.doc);
-    s.input.ledger=[];
-    s.readSet={index:[],files:[]};
-    s.repos.forEach(r=>r.prefix=r.kind+'/'+r.path);
-    const packet=manifest(s);
-    const body=packet.quality.items.map(i=>i.evidence).join('\n');
-    const name='联调核对.txt',sha256=createHash('sha256').update(body).digest('hex');
-    writeFileSync(join(s.cwd,name),body);
-    write(join(s.cwd,s.name),{...packet,evidence:'逐项核对当前设备入库与跨店操作结果',files:[{name,sha256}],handoff:[]});
-  };
   const rerun=attempt();
-  setup(scope);
+  setupReport(scope,manifest(scope));
   assert.throws(()=>prove(scope,'仓库验收记录'),refused);
   assert.ok(!existsSync(claim));
   write(path,proof);
   await prepareFieldProof(rerun);
-  setup(rerun);
-  const receipt=prove(rerun,'仓库验收记录');
+  setupReport(rerun,manifest(rerun));
+  assert.throws(()=>prove(rerun,'仓库验收记录'),/最终交付版本/);
+  assert.ok(!existsSync(claim));
+});
+
+test('隔离 Git 多仓交付只接受实测原树或原合并树，代码、文档变化及取消均不领取',async t=>{
+  const {checkout}=await import('../steer-engine-management/development-github.mjs');
+  const {deliver}=await import('../steer-engine-management/development-work.mjs');
+  const original=process.env.PATH,real=execFileSync('which',['git'],{encoding:'utf8'}).trim();
+  t.after(()=>{process.env.PATH=original;});
+  let git;
+  const batch=await pending(t,async s=>{
+    const root=s.home;
+    git=(...args)=>execFileSync(real,['-C',root,'-c','user.name=Test','-c','user.email=test@example.org',...args],
+      {encoding:'utf8',stdio:'pipe'}).trim();
+    mkdirSync(join(root,'shop'));
+    for(const [n,r] of s.input.repositories.entries()){
+      const dir='seed'+n,remote=r.path+'.git',file=n?'guide.md':'app.js';
+      git('init','-b',r.branch,dir);
+      const commit=(name,content)=>{
+        writeFileSync(join(root,dir,name),content);
+        git('-C',dir,'add',name);
+        git('-C',dir,'commit','-m','fixture');
+        return git('-C',dir,'rev-parse','HEAD');
+      };
+      const base=commit(file,'initial\n'),branch='steer/'+s.task+'/'+r.kind;
+      git('-C',dir,'switch','-c',branch);
+      const before=commit(file,'ready\n');
+      git('-C',dir,'switch',r.branch);
+      if(!n)commit('upstream.js','upstream\n');
+      git('clone','--bare',dir,remote);
+      s.input.branchPolicy.heads[n]=[base,before];
+    }
+    // 所有读写都重定向到本测试的裸仓库，禁止网络协议。
+    writeFileSync(join(root,'git'),'#!/bin/sh\nexport GIT_ALLOW_PROTOCOL=file\nexec "'+real+
+      '" -c "url.file://'+root+'/.insteadOf=https://github.com/" "$@"\n',{mode:0o700});
+    writeFileSync(join(root,'gh'),'#!/bin/sh\n[ "$4" = user ] && echo fixture\n',{mode:0o700});
+    process.env.PATH=root+':'+original;
+    await checkout(s);
+  });
+  const {scope,attempt,manifest,path,proof,claim}=batch;
+  const [code,docs]=scope.repos;
+  assert.ok(code.tree);
+  assert.equal(docs.tree,undefined);
+  const tip=r=>git('-C',r.path+'.git','rev-parse',r.ref);
+  write(path,proof);
+  for(const [n,file] of ['app.js','guide.md',null].entries()){
+    const s={...attempt(),event:String(502+n),cwd:batch.cwd};
+    await checkout(s);
+    await prepareFieldProof(s);
+    setupReport(s,manifest(s));
+    if(file){
+      const name=s.repos[n].prefix+'/'+file,body='changed after verification\n';
+      writeFileSync(join(s.cwd,name),body);
+      const doc=read(join(s.cwd,s.name));
+      doc.files.push({name,sha256:createHash('sha256').update(body).digest('hex')});
+      write(join(s.cwd,s.name),doc);
+      await assert.rejects(deliver(s,'隔离验收完成',async()=>{}),/最终交付与独立实测版本不一致/);
+    }else{
+      const controller=new AbortController();
+      s.checkActive=()=>controller.abort();
+      await assert.rejects(deliver(s,'隔离验收完成',async()=>{},controller.signal),{name:'AbortError'});
+    }
+    assert.ok(!existsSync(claim));
+    for(const r of scope.repos)assert.equal(tip(r),r.before);
+  }
+  await refreshFieldProof(scope);
+  setupReport(scope,manifest(scope));
+  const receipt=await deliver(scope,'隔离验收完成',async()=>{});
   assert.equal(JSON.parse(receipt.output).quality.items.length,2);
-  assert.equal(read(claim).event,rerun.event);
+  assert.equal(read(claim).event,scope.event);
+  assert.equal(tip(docs),docs.before);
+  assert.equal(git('-C',code.path+'.git','rev-parse',code.ref+'^{tree}'),code.tree);
+  assert.equal(git('-C',code.path+'.git','log','-1','--format=%P',code.ref),code.before+' '+code.base);
 });
