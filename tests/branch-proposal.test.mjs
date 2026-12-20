@@ -351,3 +351,28 @@ test('部分合入后只给已合并仓库开新分支，其余旧申请按新�
   await assert.rejects(prepare(continuations,heads),/派单版本/);
   assert.equal(tip(ref),'');
 });
+
+test('开发分支快进后检查预合并父链，旧基准不掩盖冲突，也不重发申请',async t=>{
+  const {run,rows,pr,initial,head,git,remote,update,count}=fixture(t);
+  const tree=git(remote,'rev-parse',head+'^{tree}');
+  const previous=git(remote,'commit-tree',tree,'-p',initial,'-p',head,'-m','old preview');
+  rows([pr({baseSha:initial,merge_commit_sha:previous})]);
+  assert.equal((await run()).state,'MOVED');
+  update('refs/pull/31/merge',previous);
+  assert.deepEqual(await run(),{state:'OPEN',number:31});
+  const other=git(remote,'commit-tree',tree,'-p',head,'-p',initial,'-m','wrong preview');
+  update('refs/pull/31/merge',other);
+  rows([pr({baseSha:initial,merge_commit_sha:other})]);
+  assert.equal((await run()).state,'MOVED');
+  assert.equal(count(),0);
+});
+
+test('旧申请显示可合并时仍检查实际 develop 的新冲突',async t=>{
+  const {run,rows,pr,initial,head,git,remote,update,count}=fixture(t,{develop:'other change\n'});
+  const tree=git(remote,'rev-parse',head+'^{tree}');
+  const previous=git(remote,'commit-tree',tree,'-p',initial,'-p',head,'-m','preview');
+  update('refs/pull/31/merge',previous);
+  rows([pr({baseSha:initial,merge_commit_sha:previous})]);
+  assert.deepEqual(await run(),{state:'CONFLICT',number:31});
+  assert.equal(count(),0);
+});

@@ -122,6 +122,23 @@ async function fetch(r,refs){
     check(await git(r,'rev-parse','--verify','refs/steer-check/'+n+'^{commit}')===head);
 }
 
+// GitHub 的开放申请可能仍在报告创建时的基准。只允许有历史预合并对象可查的基准快进，
+// 在最新 develop 上重算冲突，并再次核对远端两端。此处绝不推送或认定已经合入。
+async function checkAdvancedBase(r,value,ref){
+  if(!sha(value.merge_commit_sha))return result('MOVED');
+  const preview='refs/pull/'+value.number+'/merge';
+  const named=await git(r,'ls-remote','--refs',r.url,preview);
+  if(named!==value.merge_commit_sha+'\t'+preview)return result('MOVED');
+  await fetch(r,[[ref,value.sha],[r.baseRef,r.base],[preview,value.merge_commit_sha]]);
+  if(await git(r,'show','-s','--format=%P',value.merge_commit_sha)!==value.baseSha+' '+value.sha||
+     await git(r,'merge-base','--all',value.baseSha,r.base)!==value.baseSha)return result('MOVED');
+  const change=await mergedTree({...r,before:value.sha},r.base);
+  const latest=await tips(r);
+  if(latest.get(ref)!==value.sha||latest.get(r.baseRef)!==r.base||
+      latest.get(r.ref)!==r.before||change==='UNCHANGED')return result('MOVED');
+  return result(change==='CONFLICT'?'CONFLICT':value.draft?'DRAFT':'OPEN',value.number);
+}
+
 async function status(r,pr,ref){
   if(pr.state==='closed'){
     if(!pr.merged_at)return result('CLOSED',pr.number);
@@ -133,7 +150,8 @@ async function status(r,pr,ref){
     if(n)await delay(750);
     const value=await api(r,'/'+pr.number,projection);
     check(matches(r,value,ref.slice(11))&&value.number===pr.number);
-    if(value.sha!==pr.sha||value.baseSha!==r.base||value.state!=='open')return result('MOVED');
+    if(value.sha!==pr.sha||value.state!=='open')return result('MOVED');
+    if(value.baseSha!==r.base)return checkAdvancedBase(r,value,ref);
     if(value.draft)return result('DRAFT',pr.number);
     if(typeof value.mergeable==='boolean')return result(value.mergeable?'OPEN':'CONFLICT',pr.number);
   }
