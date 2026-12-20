@@ -325,6 +325,8 @@ export async function checkout(scope) {
     scope.repos.push(r);
   }
   // 先校验整组，再持久化基线。空租约确保并发创建不会覆盖现有分支。
+  if(input.scopeReceiptEvent!==undefined&&scope.repos.some(r=>!r.remote))
+    throw new DeliveryError('原任务分支已不存在，岗位复核不能重建分支');
   if (policy && !input.kickoff) {
     if (!saved) writeFileSync(pinFile,JSON.stringify(pins),{flag:'wx',mode:0o600});
     const verify=async r=>{

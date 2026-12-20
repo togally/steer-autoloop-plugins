@@ -1,3 +1,4 @@
+import {scopeNothing,requireScopeResult,checkScopeSource} from './rd-scope-receipt.mjs';
 import {reviewInput} from './rd-review-input.mjs';
 import {checkFrontendRecheck} from './rd-recheck.mjs';
 import {appendConflictDraft} from './rd-reconcile.mjs';
@@ -351,6 +352,7 @@ export async function prepareGithub(scope,job) {
   configureRepair(scope,job);
   await prepareMigration(scope,job);
   await checkout(scope);
+  await checkScopeSource(scope,file);
   await prepareFieldProof(scope);
   job.rule.cwd=scope.cwd;
   await selectJavaSkill(scope,job);
@@ -477,6 +479,11 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
   });
   if (!result) throw new DeliveryError('交付清单或摘要无效，没有执行 GitHub 推送');
   const {data:initial,claim}=result;
+  const scopeOnly=payload?.outcome==='nothing'||scope.input.scopeReceiptEvent!==undefined&&!explicitBlock(initial);
+  if(scopeOnly){
+    if(payload?.outcome==='nothing'&&!scopeNothing(scope,payload))throw new DeliveryError('本轮不能交付空结果');
+    requireScopeResult(scope,initial);
+  }
   // 沟通和未完成步骤只交工作台，不把试做内容推进任务分支。
   const unfinished=initial.outcome==='blocked'||initial.outcome==='needs_input';
   if(!eligible&&!scope.input.quality)validateChecks(scope,initial,unfinished);
@@ -489,7 +496,7 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
     }
   }
   const readOnly=scope.input.kickoff||unfinished;
-  const github=readOnly?scope.repos?.map(r=>[r.before,r.before]):await planPush(scope,initial.files,{verifiedOnly:!!claim});
+  const github=readOnly?scope.repos?.map(r=>[r.before,r.before]):await planPush(scope,initial.files,{verifiedOnly:!!claim||scopeOnly});
   if(!readOnly&&scope.input.documentationDelivery===1){
     initial.documentRepository=await documentRepository(scope,initial.files,github);
   }else if(!readOnly&&scope.input.codeDelivery===1){
