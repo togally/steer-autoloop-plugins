@@ -1,3 +1,4 @@
+import {reviewInput} from './rd-review-input.mjs';
 import {checkFrontendRecheck} from './rd-recheck.mjs';
 import {appendConflictDraft} from './rd-reconcile.mjs';
 import {prepareUi} from './rd-ui.mjs';
@@ -354,7 +355,7 @@ export async function prepareGithub(scope,job) {
   job.rule.cwd=scope.cwd;
   await selectJavaSkill(scope,job);
   await appendConflictDraft(scope);
-  prepareHandoff(scope,job,scope.inputs);
+  prepareHandoff(scope,job,scope.inputs,await reviewInput(scope));
   if (job.rule.skill) {
     // 沙箱只能访问本轮目录。只复制所选 Skill 的普通文件，不扩大执行器读取范围。
     const local=mkdtempSync(join(scope.cwd,'.steer-skill-'));
