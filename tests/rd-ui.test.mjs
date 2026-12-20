@@ -100,6 +100,50 @@ test('只有正式可编辑的普通前端和测试派单收到工具，授权�
   }
 });
 
+test('后端返工须有后续复审和有效界面仓，离线自测不能改变原分支或正式 Java 检查',async t=>{
+  const {scope,job,start,page,request,cwd,baseDir}=await fixture(t);
+  const web=scope.repos[0],manifest=join(web.dir,'package.json');
+  const server={kind:'code',prefix:'code/example/server',dir:join(cwd,'code/example/server')};
+  await mkdir(server.dir);
+  scope.repos.unshift(server);
+  Object.assign(scope.input,{config:{key:8,stepType:'rd.develop'},step:0,returnToReview:3,
+    codeReviewEvent:'1000000000000000001'});
+  scope.verification={plan:{kind:'java'}};
+  const denied=async(patch={},repos=scope.repos)=>{
+    assert.equal(await prepareUi({...scope,repos,input:{...scope.input,...patch}},job),undefined);
+  };
+  await denied();
+  await mkdir(manifest);
+  await denied();
+  await rm(manifest,{recursive:true});
+  const external=join(baseDir,'package.json');
+  await writeFile(external,'{}');
+  await symlink(external,manifest);
+  await denied();
+  await unlink(manifest);
+  await writeFile(manifest,'{}');
+  for(const patch of [{kind:'docs'},{prefix:'code/example/other'},{dir:baseDir}])
+    await denied({},[server,{...web,...patch}]);
+  for(const patch of [{step:-1},{step:0.5},{step:'0'},{step:3},{step:4},{returnToReview:null},
+    {returnToReview:'3'},{returnToReview:Number.MAX_SAFE_INTEGER+1},{config:{key:8,stepType:'rd.design'}},
+    {codeDelivery:undefined},{branchPolicy:{skill:'@role/steer-branch-integration'}},{readOnly:true},
+    {authorizedAction:true},{authorization:{}},{quality:{documentScope:true}},{review:{}},{repair:{}}])
+    await denied(patch);
+  for(const codeReviewEvent of [undefined,1,'','0','01','-1','1.5',' 1','1x'])await denied({codeReviewEvent});
+  assert.equal(await prepareUi(scope,{...job,agent:{access:'read'}}),undefined);
+  assert.deepEqual(await readdir(cwd),['code']);
+  assert.equal(job.rule.prompt,'');
+  const before=structuredClone(scope);
+  const handle=await start();
+  assert.match(job.rule.prompt,/可选离线/);
+  await writeFile(page,example);
+  assert.match(await request(1),/离线自测通过/);
+  assert.deepEqual(calls.map(call=>call.html),[example]);
+  assert.deepEqual(scope,before);
+  await handle.close();
+  assert.deepEqual((await readdir(cwd)).sort(),['.steer-ui.html','code']);
+});
+
 test('仅把单文件和经校验的操作传给隔离浏览器，结果不写入正式检查',async t=>{
   const {scope,job,page,start,invoke,cwd}=await fixture(t);
   scope.verification={plan:{kind:'java'}};

@@ -57,6 +57,28 @@ fi
 `;
 }
 
+function codeRoot(cwd,repo){
+  return repo.kind==='code'&&/^code\/[\w-]+\/[\w-][\w.-]*$/.test(repo.prefix)&&repo.dir===join(cwd,repo.prefix);
+}
+
+// 后端仅在携带复审事件、需要回到后续审查且工作区含界面工程时使用同一离线工具。
+function backendRework(i){
+  return i.config.key===8&&Number.isSafeInteger(i.step)&&i.step>=0&&
+    Number.isSafeInteger(i.returnToReview)&&i.returnToReview>i.step&&
+    typeof i.codeReviewEvent==='string'&&/^[1-9]\d{0,18}$/.test(i.codeReviewEvent);
+}
+
+async function hasWebProject({repos,cwd}){
+  for(const repo of repos){
+    if(!codeRoot(cwd,repo))continue;
+    const path=join(repo.dir,'package.json');
+    try{
+      if(await realpath(path)===path&&(await lstat(path)).isFile())return true;
+    }catch{/* 无清单的仓库不提供界面环境。 */}
+  }
+  return false;
+}
+
 function allowed(scope,job){
   const i=scope?.input,c=i?.config;
   if(!scope?.draftWorker||!i?.handoff||i.githubDelivery!==true||i.authorizedAction!==false||
@@ -65,14 +87,13 @@ function allowed(scope,job){
     i.readOnly||i.rerunOf||i.repair||i.review||scope.inquiry||!c||typeof job?.rule?.prompt!=='string'||
     !['edit','full'].includes(job.agent?.access))return false;
   const type=c.stepType||c.type;
-  const develop=type==='rd.develop'&&c.key===24&&i.codeDelivery===1&&i.branchPolicy?.skill==='@role/steer-branch-management';
+  const develop=type==='rd.develop'&&(c.key===24||backendRework(i))&&i.codeDelivery===1&&i.branchPolicy?.skill==='@role/steer-branch-management';
   if(!develop&&!verificationStep(i))return false;
   const {task,cwd,baseDir}=scope;
   return task===i.task&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(task)&&
     /^round-[A-Za-z0-9]{6}$/.test(basename(dirname(cwd)))&&
     cwd===join(baseDir,'.steer-tasks',task,basename(dirname(cwd)),'workspace')&&
-    scope.repos?.some(r=>r.kind==='code'&&/^code\/[\w-]+\/[\w-][\w.-]*$/.test(r.prefix)&&
-      r.dir===join(cwd,r.prefix));
+    scope.repos?.some(r=>codeRoot(cwd,r));
 }
 
 const same=(a,b)=>a.dev===b.dev&&a.ino===b.ino;
@@ -110,6 +131,7 @@ export async function prepareUi(scope,job,{signal}={}){
     if(signal?.aborted||!allowed(scope,job))return;
     root=await lstat(scope.cwd);
     if(!root.isDirectory()||await realpath(scope.cwd)!==scope.cwd)return;
+    if(backendRework(scope.input)&&!await hasWebProject(scope))return;
   }catch{return;}
   const {cwd}=scope;
   const token='.steer-ui-'+randomBytes(12).toString('hex');
@@ -190,6 +212,8 @@ export async function prepareUi(scope,job,{signal}={}){
       '生成工作区根 .steer-ui.html（最多 12 MiB）。不访问网络、账号、存储或本机服务。不要启动浏览器。'+
       '在根目录执行 sh .steer-ui.sh --help，再串行运行 sh .steer-ui.sh --steps Tab "focus:查看" Enter "text:详情"（替换为实际操作）。'+
       '由节点隔离浏览器检查 1280×800 和 375×667，每轮最多 '+maxRuns+' 次。先核实构建成功，再合并路径自测，至少留两次给最终版。耗时和渲染次数须用页面内的明确断言核对，工具只返回断言结果。仅作离线排错，不能证明源码一致、真实联调或替代正式检查。不要交付该文件和工具。';
+    if(backendRework(scope.input))job.rule.prompt+='\n后端复审涉及界面时，只读使用本轮前端组件，临时回放文件放在工作区根，不改前端仓库。'+
+      '用隔离测试核对服务序列化结果，再离线回放。若只能使用相同字段和值的合成样本，须分别注明两段证据和差异，不得声称直连服务。';
     signal?.addEventListener('abort',close,{once:true});
     expiry=setTimeout(close,4*60*60*1000);
     expiry.unref();
