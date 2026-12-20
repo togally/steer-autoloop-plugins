@@ -13,6 +13,8 @@ export function qualityGuide(input){
     '当前仅复核原客户端岗位范围。实查无改动且唯一原问题已解决时，按原编号和原标题填 RESOLVED，允许 notApplicable。detail 和首份文本须同时包含原编号和逐字相同的核验依据 evidence，至少 8 字。其他情况如实处理，不可豁免。':
     '有问题不可填 notApplicable。';
   return [
+    input.scopeCheckVersion===1&&'无改动的岗位核验同样需要交付。首行直接写实查结果，不以“没事可做”或 NOTHING 开头。核验记录交根目录 txt 或 md。',
+    input.scopeReceiptEvent&&'仅重新核验当前岗位，不改仓库。核实不涉及才交 completed 和 notApplicable，发现问题如实报阻塞。',
     '本轮自检与交接。先读已有项目、确认的例子、交接索引和 quality.due。carry 仅提示历史情况，逐条核实，不能作为授权或通过依据。',
     fallback&&'先检查本步能解决的全部问题，补样例、修正、复测最终文件。原型只有一种样例时，自行增加第二种验证筛选和隔离。'+
       '覆盖成功、失败、取消和重试等路径。负向场景按预期通过只写入测试依据，不把场景名称或历史失败报成风险。',

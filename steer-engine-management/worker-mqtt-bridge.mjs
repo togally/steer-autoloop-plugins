@@ -1,3 +1,4 @@
+import {scopeNothing} from './rd-scope-receipt.mjs';
 import {confirmed} from './branch-rounds.mjs';
 import {preparationGate} from './worker-preparation.mjs';
 import {EnvironmentUnavailable} from './rd-checks.mjs';
@@ -43,7 +44,10 @@ export function deliveryGuard(rpc,run,signal,deadline){
 
 // 普通开发、自动返工和提审共用真实的取消检查。领取请求在接单后已经结束，交付须绑定新的请求。
 export function deliverRun(rpc,run,scope,payload,worker,request){
+  const nothing=payload.outcome==='nothing';
+  if(scope.delivery&&scope.scopeNothing!==nothing)throw new DeliveryError('同轮交付类型变化，请核查原回执');
   if(!scope.delivery){
+    scope.scopeNothing=nothing;
     const signal=AbortSignal.any([worker,request]);
     if(scope.input.githubDelivery)scope.checkActive=deliveryGuard(rpc,run,signal,scope.input.repair?.deadline);
     scope.delivery=deliver(scope,payload.summary,
@@ -225,7 +229,8 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
       packet.payload={outcome:'cancelled',summary:'模型额度耗尽，'+note+'。切换模型后重试或改派。'};
       packet.expiresAt=new Date(Date.now()+timeout).toISOString();
     }
-    if(kind==='run'&&req.url.endsWith('/result')&&scopes.has(run)&&payload?.outcome==='done'){
+    const scopeCheck=finishing&&scopeNothing(active,payload);
+    if(kind==='run'&&req.url.endsWith('/result')&&scopes.has(run)&&(payload?.outcome==='done'||scopeCheck)){
       try{
         const scope=scopes.get(run);
         if (scope.token!==token) return reply(res,401,{error:'运行凭证不匹配'});
@@ -237,7 +242,8 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
         }
         if(!proof&&(scope.inquiry||scope.input.handoff))throw new DeliveryError('未取得可核对的成果或交接记录');
         // 降为 blocked 时，用实测结论同步原生摘要，否则引擎无法核对同一份回执。
-        if(proof&&proof.summary!==payload.summary)packet.payload={...packet.payload,summary:proof.summary};
+        if(scopeCheck)packet.payload={outcome:'done',summary:proof.summary};
+        else if(proof&&proof.summary!==payload.summary)packet.payload={...packet.payload,summary:proof.summary};
         packet.proof=proof;
       }catch(error){
         if(finishing&&active.input.workDraft){
