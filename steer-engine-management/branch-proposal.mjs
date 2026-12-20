@@ -151,24 +151,37 @@ async function fetch(r,refs){
     check(await git(r,'rev-parse','--verify','refs/steer-check/'+n+'^{commit}')===head);
 }
 
-// GitHub 的开放申请可能仍在报告创建时的基准。只允许有历史预合并对象可查的基准快进，
-// 在最新 develop 上重算冲突，并再次核对远端两端。此处绝不推送或认定已经合入。
-async function checkAdvancedBase(r,value,ref){
-  if(!sha(value.merge_commit_sha))return result('MOVED');
-  const preview='refs/pull/'+value.number+'/merge';
-  const named=await git(r,'ls-remote','--refs',r.url,preview);
-  if(named!==value.merge_commit_sha+'\t'+preview)return result('MOVED');
-  await fetch(r,[[ref,value.sha],[r.baseRef,r.base],[preview,value.merge_commit_sha]]);
-  if(await git(r,'show','-s','--format=%P',value.merge_commit_sha)!==value.baseSha+' '+value.sha||
-     await git(r,'merge-base','--all',value.baseSha,r.base)!==value.baseSha)return result('MOVED');
+// 当前有冲突时 GitHub 可能已经移除旧的预合并引用。缺少该引用只能确认冲突，不能判为通过。
+async function checkMerge(r,value,ref){
+  const advanced=value.baseSha!==r.base,refs=[[ref,value.sha],[r.baseRef,r.base]];
+  let verifiedPreview=false;
+  if(advanced){
+    const preview='refs/pull/'+value.number+'/merge';
+    const named=await git(r,'ls-remote','--refs',r.url,preview);
+    if(named){
+      if(!sha(value.merge_commit_sha)||named!==value.merge_commit_sha+'\t'+preview)return result('MOVED');
+      refs.push([preview,value.merge_commit_sha]);
+      verifiedPreview=true;
+    }else if(value.mergeable!==false&&value.mergeable!==null||
+             value.merge_commit_sha!==null&&!sha(value.merge_commit_sha))return result('MOVED');
+  }
+  await fetch(r,refs);
+  if(verifiedPreview&&await git(r,'show','-s','--format=%P',value.merge_commit_sha)!==value.baseSha+' '+value.sha||
+     advanced&&await git(r,'merge-base','--all',value.baseSha,r.base)!==value.baseSha)return result('MOVED');
   const change=await mergedTree({...r,before:value.sha},r.base);
   const latest=await tips(r);
   if(latest.get(ref)!==value.sha||latest.get(r.baseRef)!==r.base||
       latest.get(r.ref)!==r.before||change==='UNCHANGED')return result('MOVED');
-  return result(change==='CONFLICT'?'CONFLICT':value.draft?'DRAFT':'OPEN',value.number);
+  if(change==='CONFLICT'){
+    const latestPr=await api(r,'/'+value.number,projection);
+    if(!matches(r,latestPr,ref.slice(11))||latestPr.number!==value.number||latestPr.state!=='open'||
+        latestPr.draft||latestPr.sha!==value.sha||![value.baseSha,r.base].includes(latestPr.baseSha))return result('MOVED');
+    return result('CONFLICT',value.number);
+  }
+  return verifiedPreview&&value.mergeable===true?result('OPEN',value.number):result('MOVED');
 }
 
-async function status(r,pr,ref){
+async function status(r,pr,ref,firstConflict){
   if(pr.state==='closed'){
     if(!pr.merged_at)return result('CLOSED',pr.number);
     // 分支合并后可能被删，squash 和 rebase 也不一定保留原提交。只认 GitHub 回读的合入提交与 develop 的祖先关系。
@@ -180,14 +193,16 @@ async function status(r,pr,ref){
     const value=await api(r,'/'+pr.number,projection);
     check(matches(r,value,ref.slice(11))&&value.number===pr.number);
     if(value.sha!==pr.sha||value.state!=='open')return result('MOVED');
-    if(value.baseSha!==r.base)return checkAdvancedBase(r,value,ref);
     if(value.draft)return result('DRAFT',pr.number);
-    if(typeof value.mergeable==='boolean')return result(value.mergeable?'OPEN':'CONFLICT',pr.number);
+    if(value.mergeable!==null&&typeof value.mergeable!=='boolean')return result('ERROR');
+    if(value.baseSha!==r.base||firstConflict||value.mergeable===false||value.mergeable===null&&n===2)
+      return checkMerge(r,value,ref);
+    if(value.mergeable===true)return result('OPEN',pr.number);
   }
   return result('ERROR');
 }
 
-async function sameVersion(r,refs,update){
+async function sameVersion(r,refs,update,firstConflict=false){
   const direct=await history(r,r.ref);
   const same=direct.filter(v=>v.sha===r.before);
   if(direct.some(v=>v.state==='open'&&v.sha!==r.before))return result('MOVED');
@@ -207,9 +222,9 @@ async function sameVersion(r,refs,update){
   if(ref===alt){
     const {verifyProposalHead,updateProposalConflict}=await import('./proposal-conflict.mjs');
     if(!await verifyProposalHead(r,pr.sha)){
-      if(!update||pr.state!=='open'||!updateProposalConflict)return result('MOVED');
+      if(!update||pr.state!=='open'||pr.draft||!updateProposalConflict)return result('MOVED');
       const next=await updateProposalConflict(r,update.command,pr.sha,update.checkActive);
-      if(!next)return result('CONFLICT',pr.number);
+      if(!next)return result('MOVED');
       const current=await tips(r);
       if(next.ref!==ref||current.get(ref)!==next.head||current.get(r.baseRef)!==r.base||
           current.get(r.ref)!==r.before)return result('MOVED');
@@ -217,7 +232,7 @@ async function sameVersion(r,refs,update){
       return after?.number===pr.number?after:result('MOVED');
     }
   }
-  return status(r,pr,ref);
+  return status(r,pr,ref,firstConflict);
 }
 
 async function mergedTree(r,base){
@@ -257,24 +272,33 @@ async function processRepo(r,index,command,active,allowCreate){
   if(change==='UNCHANGED')return result(change);
   if(!allowCreate)return result(change==='CONFLICT'?'CONFLICT':'MISSING');
   let ref=r.ref,head=r.before;
-  if(change==='CONFLICT'){
+  if(change==='CONFLICT'&&r.kind==='code'){
     const {prepareProposalConflict,verifyProposalHead}=await import('./proposal-conflict.mjs');
     const prepared=await prepareProposalConflict(r,{command,index,active,checkActive});
-    if(!prepared)return result('CONFLICT');
-    check(prepared.ref===r.ref+'-review'&&await verifyProposalHead(r,prepared.head));
-    ({ref,head}=prepared);
-    if(await git(r,'rev-parse',head+'^{tree}')===await git(r,'rev-parse',r.base+'^{tree}'))return result('UNCHANGED');
+    if(!prepared)return result('MOVED');
+    if(!prepared.unresolved){
+      check(prepared.ref===r.ref+'-review'&&await verifyProposalHead(r,prepared.head));
+      ({ref,head}=prepared);
+      if(await git(r,'rev-parse',head+'^{tree}')===await git(r,'rev-parse',r.base+'^{tree}'))return result('UNCHANGED');
+    }
   }
+  const firstConflict=change==='CONFLICT'&&ref===r.ref;
   const fresh=await tips(r);
   if(fresh.get(r.ref)!==r.before||fresh.get(r.baseRef)!==r.base||fresh.get(ref)!==head||
-      fresh.get(source)!==original)return result('MOVED');
+      fresh.get(source)!==original||firstConflict&&fresh.has(r.ref+'-review'))return result('MOVED');
+  if(firstConflict){
+    // 检出与冲突核对期间若已出现申请，沿用既有状态。不会因业务冲突重开已关闭的申请。
+    const existing=await sameVersion(r,fresh,undefined,true);
+    if(existing)return existing;
+  }
   await checkActive();
   // 创建失败可能是成功后的断线。任何情况都只读回一次，不能以返回编号代替远端核实。
   const created=await api(r,'','.number',['head='+ref.slice(11),'base=develop',
-    'title=Steer '+p.task+' '+r.kind,'body=已完成研发流程，提交 develop 验收。原版本 '+r.before],'POST').catch(()=>null);
+    'title=Steer '+p.task+' '+r.kind,'body='+(firstConflict?'当前与 develop 存在冲突，待修复并重新评审。':
+      '已完成研发流程，提交 develop 验收。')+'原版本 '+r.before],'POST').catch(()=>null);
   const current=await tips(r);
   if(current.get(r.baseRef)!==r.base||current.get(r.ref)!==r.before||current.get(ref)!==head)return result('MOVED');
-  const after=await sameVersion(r,current);
+  const after=await sameVersion(r,current,undefined,firstConflict);
   check(after&&number(after.number)&&(created===null||after.number===created));
   return after;
 }

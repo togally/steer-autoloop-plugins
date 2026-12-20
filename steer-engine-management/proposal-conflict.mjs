@@ -43,7 +43,8 @@ export async function verifyProposalHead(repo,head){
 async function publish(repo,prior,checkActive){
   const ref=repo.ref+'-review';
   let tree;
-  try{tree=await candidate(repo,!prior);}catch{return null;}
+  // 无法证明为纯缩进时保留真实冲突，允许首次送审原始版本。分支漂移或候选推送失败不走此分支。
+  try{tree=await candidate(repo,!prior);}catch{return prior?null:{unresolved:true};}
   // 固定作者时间，同一组输入在响应丢失后仍生成同一候选。
   const commitDate=await git(repo,'show','-s','--format=%cI',repo.before);
   const head=await git({...repo,commitDate},'commit-tree',tree,'-p',repo.before,'-p',repo.base,
