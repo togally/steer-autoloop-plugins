@@ -360,7 +360,7 @@ export function instructions(scope) {
 }
 
 // 只使用前面已核验、归档的字节。先为所有仓库制备提交，再逐个推送，不会把执行器私自暂存的内容带入。
-export async function planPush(scope, files) {
+export async function planPush(scope,files,{verifiedOnly=false}={}) {
   const results = [];
   if (files.some(f=>!scope.repos.some(r=>f.name.startsWith(r.prefix+'/')) &&
       !/^[^/]+[.](?:md|txt|json)$/.test(f.name))) throw new DeliveryError('请按对应仓库目录交付业务文件');
@@ -397,8 +397,11 @@ export async function planPush(scope, files) {
     }
     const tree=await git(r,'write-tree');
     if(!canDeliverTree(r,tree))throw new DeliveryError('合并树与本轮 Java 实测不一致，未推送');
+    // 独立验收针对的是检出树，包括主线合并结果。任何仓库多出修改都需重新实测。
+    const original=r.tree||await git(r,'rev-parse',r.before+'^{tree}');
+    if(verifiedOnly&&tree!==original)throw new DeliveryError('最终交付与独立实测版本不一致，未领取回执，未推送');
     r.after=r.before;
-    if (r.tree || tree!==await git(r,'rev-parse',r.before+'^{tree}')) {
+    if (r.tree || tree!==original) {
       r.after=await git(r,'commit-tree',tree,'-p',r.before,...(r.tree?['-p',r.base]:[]),'-m',
         'Steer '+scope.task+' '+r.kind+' step '+(scope.input.step+1)+' event '+scope.event);
     }

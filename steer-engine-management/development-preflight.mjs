@@ -158,6 +158,9 @@ export function documentationText(text){
   return body.length>=16&&/\p{L}/u.test(body)?body:'';
 }
 
+// 与普通开发契约共用岗位和实测类型。不开放评审和专门的修复步骤。
+const developerKinds=new Map([[8,'java'],[9,'general'],[24,'general']]);
+
 // 仅使用主流程重新下发的冻结版本，历史摘要、岗位名称和用户补充不是复验授权。
 // 允许同一步普通重试。评审指定返工、文档交付和需要实现或真实联调的问题仍走原流程。
 export function frontendRecheckAllowed(i){
@@ -169,17 +172,20 @@ export function frontendRecheckAllowed(i){
       chain.some(r=>!event(r?.event)||!oid(r.head)||!Number.isSafeInteger(r.step)||r.step<0||r.step===i.step)||
       new Set([a,...chain].map(r=>r.event)).size!==chain.length+1||
       new Set([a,...chain].map(r=>r.head)).size!==chain.length+1)return false;
+  // 兼容旧版前端字段。其他岗位必须取得显式绑定本岗位的原版授权。
+  const kind=developerKinds.get(c?.key);
+  if(!kind||q?.kind!==kind||(a.roleKey!==c.key&&!(c.key===24&&a.roleKey===undefined)))return false;
   return Number.isSafeInteger(a.repository)&&
     a.repository>=0&&Array.isArray(i.repositories)&&i.repositories[a.repository]?.kind==='code'&&
     i.mode==='auto'&&Number.isSafeInteger(i.attempt)&&i.attempt>1&&Number.isSafeInteger(i.step)&&i.step>=0&&
-    c?.key===24&&c.ask===false&&(c.stepType||c.type)==='rd.develop'&&i.codeDelivery===1&&i.documentationDelivery==null&&
+    c.ask===false&&(c.stepType||c.type)==='rd.develop'&&i.codeDelivery===1&&i.documentationDelivery==null&&
     i.githubDelivery===true&&!!i.handoff&&i.authorizedAction===false&&!i.authorization&&!i.deliveryOnly&&
     !i.kickoff&&!i.analysis&&!i.alignment&&!i.readOnly&&!i.migration&&!i.codeReview&&!i.review&&
     !i.repair&&!i.rerunOf&&i.returnToReview==null&&i.branchPolicy?.skill==='@role/steer-branch-management'&&
     Array.isArray(heads)&&heads.length===i.repositories.length&&
     heads.every(pair=>Array.isArray(pair)&&pair.length===2&&pair.every(oid))&&heads[a.repository][1]===(chain.at(-1)||a).head&&
-    q?.version===1&&q.kind==='general'&&q.development===true&&!q.documentScope&&!q.pairedChecks&&
-    Array.isArray(q.due)&&q.due.length>0&&q.due.every(d=>d?.kind==='general'&&!d.live&&!d.implementation&&
+    q?.version===1&&q.development===true&&!q.documentScope&&!q.pairedChecks&&
+    Array.isArray(q.due)&&q.due.length>0&&q.due.every(d=>(d?.kind==='general'||d?.kind===kind)&&!d.live&&!d.implementation&&
       !d.canTransfer&&!d.canSplit&&!d.pairedCheck&&!d.scheduled&&!d.scheduledReview&&!d.scheduledOptions);
 }
 
@@ -189,7 +195,7 @@ export function implementationIssue(manifest,repos,correction,documentation=fals
   if(!['implemented','blocked','notApplicable','rechecked'].includes(body?.implementation)||
      typeof body.detail!=='string'||body.detail.trim().length<8)return '请填写 implementation 和具体核验依据 detail';
   if(body.implementation==='rechecked'){
-    if(!recheck||documentation||correction||manifest.outcome!=='completed')return '本轮未开放前端原版复验';
+    if(!recheck||documentation||correction||manifest.outcome!=='completed')return '本轮未开放同岗原版复验';
     if(manifest.files?.length!==1||!/^[^/]+[.]txt$/.test(manifest.files[0]?.name))
       return '原版复验只交一份根目录 txt，改动实现时须按实际代码交付';
     return;
@@ -239,8 +245,8 @@ export function qualityRules(input){
       design&&(q.kind!=='general'||(input.config?.stepType||input.config?.type)!=='rd.design'||
         ![5,6,7].includes(input.config?.key)||input.review||input.repair||input.returnToReview!=null||input.rerunOf)||
       q.development!==undefined&&(!development||design||input.codeDelivery!==1||input.documentationDelivery!=null||
-        (input.config?.stepType||input.config?.type)!=='rd.develop'||![8,9,24].includes(input.config?.key)||
-        q.kind!==(input.config.key===8?'java':'general')||input.review||input.repair||input.returnToReview!=null||input.rerunOf)||
+        (input.config?.stepType||input.config?.type)!=='rd.develop'||!developerKinds.has(input.config?.key)||
+        q.kind!==developerKinds.get(input.config.key)||input.review||input.repair||input.returnToReview!=null||input.rerunOf)||
       q.documentScope!==undefined&&(q.documentScope!==true||q.kind!=='general'||
         (input.config?.stepType||input.config?.type)!=='rd.verify'||![10,11,12,14,22,23].includes(input.config?.key)||
         input.review||input.repair||input.returnToReview!=null||input.rerunOf||input.codeDelivery!=null||
@@ -402,8 +408,8 @@ export function qualityIssue(manifest,rules,reference){
     try{body=JSON.parse(manifest.evidence);}catch{/* 普通核验依据可以是文本 */}
     if(body?.implementation==='rechecked'){
       if(!rules.frontendRecheck||outcome!=='completed'||q.items.length!==rules.due.length||
-          q.items.some(row=>!row.id||row.status!=='RESOLVED'||row.kind!=='general'||row.evidence.trim().length<8||
-            rules.due.find(d=>d.id===row.id)?.titleHash!==titleDigest(row.title))||
+          q.items.some(row=>!row.id||row.status!=='RESOLVED'||row.evidence.trim().length<8||
+            rules.due.find(d=>d.id===row.id&&d.kind===row.kind)?.titleHash!==titleDigest(row.title))||
           new Set(q.items.map(row=>checkTitle(row.evidence))).size!==q.items.length)
         return '原版复验只按本轮编号、原标题逐一填写 RESOLVED，分别写明操作与结果，每项至少8字';
       if(failedRecheck(body.detail)||q.items.some(row=>failedRecheck(row.evidence)))

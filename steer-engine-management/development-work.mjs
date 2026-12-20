@@ -4,7 +4,7 @@ import {prepareUi} from './rd-ui.mjs';
 import {supplyFrontend} from './rd-frontend.mjs';
 import {configureRepair,prepareRepair} from './rd-repair.mjs';
 import {taskPrompt} from './development-guidance.mjs';
-import {prepareFieldProof,fieldInstructions,checkFieldProof} from './rd-field-proof.mjs';
+import {prepareFieldProof,refreshFieldProof,fieldInstructions,checkFieldProof} from './rd-field-proof.mjs';
 import {confirmQuality,qualityGuide} from './rd-quality.mjs';
 import {referenceGuide} from './rd-reference.mjs';
 import {javaTestGuide,prepareChecks,validateChecks,markRepair,EnvironmentUnavailable} from './rd-checks.mjs';
@@ -290,8 +290,9 @@ function snapshot(scope,summary,verify){
   verify?.(data,manifest);
   confirmQuality(scope.input,manifest,data);
   data.handoff=confirmHandoff(scope,manifest,files,data.outcome);
-  // 先完成节点实测、原件和交接核验，再绑定独立验收回执；受阻单不消费通过凭据。
-  if(data.outcome==='completed')checkFieldProof(scope,manifest);
+  // 入档前核对实测，不提前领取。同步归档缺少最终 Git 树校验，不接受独立实测结案。
+  const claim=data.outcome==='completed'&&checkFieldProof(scope,manifest,{defer:true});
+  if(claim&&!verify)throw new DeliveryError('独立实测须先核对全部仓库的最终交付版本');
   const copy=directory(scope.doc,scope.event);
   for(const entry of files){
     let parent=copy;
@@ -302,13 +303,13 @@ function snapshot(scope,summary,verify){
     if(hash(file(dest,12*1024*1024,true))!==entry.sha256)throw Error('送审快照已变化');
   }
   data.ledgerHash=writeLedger(scope,files,data.outcome);
-  return data;
+  return {data,claim};
 }
 
 export function prove(scope,summary){
   if(scope.input.kickoff)throw new DeliveryError('开工沟通须先核对只读工作区');
-  const data=snapshot(scope,summary);
-  return data && receipt(scope,data);
+  const result=snapshot(scope,summary);
+  return result && receipt(scope,result.data);
 }
 
 function receipt(scope,data,github,requireProof=false){
@@ -409,8 +410,6 @@ export async function prepareGithub(scope,job) {
   if(scope.input.quality){
     const constraints=job.rule.prompt;
     job.rule.prompt+='\n'+qualityGuide(scope.input);
-    const field=fieldInstructions(scope);
-    if(field)job.rule.prompt+='\n'+field;
     if(scope.input.quality.design){
       const reference=await referenceGuide(scope.input,{signal:preparing,constraints});
       preparing.throwIfAborted();
@@ -444,6 +443,9 @@ export async function prepareGithub(scope,job) {
       await prepareRepair(scope,job);
       // 自测脚本退出时会清理，不计入仓库输入快照。
       scope.ui=await prepareUi(scope,job,{signal:scope.workerSignal});
+      await refreshFieldProof(scope,preparing);
+      const field=fieldInstructions(scope);
+      if(field)job.rule.prompt+='\n'+field;
     }
   }catch(error){
     scope.ui?.close();
@@ -460,7 +462,7 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
   if(scope.input.kickoff&&!await kickoffUnchanged(scope))throw new DeliveryError('只读沟通期间项目或交接材料发生修改，未推送');
   // 需要本人处理的首行、提问、后续安排和其他原生操作，绝不触发下一轮自动派工。
   let eligible=!!scope.repairAgent&&!['ask','later','events','resolve','notice'].some(k=>payload?.[k]?.length);
-  const initial=snapshot(scope,summary,(data,manifest)=>{
+  const result=snapshot(scope,summary,(data,manifest)=>{
     eligible=eligible&&['completed','blocked'].includes(data.outcome)&&![summary,manifest.summary].some(
       text=>typeof text==='string'&&/^待你处理[：:]/.test(text.trimStart()));
     if(scope.input.quality&&Array.isArray(manifest.quality?.items)&&manifest.quality.items.some(i=>i?.status==='DECISION'))
@@ -468,7 +470,8 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
     // 新清单结案必须先取得本轮实测。旧派单仍按原来的顺序核验并归档。
     if(eligible||scope.input.quality)validateChecks(scope,data,explicitBlock(data),eligible);
   });
-  if (!initial) throw new DeliveryError('交付清单或摘要无效，没有执行 GitHub 推送');
+  if (!result) throw new DeliveryError('交付清单或摘要无效，没有执行 GitHub 推送');
+  const {data:initial,claim}=result;
   // 沟通和未完成步骤只交工作台，不把试做内容推进任务分支。
   const unfinished=initial.outcome==='blocked'||initial.outcome==='needs_input';
   if(!eligible&&!scope.input.quality)validateChecks(scope,initial,unfinished);
@@ -481,7 +484,7 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
     }
   }
   const readOnly=scope.input.kickoff||unfinished;
-  const github=readOnly?scope.repos?.map(r=>[r.before,r.before]):await planPush(scope,initial.files);
+  const github=readOnly?scope.repos?.map(r=>[r.before,r.before]):await planPush(scope,initial.files,{verifiedOnly:!!claim});
   if(!readOnly&&scope.input.documentationDelivery===1){
     initial.documentRepository=await documentRepository(scope,initial.files,github);
   }else if(!readOnly&&scope.input.codeDelivery===1){
@@ -518,6 +521,10 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
   signal?.throwIfAborted();
   await scope.checkActive?.();
   if(!readOnly){
+    if(claim){
+      signal?.throwIfAborted();
+      claim();
+    }
     const drafts=await publish(scope,signal);
     if(proposal){
       const packet=JSON.parse(proof.output);

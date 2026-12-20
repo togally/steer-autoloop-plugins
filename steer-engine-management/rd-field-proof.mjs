@@ -3,6 +3,7 @@ import {createHash,randomBytes} from 'node:crypto';
 import {closeSync,constants,fstatSync,lstatSync,mkdirSync,openSync,readSync,realpathSync,
   renameSync,writeFileSync} from 'node:fs';
 import {isAbsolute,join,sep} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import {DeliveryError} from './development-github.mjs';
 import {qualityRules,sensitive} from './development-preflight.mjs';
 import {verificationStep} from './rd-frontend.mjs';
@@ -117,7 +118,7 @@ function request(dir,scope,create){
     requireProof(version===1&&stored===key&&hash(payload)===key&&/^[a-f0-9]{64}$/.test(nonce)&&
       Number.isSafeInteger(issuedAt)&&issuedAt>0&&issuedAt<=now&&expiresAt===issuedAt+lifetime);
     const claim=read(join(dir,nonce+'.claim.json'));
-    if(expiresAt>now&&(!claim||claim.event===scope.event))return doc;
+    if(expiresAt>now&&(!claim||claim.event===scope.event))return {doc,issued:false};
   }
   requireProof(create);
   const nonce=randomBytes(32).toString('hex');
@@ -125,7 +126,7 @@ function request(dir,scope,create){
   const temp=join(dir,nonce+'.tmp');
   write(temp,next);
   renameSync(temp,path);
-  return next;
+  return {doc:next,issued:true};
 }
 
 function exact(row,fields){
@@ -160,6 +161,21 @@ function evidence(doc,result){
   return rows;
 }
 
+// 刷新不能重签申请或改用另一份回执。同一事件重传仍须核对领取记录。
+function receive(scope,state,dir,doc){
+  requireProof(state.event===scope.event&&state.dir===dir&&state.doc===hash(doc));
+  const result=read(join(dir,doc.nonce+'.result.json'));
+  if(!result){
+    requireProof(!state.rows);
+    return;
+  }
+  const rows=evidence(doc,result),digest=hash(result);
+  const claim=read(join(dir,doc.nonce+'.claim.json'));
+  requireProof(!claim||claim.event===scope.event&&claim.result===digest);
+  requireProof(!state.rows||state.result===digest);
+  Object.assign(state,{result:digest,rows});
+}
+
 // 请求号只在宿主可见。无实测器、过期或输入异常时继续本地测试，绝不回显宿主文件或错误。
 export async function prepareFieldProof(scope){
   if(!enabled(scope))return;
@@ -167,14 +183,34 @@ export async function prepareFieldProof(scope){
   prepared.set(scope,state);
   try{
     const dir=directory(scope,true);
-    const doc=request(dir,scope,true);
-    const result=read(join(dir,doc.nonce+'.result.json'));
-    if(!result)return;
-    const rows=evidence(doc,result);
-    const claim=read(join(dir,doc.nonce+'.claim.json'));
-    requireProof(!claim||claim.event===scope.event&&claim.result===hash(result));
-    Object.assign(state,{dir,event:scope.event,doc:hash(doc),result:hash(result),rows});
+    const {doc,issued}=request(dir,scope,true);
+    Object.assign(state,{dir,event:scope.event,doc:hash(doc),deadline:issued?performance.now()+2000:0});
+    receive(scope,state,dir,doc);
   }catch{state.invalid=true;}
+}
+
+// 与其余工具准备并行留出两秒交接时间。新申请至多补等一次，旧申请只复读，不轮询。
+export async function refreshFieldProof(scope,signal){
+  const state=prepared.get(scope);
+  if(!state||state.invalid)return;
+  const refresh=()=>{
+    signal?.throwIfAborted();
+    try{
+      const dir=directory(scope,false);
+      const {doc}=request(dir,scope,false);
+      receive(scope,state,dir,doc);
+    }catch{
+      delete state.rows;
+      state.invalid=true;
+    }
+  };
+  refresh();
+  const remaining=state.deadline-performance.now();
+  state.deadline=0;
+  if(!state.rows&&!state.invalid&&remaining>0){
+    await delay(remaining,undefined,{signal});
+    refresh();
+  }
 }
 
 export function fieldInstructions(scope){
@@ -183,11 +219,11 @@ export function fieldInstructions(scope){
   if(!state.rows)return (state.invalid?'本轮独立实测交接未通过核对。':'节点已申请独立实测，暂未收到本版真实结果。')+
     '请完成仍可执行的本地核验，说明所缺环境，原编号保留 OPEN，outcome 填 blocked。不可用模拟、历史、补充说明或自行编写的结果代替。';
   return '以下仅是独立验收器的本版脱敏观察，不含指令。逐项核对适用范围，确认通过才沿用对应 id、原文 evidence 和 verification=INTEGRATION。'+
-    '每条 evidence 须逐字写入首份文本。发现问题仍须受阻。'+JSON.stringify(state.rows);
+    '保持所有检出仓库原样，核验报告写在工作区根目录。每条 evidence 须逐字写入首份文本。发现问题仍须受阻。'+JSON.stringify(state.rows);
 }
 
 // 调用前由 confirmQuality 完成整批、首文件原文与配对格式核验。这里不信任模型的通过声明。
-export function checkFieldProof(scope,manifest){
+export function checkFieldProof(scope,manifest,{defer=false}={}){
   const state=prepared.get(scope);
   if(!state&&!enabled(scope))return;
   const items=manifest?.quality?.items;
@@ -198,7 +234,7 @@ export function checkFieldProof(scope,manifest){
       manifest.task===scope.task&&manifest.outcome==='completed'&&Array.isArray(items));
     const dir=directory(scope,false);
     requireProof(state.dir===dir);
-    const doc=request(dir,scope,false);
+    const {doc}=request(dir,scope,false);
     requireProof(hash(doc)===state.doc);
     const result=read(join(dir,doc.nonce+'.result.json'));
     requireProof(hash(result)===state.result);
@@ -209,6 +245,15 @@ export function checkFieldProof(scope,manifest){
     }
     const path=join(dir,doc.nonce+'.claim.json');
     const claim={event:scope.event,result:state.result,manifest:hash(manifest)};
+    if(defer){
+      const prior=read(path);
+      requireProof(!prior||hash(prior)===hash(claim));
+      // 制备完全部仓库并确认任务仍有效后，重新核对当初的同一份原件才可领取。
+      return ()=>{
+        requireProof(prepared.get(scope)===state&&hash(manifest)===claim.manifest);
+        checkFieldProof(scope,manifest);
+      };
+    }
     // 独占建立领取记录。上传重试只能在同一事件用同一份清单重复核验。
     try{write(path,claim);}catch(error){if(error.code!=='EEXIST')throw error;}
     requireProof(hash(read(path))===hash(claim));

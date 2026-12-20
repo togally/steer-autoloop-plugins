@@ -43,10 +43,10 @@ export function qualityGuide(input){
       '新发现的同类联调项用同一格式且不填 id。evidence 写清本轮清单中实际修改的实现文件名（含扩展名）与已补功能，'+
       'sample 原文摘录开发 evidence JSON 中 detail 的本地测试方法及实际结果，各 8 至 160 字。suggestion 写后续真实验证方法和通过条件，无须另写报告。'+
       '这只移交剩余实测，不能直接 RESOLVED。不得交出未做完的代码、失败的测试、需要本人决定的事项。缺实现、缺合法测试步骤或本步未通过时仍须如实受阻。',
-    frontendRecheckAllowed(input)&&'平台已核对前端既有实现。先核对修改要求，在工作区根的独立副本内逐项复测。'+
+    frontendRecheckAllowed(input)&&'平台已核对本岗位既有实现。先核对修改要求，在工作区根的独立副本内逐项复测。'+
       '如果所有本地到期项通过、没有新增问题、本岗位无需改动，保留全部仓库原样，按原版复验交付，不要为了结案做无意义修改。'+
       '此时 outcome=completed，evidence 填 JSON 字符串，implementation=rechecked，detail 写本轮复测方法和结果。'+
-      'quality.items 仅按原编号、原标题逐项填 general 和 RESOLVED，每项 evidence 写不同的操作和实际观察，各至少 8 字。'+
+      'quality.items 仅按原编号、原标题和原 kind 逐项填 RESOLVED，每项 evidence 写不同的操作和实际观察，各至少 8 字。'+
       '只交工作区根的一份 UTF-8 纯文本 .txt，包含 detail 和各项 evidence 原文，只记录本轮已通过的本地结果，保留正常 handoff。'+
       '有实际改动按 implemented 交付，无法通过如实受阻。不得沿用上轮证据或用离线结果证明真实联调。',
     phase&&'技术资料核对。先查本项目的实际路由、接口定义、测试、手册与历史证据，比较版本，再对照节点提供的官方资料和已知样例。'+
@@ -75,6 +75,10 @@ export function confirmQuality(input,manifest,data){
     phaseFileIssue(manifest,rules,data.files?.[0]?.name,data.files?.[0]?.content);
   if(issue)throw new DeliveryError(issue);
   if(!manifest.quality)return;
+  if(rules.frontendRecheck&&rules.kind==='java'&&manifest.outcome==='completed'&&
+      JSON.parse(manifest.evidence).implementation==='rechecked'&&
+      (data.checks?.kind!=='java'||data.checks.passed!==true||!data.checks.summary?.trim()||data.checks.missing))
+    throw new DeliveryError('同岗原版复验需要本轮全部 Java 仓的节点实测结果');
   for(const item of manifest.quality.items){
     if(item.status==='IMPLEMENTED'){
       if(data.outcome!=='completed'||data.checks&&data.checks.passed!==true||

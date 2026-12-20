@@ -6,6 +6,7 @@ import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} fr
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {frontendRecheckAllowed,implementationIssue,qualityIssue,qualityRules,phaseFileIssue} from '../steer-engine-management/development-preflight.mjs';
+import {validateChecks} from '../steer-engine-management/rd-checks.mjs';
 import {confirmQuality,qualityGuide} from '../steer-engine-management/rd-quality.mjs';
 import {checkFrontendRecheck} from '../steer-engine-management/rd-recheck.mjs';
 import {deliver,isolate,prepareGithub,prove} from '../steer-engine-management/development-work.mjs';
@@ -144,7 +145,7 @@ test('真实隔离 Git 前端复验核对既有实现、报告和全部分支，
   await assert.rejects(send(),/摘要不符/);
   save(report);
   i.frontendRecheck.event='102';
-  await assert.rejects(send(),/前端实现记录不符/);
+  await assert.rejects(send(),/同岗实现记录不符/);
   i.frontendRecheck.event='101';
   const extra=join(scope.repos[1].dir,'scratch.js');
   writeFileSync(extra,'generated');
@@ -215,4 +216,53 @@ test('同仓双父实作逐笔核对后续岗位，禁止漏项、错岗、中�
   git('update-index','--force-remove','mobile.swift');
   add('renamed.swift','two');
   await assert.rejects(send(one,two,save('108',6,two.head)),/原版复验/);
+});
+
+
+test('原版复验须绑定当前岗位，客户端不借用前端旧授权，返工与错误类别不开放',()=>{
+  const i=input();
+  i.config.key=9;
+  i.frontendRecheck.roleKey=9;
+  assert.equal(frontendRecheckAllowed(i),true);
+  assert.equal(qualityIssue(manifest(),qualityRules(i)),undefined);
+  assert.match(qualityGuide(i),/本岗位既有实现/);
+  for(const key of [8,13,24,99]){
+    assert.equal(frontendRecheckAllowed({...i,config:{...i.config,key}}),false);
+  }
+  i.config.key=i.frontendRecheck.roleKey=13;
+  assert.equal(frontendRecheckAllowed(i),false);
+});
+
+test('后端同岗复验必须覆盖全部原始 Java 输入，通用待办也不可绕过节点检查',()=>{
+  const i=input();
+  i.config.key=i.frontendRecheck.roleKey=8;
+  i.quality.kind='java';
+  assert.equal(frontendRecheckAllowed(i),true);
+  const receipt=()=>({outcome:'completed',evidence:manifest().evidence,files:[{name:filename,content:report}]});
+  const main={prefix:'code/orders'},extra={prefix:'code/inventory'};
+  const evidence=new Map();
+  const failures=new Map();
+  const s={input:i,originalFiles:new Map([[main.prefix+'/A.java','1'],[extra.prefix+'/B.java','2']]),
+    verification:{plan:{kind:'java',repos:[main,extra]},evidence,failures}};
+  assert.throws(()=>confirmQuality(i,manifest(),receipt()),/Java/);
+  assert.throws(()=>validateChecks(s,receipt(),false),/尚未完成实测/);
+  evidence.set(main.prefix,{summary:'订单通过',files:new Map([['A.java','1']])});
+  assert.throws(()=>validateChecks(s,receipt(),false),/尚未完成实测/);
+  failures.set(extra.prefix,{summary:'库存断言问题',files:new Map([['B.java','2']])});
+  assert.throws(()=>validateChecks(s,receipt(),false),/实测未通过/);
+  failures.clear();
+  evidence.set(extra.prefix,{summary:'库存通过',files:new Map([['B.java','3']])});
+  assert.throws(()=>validateChecks(s,receipt(),false),/尚未完成实测/);
+  evidence.get(extra.prefix).files.set('B.java','2');
+  const good=receipt();
+  validateChecks(s,good,false);
+  assert.equal(good.checks.passed,true);
+  assert.equal(good.checks.summary,'订单通过 库存通过');
+  confirmQuality(i,manifest(),good);
+  i.quality.due[0].kind='java';
+  assert.equal(frontendRecheckAllowed(i),true);
+  const m=manifest();
+  assert.ok(qualityIssue(m,qualityRules(i)));
+  m.quality.items[0].kind='java';
+  confirmQuality(i,m,good);
 });

@@ -1,7 +1,7 @@
 import {DeliveryError,git} from './development-github.mjs';
 import {frontendRecheckAllowed,implementationFile} from './development-preflight.mjs';
 
-function invalid(){throw new DeliveryError('原版复验与本任务前端实现记录不符，须重新核对实际改动');}
+function invalid(){throw new DeliveryError('原版复验与本任务同岗实现记录不符，须重新核对实际改动');}
 
 // 原始实现可包含一次已验收的主线合并，以第一父为准。之后每次只能有一个父且必须逐个相接。
 // 每个中间版本单独比较，不能靠后一笔撤销前一笔，或用重命名、链接规避文件交集检查。
@@ -28,7 +28,7 @@ async function changedPaths(repo,record,task,previous){
   return paths;
 }
 
-// 原版复验不是一次新的代码实现。平台签发的前端提交必须属于本任务同一岗位，
+// 原版复验不是一次新的代码实现。平台签发的原始提交必须属于本任务同一岗位，
 // 经过真实索引核对后所有仓库都须保持本轮起点，随后仍走完整的逐仓远端回读。
 export async function checkFrontendRecheck(scope,github){
   const {input,repos}=scope;
