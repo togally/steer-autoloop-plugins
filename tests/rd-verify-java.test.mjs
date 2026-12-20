@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {createHash} from 'node:crypto';
-import {mkdtemp,mkdir,readFile,realpath,writeFile,rm} from 'node:fs/promises';
+import {createHash,randomUUID} from 'node:crypto';
+import {mkdtemp,mkdir,readdir,readFile,realpath,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join,dirname} from 'node:path';
+import {prepareFieldProof,fieldInstructions} from '../steer-engine-management/rd-field-proof.mjs';
 import {git} from '../steer-engine-management/development-github.mjs';
 import {qualityRules} from '../steer-engine-management/development-preflight.mjs';
 import {captureInputs} from '../steer-engine-management/rd-draft.mjs';
@@ -177,4 +178,34 @@ test('缩进合并限定自动联调、冻结提交与原树复测，禁止在�
   assert.equal(canDeliverTree(repo,'f'.repeat(40)),false);
   repo.base='c'.repeat(40);
   assert.equal(canDeliverTree(repo,repo.tree),false);
+});
+
+test('Java 长测结束自动带回本版独立观察，与本地测试记录分开且不占用回执',async t=>{
+  const {scope,input,repo,drivers,open,run}=await fixture(t,14);
+  const task=randomUUID(),id=randomUUID(),before='c'.repeat(40);
+  Object.assign(scope,{home:dirname(scope.cwd),draftWorker:true,event:'401',task});
+  const source={path:'example/app',branch:'main',kind:'code'};
+  Object.assign(repo,source,{base:'a'.repeat(40),before});
+  Object.assign(input,{task,step:6,mode:'auto',repositories:[source]});
+  input.branchPolicy.heads=[[before,before]];
+  input.quality.due=[{id,title:'双店库存',live:true,kind:'general',action:'核实仓库记录'}];
+  await prepareFieldProof(scope);
+  assert.match(fieldInstructions(scope),/暂未收到/);
+  const dir=join(scope.home,'steer-node','field-proof');
+  const doc=JSON.parse(await readFile(join(dir,(await readdir(dir))[0])));
+  const check=drivers.checkJava;
+  drivers.checkJava=async path=>{
+    const result=await check(path);
+    const record={version:1,key:doc.key,nonce:doc.nonce,observedAt:Date.now(),expiresAt:doc.expiresAt,
+      items:[{id,passed:true,environment:'仓库现场',observation:'甲店扫描不改变乙店库存'}]};
+    await writeFile(join(dir,doc.nonce+'.result.json'),JSON.stringify(record),{mode:0o600});
+    return result;
+  };
+  const checked=await open();
+  const {stdout}=await run();
+  assert.match(stdout,/通过 原件测试通过/);
+  assert.match(stdout,/独立实测回执[\s\S]*仓库现场｜甲店扫描不改变乙店库存/);
+  assert.ok(!stdout.includes(doc.nonce));
+  assert.equal(checked.evidence.get(repo.prefix).summary,'原件测试通过');
+  assert.ok(!(await readdir(dir)).some(p=>p.endsWith('.claim.json')));
 });

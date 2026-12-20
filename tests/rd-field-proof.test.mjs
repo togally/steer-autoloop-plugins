@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
-import {execFileSync} from 'node:child_process';
+import {execFileSync,execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {prepareUi} from '../steer-engine-management/rd-ui.mjs';
 import {chmodSync,existsSync,linkSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,
   renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -351,4 +353,34 @@ test('隔离 Git 多仓交付只接受实测原树或原合并树，代码、文
   assert.equal(tip(docs),docs.before);
   assert.equal(git('-C',code.path+'.git','rev-parse',code.ref+'^{tree}'),code.tree);
   assert.equal(git('-C',code.path+'.git','log','-1','--format=%P',code.ref),code.before+' '+code.base);
+});
+
+test('本地检查期间送达的实测在原轮复读，不启动浏览器、不占用回执或暴露宿主信息',async t=>{
+  const {scope,proof,path,request,claim,manifest}=await pending(t);
+  scope.baseDir=scope.cwd;
+  scope.cwd=join(scope.baseDir,'.steer-tasks',scope.task,'round-ABCD01','workspace');
+  const prefix='code/shop/warehouse',dir=join(scope.cwd,prefix);
+  mkdirSync(dir,{recursive:true});
+  Object.assign(scope.repos[0],{dir,prefix});
+  const job={agent:{access:'edit'},rule:{prompt:''}};
+  const ui=await prepareUi(scope,job);
+  assert.ok(ui);
+  try{
+    const readField=async(...args)=>(await promisify(execFile)('/bin/sh',
+      ['.steer-ui.sh','--field',...args],{cwd:scope.cwd,timeout:6000})).stdout;
+    const before=read(request);
+    await assert.rejects(readField('extra'));
+    assert.match(await readField(),/暂未收到/);
+    assert.ok(!existsSync(path));
+    write(path,proof);
+    const reply=await readField();
+    assert.match(reply,/现场仓库｜闸机检测两次只通过一次/);
+    assert.doesNotMatch(reply,/离线自测通过|私有操作细节|shop\/warehouse|[a-f0-9]{40}/);
+    assert.ok(!existsSync(claim));
+    assert.deepEqual(read(request),before);
+    const collect=checkFieldProof(scope,manifest(scope),{defer:true});
+    write(path,{...proof,nonce:'1'.repeat(64)});
+    assert.throws(collect,refused);
+    assert.ok(!existsSync(claim));
+  }finally{await ui.close();}
 });
