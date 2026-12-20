@@ -11,6 +11,7 @@ import {javaTestGuide,prepareChecks,validateChecks,markRepair,EnvironmentUnavail
 import {captureInputs,restoreWorkDraft,saveWorkDraft} from './rd-draft.mjs';
 import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
 import {receiptSafetyIssue,receiptIssue,verifyText,textReference,tooLarge,permitted,sensitive,fileIssue,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
+  checkpointKind,checkpointIssue,
   explicitBlock,missingSummary,prototypeRequired,htmlRequired,inquiryIssue,frontendRecheckAllowed,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
 import {git,prepareMigration,checkout,instructions,planPush,documentRepository,publish,draftRequest,DeliveryError,KICKOFF_POLICY} from './development-github.mjs';
@@ -100,6 +101,7 @@ export function isolate(base,job){
   try{
     choices=restartChoices(input);
     qualityRules(input);
+    checkpointKind(input);
   }catch(error){throw new DeliveryError(error.message);}
   // 57 原本就是需求分析。旧单和主动跳过沟通的任务沿用普通交付，只有显式沟通需要只读约束。
   if(input.kickoff||input.branchPolicy?.skill===KICKOFF_POLICY){
@@ -286,6 +288,8 @@ function snapshot(scope,summary,verify){
   }
   if(prototypeRequired(scope.input)&&!explicitBlock(manifest)&&!files.some(f=>f.name.endsWith('.html'))&&
       (!verify||!scope.verification||!scope.repairAgent))throw new DeliveryError(htmlRequired);
+  const issue=checkpointIssue(scope.input.checkpoint,manifest,scope.input.quality,files[0].name,files[0].content);
+  if(issue)throw new DeliveryError(issue);
   const data={summary,outcome,githubLogin:scope.githubLogin,evidence:manifest.evidence,files,skillHash:scope.skillHash,base:scope.base};
   verify?.(data,manifest);
   confirmQuality(scope.input,manifest,data);
