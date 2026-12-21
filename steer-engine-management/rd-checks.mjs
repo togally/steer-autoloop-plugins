@@ -8,12 +8,14 @@ import {join,relative} from 'node:path';
 import {renumberGuide,renamedInputs,verifiedRenumber} from './rd-renumber.mjs';
 import {migrationGuide} from './rd-migrations.mjs';
 import {usage,routes} from './rd-interactions.mjs';
+import {captureGuide,prepareCaptures,validateCaptures} from './rd-captures.mjs';
+export {validateCaptures};
 import {checkBrowser,probeBrowser,maxHtml} from './rd-browser.mjs';
 import {verificationStep} from './rd-frontend.mjs';
 import {fieldUpdate} from './rd-field-proof.mjs';
 import {checkJava,javaCheckSeconds,probeJava,sourceDigest,withJavaSlot} from './rd-java.mjs';
 import {DeliveryError,git} from './development-github.mjs';
-import {prototypeRequired,htmlRequired,qualityRules,frontendRecheckAllowed} from './development-preflight.mjs';
+import {prototypeRequired,htmlRequired,qualityRules,frontendRecheckAllowed,captureStep} from './development-preflight.mjs';
 
 export class EnvironmentUnavailable extends DeliveryError {}
 const tools={checkBrowser,probeBrowser,checkJava,probeJava};
@@ -42,12 +44,12 @@ async function regular(path,limit){
   }finally{await fd.close();}
 }
 
-function requestTool(prefix,browser,replay){
+function requestTool(prefix,browser,replay,guide){
   return `#!/bin/sh
 set -eu
 if [ "$#" = 1 ] && [ "$1" = --help ]; then
 cat <<'STEER_HELP'
-${browser?usage+(replay?'\n文件名 --replay 编号 复测原失败路径。仅在参数有误时用 --correct 编号修正，不能减少原操作和断言。':''):'请提供本轮代码仓库的相对路径。'}
+${browser?usage+guide+(replay?'\n文件名 --replay 编号 复测原失败路径。仅在参数有误时用 --correct 编号修正，不能减少原操作和断言。':''):'请提供本轮代码仓库的相对路径。'}
 STEER_HELP
 exit 0
 fi
@@ -70,7 +72,7 @@ while [ ! -s "$key.out" ]; do
   sleep 1
 done
 cat "$key.out"
-grep -q '^通过 ' "$key.out"
+head -n 1 "$key.out" | grep -Eq '^(通过|已截图) '
 `;
 }
 
@@ -193,8 +195,12 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
       if(guide)job.rule.prompt+='\n'+repo.prefix+' '+guide;
     }
   }
+  const captures=browser&&captureStep(scope.input)?await prepareCaptures(scope,plan,drivers,lifetime,regular,allowedHtml):null;
+  const guide=captures?'\n'+captureGuide+(scope.input.captureRecheck?
+    '本轮补验完成时必须同时交付真实改前、改后各一对双宽图及最终 HTML。缺少原件请如实交回未完成。':'')+'\n':'';
   const prompt=browser?
     '浏览器已在隔离环境中启动。运行 sh .steer-verify.sh "docs/实际仓库/实际文件.html"（替换为工作区内的真实相对路径）。'+
+    guide+
     '基础检查只看首页与原生弹窗。先用 sh .steer-verify.sh --help 读用法。交付的每份 HTML 都需实测，修改后重测。'+
     '有跳转、内页、表单、搜索或键盘要求时，务必在同一轮用 --steps 跑主路径和异常路径，检查真实 Tab、Shift+Tab、Enter、焦点、禁用跳过及预期页面。'+
     '例如 sh .steer-verify.sh "实际路径.html" --steps Tab "focus:查看" Enter "text:详情" "click:返回" "text:列表"。替换为实际控件。'+
@@ -225,7 +231,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     '仅当节点已实测最终版本并返回失败时，才写“实测未通过”和具体错误。'+
     '这类实测结果由 Steer 按草稿处理，勿用原生“没跑成”或 later 另约重复执行。需要本人决定时仍用 needs_input。'+
     (browser?coverage:'仅可在原有范围内修正代码和用例，迁移编号冲突先查明基线，不得改写已有迁移或动真实数据库。');
-  await writeFile(join(scope.cwd,'.steer-verify.sh'),requestTool(token,browser,scope.repairAgent),{flag:'wx',mode:0o400});
+  await writeFile(join(scope.cwd,'.steer-verify.sh'),requestTool(token,browser,scope.repairAgent,guide),{flag:'wx',mode:0o400});
   const evidence=new Map(),attempts=new Map(),failures=new Map();
   const originalOnly=plan.verify||plan.codeReview;
   let count=0,inFlight=false,last;
@@ -342,6 +348,14 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
       await unlink(request);
       const [id,name,...path]=raw.toString('utf8').split('\n');
       if(!/^[1-9][0-9]{0,9}$/.test(id)||!name||path.pop()!==''||path.length>107)return;
+      // 截图独立计次。不得增加或清空正式实测、复测、失败和返工凭据。
+      if(browser&&path.includes('--capture')){
+        const shot=captures?await captures.run(name,path):fail('仅本轮原型设计岗位可用截图工具。');
+        if(lifetime.aborted)return;
+        const reply=shot.ok?'已截图 '+shot.summary+'\n'+JSON.stringify(shot.files):'未截图 '+message(shot);
+        await writeFile(join(scope.cwd,token+'.'+id+'.out'),reply+'\n',{flag:'wx',mode:0o400});
+        return;
+      }
       evidence.delete(name);
       if(originalOnly&&!failures.has(name)&&plan.repos.some(repo=>repo.prefix===name))
         failures.set(name,{summary:'未取得完整实测结果。',missing:true});
@@ -358,7 +372,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
   timer.unref();
   lifetime.addEventListener('abort',()=>clearInterval(timer),{once:true});
   if(lifetime.aborted)clearInterval(timer);
-  return {plan,evidence,failures,close:()=>session.abort(),last:()=>last};
+  return {plan,evidence,failures,captures:captures?.records,close:()=>session.abort(),last:()=>last};
 }
 
 // 核验的是最终归档字节。缓存、忽略文件和未提交的临时修改不能替代即将交付的版本。
@@ -377,6 +391,7 @@ function sameInputs(scope,repo,files,proof){
 }
 
 export function validateChecks(scope,initial,blocked,allowRepair=false){
+  validateCaptures(scope,initial);
   const check=scope.verification;
   if(!check)return;
   const {plan,evidence,failures}=check;

@@ -80,3 +80,24 @@ test('篡改运行时、包、清单链接或宽松权限不提供缓存',async 
   assert.equal(await supply(),'');
   assert.deepEqual(await readdir(cwd),['code']);
 });
+
+test('仅原型对照用例取得原有锁文件匹配的离线依赖及固定页面入口',async t=>{
+  const {supply}=await setup(t);
+  const config={key:3,stepType:'rd.design'},quality={due:[{kind:'browser',action:'交付两种宽度改前改后截图'}]};
+  for(const item of [{config},{config:{...config,key:8},quality},{config,quality,authorizedAction:true},
+    {config,quality,alignment:true},{config,quality: {due:[{kind:'browser',action:'检查键盘操作'}]}}]){
+    assert.equal(await supply(item),'');
+  }
+  const guide=await supply({config,quality});
+  assert.match(guide,/\.steer-build\/web\/\.steer-before\.html --capture before/);
+  assert.match(guide,/不要交付打包页/);
+  assert.match(guide,/不能用新稿重绘旧版/);
+});
+
+test('补查缺少旧版构建依赖时保留缺口且不建议编造画面',async t=>{
+  const {supply,dir}=await setup(t);
+  await writeFile(join(dir,'package.json'),'{"version":"2"}');
+  const guide=await supply({config:{key:54,type:'rd.design'},captureRecheck:'123'});
+  assert.match(guide,/无法取得真实旧版时保留受阻/);
+  assert.doesNotMatch(guide,/打包页/);
+});

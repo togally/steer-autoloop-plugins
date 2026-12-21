@@ -168,6 +168,164 @@ test('只能在本轮读取普通文件，拒绝假回执和实测后改稿，�
   assert.notEqual(initial.checks.summary,initial.summary);
 });
 
+function screenshots(){
+  const captures=[[1280,800],[375,667]].map(([width,height])=>{
+    const bytes=Buffer.alloc(64);
+    bytes.write('89504e470d0a1a0a0000000d49484452',0,'hex');
+    bytes.writeUInt32BE(width,16);
+    bytes.writeUInt32BE(height,20);
+    bytes.write('0000000049454e44ae426082',52,'hex');
+    return {width,height,bytes};
+  });
+  return Object.defineProperty({ok:true,summary:'隔离实测'},'captures',{value:captures});
+}
+
+test('截图工具交回双宽 PNG 和摘要，单路径截图不替代验收，禁止冒名、错版和覆盖旧图',async t=>{
+  const {scope,job,r,run}=await fixture(t);
+  const name=r.prefix+'/改后.html',html='<p>已修改</p>',file={name,sha256:hash(html)};
+  const drivers={probeBrowser:ok,checkBrowser:async(body,options)=>{
+    assert.equal(body,html);
+    if(!options.capture)return ok();
+    assert.deepEqual(options.path,['--steps','Tab','focus:查看']);
+    return screenshots();
+  }};
+  scope.verification=await prepareChecks(scope,job,{drivers});
+  await writeFile(join(scope.cwd,name),html);
+  assert.match((await run('--help')).stdout,/--capture before.*--capture after.*不造图/);
+  assert.match(job.rule.prompt,/截图仅对应这次读取的 HTML/);
+  const capture=async()=>{
+    const {stdout}=await run(name,'--capture','after','--steps','Tab','focus:查看');
+    assert.match(stdout,/^已截图 .*未计入正式验收/);
+    assert.ok(stdout.includes(file.sha256));
+    const files=JSON.parse(stdout.split('\n')[1]);
+    assert.equal(files.length,2);
+    for(const [i,f] of files.entries()){
+      assert.match(f.name,/^steer-after-[0-9a-f]{16}-(1280x800|375x667)\.png$/);
+      assert.equal(f.sha256,hash(screenshots().captures[i].bytes));
+      assert.equal(f.sha256,hash(await readFile(join(scope.cwd,f.name))));
+    }
+    return files;
+  };
+  const images=await capture(),report={files:[file,...images]};
+  assert.throws(()=>validateChecks(scope,report,false),/尚未完成实测/);
+  await run(name);
+  const next=await capture();
+  assert.notEqual(next[0].name,images[0].name);
+  validateChecks(scope,report,false);
+  assert.ok(report.checks.passed);
+  for(const bad of [{...file,sha256:hash('改版')},{...file,name:r.prefix+'/同版.html'}])
+    assert.throws(()=>validateChecks(scope,{files:[bad,...images]},false),/截图/);
+  for(const bad of [{...images[0],sha256:hash('自制图片')},{...images[0],name:'steer-after-0011223344556677-1280x800.png'}])
+    assert.throws(()=>validateChecks(scope,{files:[file,bad]},false),/截图/);
+});
+
+// 直接驱动同一请求处理器，避免预算边界测试逐条等待 shell 轮询。
+async function captureRequests(t,scope,job,checkBrowser){
+  let tick;
+  const timer=t.mock.method(globalThis,'setInterval',fn=>{tick=fn;return {unref(){}};});
+  scope.verification=await prepareChecks(scope,job,{drivers:{probeBrowser:ok,checkBrowser}});
+  timer.mock.restore();
+  const script=await readFile(join(scope.cwd,'.steer-verify.sh'),'utf8');
+  const prefix=join(scope.cwd,/key=(\.steer-verify-[a-f0-9]+)\./.exec(script)[1]);
+  let pid=0;
+  return async(...args)=>{
+    await writeFile(prefix+'.ask',[++pid,...args,''].join('\n'),{flag:'wx'});
+    await tick();
+    return readFile(prefix+'.'+pid+'.out','utf8');
+  };
+}
+
+test('截图只认本轮改前原件、只读交接和已启用的固定构建页面，不能越界或当作正式原型验收',async t=>{
+  const {scope,job,r}=await fixture(t);
+  const before=r.prefix+'/旧版.html',old='<p>旧版</p>',input='.steer-input-mock/7/旧版.html';
+  const packed='.steer-build/web/.steer-before.html';
+  await mkdir(join(scope.cwd,'.steer-input-mock/7'),{recursive:true});
+  await mkdir(join(scope.cwd,'.steer-build/web'),{recursive:true});
+  for(const name of [before,input,packed])await writeFile(join(scope.cwd,name),old);
+  scope.readSet={files:[{local:join(scope.cwd,input),sha256:hash(old)}]};
+  scope.originalFiles=new Map([[before,hash(old)]]);
+  let calls=0;
+  const run=await captureRequests(t,scope,job,async(_,options)=>{
+    calls++;assert.equal(options.capture,true);return screenshots();
+  });
+  const capture=name=>run(name,'--capture','before');
+  for(const name of [input,before]){
+    assert.match(await capture(name),/^已截图/);
+    await writeFile(join(scope.cwd,name),'替换');
+    assert.match(await capture(name),/^未截图/);
+  }
+  assert.match(await capture(packed),/^未截图/);
+  scope.frontendCache={};
+  assert.match(await capture(packed),/^已截图/);
+  assert.match(await run(packed,'--capture','after'),/^未截图/);
+  assert.match(await run(packed),/^未通过/);
+  await symlink(join(scope.cwd,before),join(r.dir,'link.html'));
+  for(const name of [r.prefix+'/link.html','docs/../outside.html','.steer-build/web/other.html'])
+    assert.match(await capture(name),/^未截图/);
+  assert.equal(calls,3);
+  assert.equal(scope.verification.evidence.size,0);
+});
+
+test('截图失败不写图、不消除实测失败，独立 12 次预算不占 24 次验收额度',async t=>{
+  const {scope,job,r}=await fixture(t);
+  const name=r.prefix+'/交互.html',html='<p>列表</p>';
+  await writeFile(join(scope.cwd,name),html);
+  let result,calls=0;
+  const run=await captureRequests(t,scope,job,async(_,options)=>{
+    if(!options.capture)return {ok:false,summary:'原路径仍有遮挡'};
+    calls++;return result;
+  });
+  const shot=(...path)=>run(name,'--capture','after',...path);
+  assert.match(await run(name),/^未通过/);
+  for(const path of [['../自定义.png'],['--steps','Tab'],['--steps','text:列表','--case','text:详情'],['--replay','1']])
+    assert.match(await shot(...path),/^未截图/);
+  assert.match(await run(name,'--capture','../自定义'),/^未截图/);
+  assert.equal(calls,0);
+  for(const malformed of [()=>({ok:false,summary:'失败'}),()=>({ok:true}),
+    x=>{x.captures.pop();return x;},x=>{x.captures[0].bytes=Buffer.alloc(5*1024*1024+1);return x;},
+    x=>{x.captures[0].bytes.writeUInt32BE(1,16);return x;},x=>{x.captures[0].bytes[0]=0;return x;}]){
+    result=malformed(screenshots());
+    assert.match(await shot(),/^未截图/);
+  }
+  assert.equal((await readdir(scope.cwd)).filter(n=>n.endsWith('.png')).length,0);
+  result=screenshots();
+  assert.match(await shot(),/^已截图/);
+  assert.match(await shot(),/截图次数已用完/);
+  assert.equal(scope.verification.last().summary,'原路径仍有遮挡');
+  assert.throws(()=>validateChecks(scope,{files:[{name,sha256:hash(html)}]},false),/原路径仍有遮挡/);
+  for(let i=1;i<24;i++)assert.match(await run(name),/原路径仍有遮挡/);
+  assert.match(await run(name),/验收次数已用完/);
+});
+
+test('截图补验只接受两组同次双宽和不同来源字节，未完成保留缺口，不把评审岗开放给截图',async t=>{
+  const {scope,job,r}=await fixture(t);
+  const name=r.prefix+'/方案.html',file=join(scope.cwd,name);
+  const old='<p>旧版</p>',next='<p>新版</p>';
+  await writeFile(file,old);
+  scope.originalFiles=new Map([[name,hash(old)]]);
+  scope.input.captureRecheck='7';
+  const run=await captureRequests(t,scope,job,async(_,options)=>options.capture?screenshots():ok());
+  const images=async phase=>JSON.parse((await run(name,'--capture',phase)).split('\n')[1]);
+  const before=await images('before'),unchanged=await images('after');
+  const result=(html,files)=>({outcome:'completed',files:[{name,sha256:hash(html)},...files]});
+  await run(name);
+  assert.throws(()=>validateChecks(scope,result(old,[...before,...unchanged]),false),/相同 HTML/);
+  await writeFile(file,next);
+  const after=await images('after'),other=await images('after');
+  await run(name);
+  for(const files of [[],before,after,[...before,after[0]],[...before,after[0],after[0]],[...before,after[0],other[1]]])
+    assert.throws(()=>validateChecks(scope,result(next,files),false),/交齐/);
+  validateChecks(scope,{outcome:'blocked',files:[]},true);
+  const ready=result(next,[...before,...after]);
+  validateChecks(scope,ready,false);
+  assert.equal(ready.checks.passed,true);
+  const review=await fixture(t);
+  review.scope.input.config={key:52,type:'rd.review'};
+  const check=await captureRequests(t,review.scope,review.job,async()=>assert.fail('评审岗无截图能力'));
+  assert.match(await check(name,'--capture','before'),/仅本轮原型设计岗位/);
+  assert.doesNotMatch(review.job.rule.prompt,/--capture/);
+});
+
 test('Java 脚本最多等待前两轮和本轮验收、清理及回执，不延长浏览器脚本时限',async t=>{
   for(const [java,limit] of [[true,3*(javaCheckSeconds+60)],[false,510]]){
     const {scope,job}=await fixture(t,java);

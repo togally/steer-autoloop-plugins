@@ -1,0 +1,42 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {createHash} from 'node:crypto';
+import {mkdtemp,mkdir,readFile,realpath,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {prepareChecks,validateChecks} from '../steer-engine-management/rd-checks.mjs';
+import {manifestIssues,captureStep} from '../steer-engine-management/development-preflight.mjs';
+
+const hash=data=>createHash('sha256').update(data).digest('hex');
+test('原型补查通过实际 shell 交付双宽对照，不将截图当作正式实测',
+  {skip:process.env.STEER_RD_BROWSER_INTEGRATION!=='1',timeout:90000},async t=>{
+    const cwd=await realpath(await mkdtemp(join(tmpdir(),'steer-compare-')));
+    const prefix='docs/test/prototype',dir=join(cwd,prefix),name=prefix+'/view.html';
+    const input={config:{key:3,stepType:'rd.design'},githubDelivery:true,handoff:{version:'1'},captureRecheck:'123'};
+    const scope={cwd,input,repos:[{kind:'docs',prefix,dir}],frontendCache:{prefix:'code/test/web'}};
+    t.after(async()=>{scope.verification?.close();await rm(cwd,{recursive:true,force:true});});
+    await mkdir(dir,{recursive:true});
+    await mkdir(join(cwd,'.steer-build/web'),{recursive:true});
+    const old='.steer-build/web/.steer-before.html';
+    const html='<!doctype html><p>新版</p><button onclick="this.textContent=123">查看</button>';
+    await writeFile(join(cwd,old),'<!doctype html><p>上一版</p>');
+    await writeFile(join(cwd,name),html);
+    scope.verification=await prepareChecks(scope,{rule:{prompt:''}});
+    const run=async(...args)=>(await promisify(execFile)('/bin/sh',['.steer-verify.sh',...args],{cwd,timeout:25000})).stdout;
+    const before=JSON.parse((await run(old,'--capture','before')).split('\n')[1]);
+    const path=['--steps','click:查看','text:123'];
+    const after=JSON.parse((await run(name,'--capture','after',...path)).split('\n')[1]);
+    assert.equal(before.length,2);
+    assert.equal(after.length,2);
+    for(const f of [...before,...after])assert.equal(hash(await readFile(join(cwd,f.name))),f.sha256);
+    const file={name,sha256:hash(html)};
+    const result={outcome:'completed',files:[file,...before,...after]};
+    assert.deepEqual(manifestIssues(result.files,'manifest.json',scope.repos,true,false,captureStep(input)),[]);
+    assert.throws(()=>validateChecks(scope,result,false),/实测/);
+    await run(name,...path);
+    validateChecks(scope,result,false);
+    assert.ok(result.checks.passed);
+    assert.throws(()=>validateChecks(scope,{...result,files:[file,...after]},false),/截图|改前/);
+  });

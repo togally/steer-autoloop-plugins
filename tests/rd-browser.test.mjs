@@ -122,9 +122,61 @@ test('冷启动超时后在原预检内恢复，弹窗和导航各实测一次',
   assert.equal(opened,2);
 });
 
+test('截图拒绝多路径、按钮路径、没有末尾断言的操作及自定义参数，拒绝时不启动浏览器',async()=>{
+  let launches=0;
+  const playwright={chromium:{async launch(){launches++;throw Error();}}};
+  for(const options of [
+    {path:['--steps','text:需求','--case','text:示例']},{path:['查看']},
+    {path:['--steps','text:需求','Tab']},{path:['--steps','click:查看']},
+    {capture:{path:'PRIVATE.png'}}
+  ]){
+    const result=await checkBrowser(document(''),{playwright,capture:true,...options});
+    assert.equal(result.ok,false);
+    assert.match(result.summary,/截图.*单条.*最后一步/);
+    assert.equal('captures' in result,false);
+  }
+  assert.equal(launches,0);
+});
+
+test('截图只交回两张当前视口 PNG，首屏先于弹窗操作，交互后保留末尾断言画面',real,async()=>{
+  const html=document('<button onclick="document.querySelector(\'main\').textContent=\'已切换\'">切换</button>'+
+    '<dialog onclose="document.body.style.background=\'red\'"><button>关闭</button></dialog>');
+  const first=await checkBrowser(html,{capture:true,staticView:true});
+  const initial=await checkBrowser(html,{capture:true,path:['--steps','text:需求示例']});
+  const after=await checkBrowser(html,{capture:true,path:['--steps','click:切换','text:已切换']});
+  for(const result of [first,initial,after]){
+    assert.equal(result.ok,true,result.summary);
+    assert.deepEqual(result.captures.map(c=>[c.width,c.height]),[[1280,800],[375,667]]);
+    assert.doesNotMatch(JSON.stringify(result),/captures|bytes|Buffer/);
+    for(const {width,height,bytes} of result.captures){
+      assert.ok(Buffer.isBuffer(bytes));
+      assert.equal(bytes.toString('hex',0,8),'89504e470d0a1a0a');
+      assert.deepEqual([bytes.readUInt32BE(16),bytes.readUInt32BE(20)],[width,height]);
+    }
+  }
+  assert.ok(first.viewports.every(view=>view.dialogs===1));
+  for(const [i,shot] of first.captures.entries()){
+    assert.ok(shot.bytes.equals(initial.captures[i].bytes));
+    assert.ok(!shot.bytes.equals(after.captures[i].bytes));
+  }
+});
+
+test('第二宽度或截图后的弹窗检查失败时不交回任何截图',real,async()=>{
+  for(const [html,expected] of [
+    [document('<div style="width:800px">内容</div>'),/375×667.*横向溢出/],
+    [document('<dialog oncancel="event.preventDefault()"><button>关闭</button></dialog>'),/Esc/]
+  ]){
+    const result=await checkBrowser(html,{capture:true});
+    assert.equal(result.ok,false);
+    assert.match(result.summary,expected);
+    assert.equal('captures' in result,false);
+  }
+});
+
 test('真实探针运行桌面、窄屏、文档滚动和弹窗键盘测试',real,async()=>{
   const result=await probeBrowser();
   assert.equal(result.ok,true,result.summary);
+  assert.equal('captures' in result,false);
   assert.deepEqual(result.viewports.map(view=>[view.width,view.height,view.scrolls,view.dialogs,view.triggers,view.focusReturns]),
     [[1280,800,1,1,1,1],[375,667,1,1,1,1]]);
 });

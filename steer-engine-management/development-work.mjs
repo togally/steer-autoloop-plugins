@@ -5,6 +5,7 @@ import {reviewInput} from './rd-review-input.mjs';
 import {checkFrontendRecheck} from './rd-recheck.mjs';
 import {appendConflictDraft} from './rd-reconcile.mjs';
 import {prepareUi} from './rd-ui.mjs';
+import {validateCaptures} from './rd-captures.mjs';
 import {supplyFrontend} from './rd-frontend.mjs';
 import {configureRepair,prepareRepair} from './rd-repair.mjs';
 import {taskPrompt} from './development-guidance.mjs';
@@ -14,7 +15,7 @@ import {referenceGuide} from './rd-reference.mjs';
 import {javaTestGuide,prepareChecks,validateChecks,markRepair,EnvironmentUnavailable} from './rd-checks.mjs';
 import {captureInputs,restoreWorkDraft,saveWorkDraft} from './rd-draft.mjs';
 import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
-import {receiptSafetyIssue,receiptIssue,verifyText,textReference,tooLarge,permitted,sensitive,fileIssue,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
+import {captureName,captureStep,receiptSafetyIssue,receiptIssue,verifyText,textReference,tooLarge,permitted,sensitive,fileIssue,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
   checkpointKind,checkpointIssue,
   explicitBlock,missingSummary,prototypeRequired,htmlRequired,inquiryIssue,frontendRecheckAllowed,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
@@ -263,7 +264,7 @@ function snapshot(scope,summary,verify,payload){
     throw new DeliveryError('未完成评审的最终回执须提供非空 summary');
   if(scope.repos){
     const documentation=scope.input.documentationDelivery===1;
-    const issues=manifestIssues(manifest.files,scope.name,scope.repos,!!scope.input.handoff,documentation);
+    const issues=manifestIssues(manifest.files,scope.name,scope.repos,!!scope.input.handoff,documentation,captureStep(scope.input));
     if(issues.length)throw new DeliveryError(issues.slice(0,4).join('，')+'。请按交付规则修订并复核引用，未推送');
     if(scope.input.codeDelivery===1&&!(canReportBlock(scope.input)&&explicitBlock(manifest))){
       const issue=implementationIssue(manifest,scope.repos,Number.isInteger(scope.input.returnToReview),documentation,
@@ -297,6 +298,10 @@ function snapshot(scope,summary,verify,payload){
   const issue=checkpointIssue(scope.input.checkpoint,manifest,scope.input.quality,files[0].name,files[0].content);
   if(issue)throw new DeliveryError(issue);
   const data={summary,outcome,githubLogin:scope.githubLogin,evidence:manifest.evidence,files,skillHash:scope.skillHash,base:scope.base};
+  if(files.some(f=>captureName(f.name))&&(!verify||!scope.verification||!captureStep(scope.input)))
+    throw new DeliveryError('离线截图必须由本轮原型验收器核验');
+  if(scope.input.captureRecheck&&(!verify||!scope.verification))
+    throw new DeliveryError('本轮需要支持截图的浏览器验收器');
   verify?.(data,manifest);
   confirmQuality(scope.input,manifest,data);
   data.handoff=confirmHandoff(scope,manifest,files,data.outcome);
@@ -460,6 +465,9 @@ export async function prepareGithub(scope,job) {
       throw new EnvironmentUnavailable('环境检查未通过。无法核对 Java 仓库基线，请检查工作区大小与链接。本轮未启动 AI。');
     if(scope.draftWorker){
       const recovery=await restoreWorkDraft(scope.home,scope);
+      if(scope.input.captureRecheck&&(scope.input.captureRecheck!==scope.input.workDraft?.resumeFrom||
+          !captureStep(scope.input)||!recovery.restored||scope.verification?.plan.kind!=='browser'))
+        throw new EnvironmentUnavailable('截图补查未能恢复原草稿或原型工具，已保留原任务，本轮未启动 AI。');
       if(recovery.summary)job.rule.prompt+='\n'+recovery.summary;
       scope.restored=!!recovery.restored;
       await prepareRepair(scope,job);
@@ -491,6 +499,7 @@ export async function deliver(scope,summary,uploadFiles,signal,payload) {
       eligible=false;
     // 新清单结案必须先取得本轮实测。旧派单仍按原来的顺序核验并归档。
     if(eligible||scope.input.quality)validateChecks(scope,data,explicitBlock(data),eligible);
+    else if(scope.input.captureRecheck||data.files.some(f=>captureName(f.name)))validateCaptures(scope,data);
   },payload);
   if (!result) throw new DeliveryError('交付清单或摘要无效，没有执行 GitHub 推送');
   const {data:initial,claim}=result;
@@ -601,7 +610,7 @@ export function restoreDelivery(scope){
     manifest.outcome=read.outcome;
   }
   if(manifest.task!==task||manifest.event!==event||JSON.stringify(read.notes)!==JSON.stringify(manifest.handoff)||
-      manifestIssues(manifest.files,oldName,scope.repos,true,input.documentationDelivery===1).length)reject();
+      manifestIssues(manifest.files,oldName,scope.repos,true,input.documentationDelivery===1,captureStep(input)).length)reject();
   const archive=join(doc,event);
   const names=new Set(manifest.files.map(f=>f.name));
   function verifyTree(dir,prefix=''){
