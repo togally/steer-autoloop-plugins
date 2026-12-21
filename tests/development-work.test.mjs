@@ -40,6 +40,25 @@ test('跨工作区交接只接收复核过的文本，输入和摘要变化时�
   assert.throws(()=>isolate(a,bad));
 });
 
+test('普通岗位交回未完成清单不要求原生重派，无清单的执行器失败仍不能交付',t=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'steer-blocked-')));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  for(const outcome of ['blocked','needs_input']){
+    const task=randomUUID(),job={rule:{},context:{events:[{id:'steer-23'}]},
+      development:{task,step:0,attempt:1,config:{instruction:'验收',key:8}}};
+    const scope=isolate(root,job);
+    assert.match(job.rule.prompt,/blocked 或 needs_input 清单预检通过后，首行.*待你处理：.*不以“没跑成”“FAILED”.*不用 later 重派/);
+    assert.match(job.rule.prompt,/没有有效清单时仍按原生规则报告失败/);
+    assert.throws(()=>prove(scope,'没跑成：执行器故障'));
+    const summary=outcome==='blocked'?'验收超时，等待重新验证':'待你处理：需本人确认范围';
+    const name='核验.txt',sha256=createHash('sha256').update(summary).digest('hex');
+    writeFileSync(join(scope.cwd,name),summary);
+    writeFileSync(join(scope.cwd,scope.name),JSON.stringify({task,event:'23',summary,outcome,
+      evidence:'本轮核验条件尚未满足',files:[{name,sha256}]}));
+    assert.equal(JSON.parse(prove(scope,summary).output).outcome,outcome);
+  }
+});
+
 test('派单指令只注入一次，原件和任务资料里的同名字段保留',t=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),'steer-guidance-')));
   t.after(()=>rmSync(root,{recursive:true,force:true}));

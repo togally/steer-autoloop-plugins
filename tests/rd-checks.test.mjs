@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createHash} from 'node:crypto';
-import {mkdtemp,mkdir,realpath,writeFile,symlink,readdir,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,realpath,readFile,writeFile,symlink,readdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {git} from '../steer-engine-management/development-github.mjs';
 import {captureInputs} from '../steer-engine-management/rd-draft.mjs';
-import {sourceDigest} from '../steer-engine-management/rd-java.mjs';
+import {javaCheckSeconds,sourceDigest} from '../steer-engine-management/rd-java.mjs';
 import {prepareChecks,validateChecks,EnvironmentUnavailable} from '../steer-engine-management/rd-checks.mjs';
 import {preparationFailure,withDraftNote} from '../steer-engine-management/worker-mqtt-bridge.mjs';
 
@@ -168,6 +168,15 @@ test('只能在本轮读取普通文件，拒绝假回执和实测后改稿，�
   assert.notEqual(initial.checks.summary,initial.summary);
 });
 
+test('Java 脚本最多等待前两轮和本轮验收、清理及回执，不延长浏览器脚本时限',async t=>{
+  for(const [java,limit] of [[true,3*(javaCheckSeconds+60)],[false,510]]){
+    const {scope,job}=await fixture(t,java);
+    scope.verification=await prepareChecks(scope,job,{drivers:{probeJava:ok,probeBrowser:ok}});
+    const script=await readFile(join(scope.cwd,'.steer-verify.sh'),'utf8');
+    assert.ok(script.includes('if [ "$i" -ge '+limit+' ]'));
+  }
+});
+
 test('自定义流程不依赖自动清理资格，必须核对 Maven 仓库全部源码',async t=>{
   const {scope,job,r,run}=await fixture(t,true);
   const files=new Map([['pom.xml',hash('pom')],['App.java',hash('class App{}')]]);
@@ -193,7 +202,8 @@ test('Java 排队超时不消耗十次验收机会，实际失败仍计数且不
   const {scope,job,r,run}=await fixture(t,true);
   const timeout=AbortSignal.timeout.bind(AbortSignal);
   let limit=false,calls=0;
-  t.mock.method(AbortSignal,'timeout',ms=>timeout(ms===1020000&&limit?50:ms));
+  const queueMs=2*(javaCheckSeconds+60)*1000;
+  t.mock.method(AbortSignal,'timeout',ms=>timeout(ms===queueMs&&limit?50:ms));
   const drivers={probeJava:ok,checkJava:async()=>{
     calls++;
     return calls<=2?{ok:false,code:'BUSY'}:{ok:false,code:'TEST',summary:'用例失败'};
