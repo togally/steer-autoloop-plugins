@@ -26,6 +26,7 @@ const failure=summary=>({ok:false,summary});
 const launchBudget=12000;
 const cancelled='已取消浏览器检查。';
 const timeout='浏览器检查超时，请检查原型是否卡住。';
+const noCapture='未能取得隔离浏览器的完整视口截图。';
 const unavailable='未能启动隔离浏览器，请核对节点的 Chrome 或 Chromium 安装和沙箱权限。';
 const unsafe='已阻止原型访问外部资源、打开新窗口或跳转，请使用自包含的单页原型。';
 
@@ -212,7 +213,18 @@ async function modal(frame,page,index,openedByName) {
   return {scrolls,trigger:opened==='trigger',focus:opened!=='open'};
 }
 
-async function inspect(browser,html,width,height,path,route,disabled=false) {
+// 只从受控浏览器取当前视口的 PNG，不接受页面指定的路径、图片或截图选项。
+async function captureView(page,width,height,captures){
+  try{
+    const bytes=await page.screenshot({type:'png',fullPage:false,scale:'css',timeout:3000});
+    if(!Buffer.isBuffer(bytes)||bytes.length<33||bytes.length>5*1024*1024||
+        bytes.toString('hex',0,16)!=='89504e470d0a1a0a0000000d49484452'||
+        bytes.readUInt32BE(16)!==width||bytes.readUInt32BE(20)!==height)return failure(noCapture);
+    captures.push({width,height,bytes});
+  }catch{return failure(noCapture);}
+}
+
+async function inspect(browser,html,width,height,path,route,disabled=false,captures) {
   const context=await browser.newContext({viewport:{width,height},javaScriptEnabled:!disabled,offline:true,acceptDownloads:false,
     serviceWorkers:'block',permissions:[],bypassCSP:false,locale:'zh-CN',timezoneId:'UTC',reducedMotion:'reduce'});
   let blocked=false,broken=false;
@@ -275,8 +287,11 @@ async function inspect(browser,html,width,height,path,route,disabled=false) {
     if(route){
       const result=await exercise(frame,page,route.steps,layout,trouble);
       if(!result.ok)return result;
+      if(captures&&(issue=await captureView(page,width,height,captures)))return issue;
       return await trouble()||{...result,width,height,scrolls,interactive,dialogs:0,triggers:0,focusReturns:0};
     }
+    // 首屏取证先于原生弹窗检查。后续任一检查失败，整组截图都不交回。
+    if(captures&&(issue=await captureView(page,width,height,captures)))return issue;
     let dialogs=0,triggers=0,focusReturns=0;
     const opened=path.length?await openByName(frame,path).catch(()=>null):null;
     if(path.length&&!opened)return failure('没有按按钮路径打开弹窗，请检查按钮的无障碍名称、加载状态和页面宽度。');
@@ -297,13 +312,16 @@ async function inspect(browser,html,width,height,path,route,disabled=false) {
   }finally{await context.close().catch(()=>{});}
 }
 
-export async function checkBrowser(html,{signal,playwright,path=[],staticView=false}={}){
+export async function checkBrowser(html,{signal,playwright,path=[],staticView=false,capture=false}={}){
   let cases;
   if(Array.isArray(path)&&path[0]==='--steps'){
     try{cases=routes(path.slice(1));}catch{return failure('请用 --help 核对路径和参数，每次最多 8 条路径、96 步。');}
   }
   if(!cases&&(!Array.isArray(path)||path.length>3||path.some(name=>typeof name!=='string'||!name.trim()||name.length>90)))
     return failure('最多提供三个按钮的无障碍名称。');
+  if(typeof capture!=='boolean'||capture&&path.length&&(cases?.length!==1||
+      !['text','absent','focus','enabled','disabled'].includes(cases[0].steps.at(-1).op)))
+    return failure('截图只支持首屏或单条 --steps 路径，最后一步须核对文字、焦点或控件状态。');
   if(signal?.aborted) return failure(cancelled);
   if(typeof html!=='string' || !html.trim() || Buffer.byteLength(html)>maxHtml) return failure('原型不能为空或超过 12 MiB。');
   // 仅允许协调器提供已加载的测试依赖，绝不从原型所在项目解析 Playwright。
@@ -328,17 +346,23 @@ export async function checkBrowser(html,{signal,playwright,path=[],staticView=fa
     });
     // 仅页面自身的实测缺陷可转交修复。浏览器启动、超时和取消不归为产品缺陷。
     const issue=(checked,prefix)=>({...failure(prefix+checked.summary),
-      repairable:![timeout,cancelled,unsafe].some(s=>checked.summary.endsWith(s))});
+      repairable:![timeout,cancelled,unsafe,noCapture].some(s=>checked.summary.endsWith(s))});
     if(staticView)for(const [width,height] of sizes){
       const checked=await Promise.race([inspect(browser,html,width,height,[],null,true),stop]);
       if(!checked.ok)return issue(checked,width+'×'+height+' ');
     }
-    const viewports=[];
+    const viewports=[],captures=capture?[]:undefined;
     for(const [i,route] of (cases||[null]).entries())for(const [width,height] of sizes){
-      const checked=await Promise.race([inspect(browser,html,width,height,path,route),stop]);
+      const checked=await Promise.race([inspect(browser,html,width,height,path,route,false,captures),stop]);
       if(!checked.ok)return issue(checked,width+'×'+height+(cases?' 路径 '+(i+1):'')+' ');
       viewports.push(checked);
     }
+    const success=summary=>{
+      const result={ok:true,summary,viewports};
+      // 二进制证据仅供本地协调器显式读取，避免进入普通回执或日志。
+      if(captures)Object.defineProperty(result,'captures',{value:captures});
+      return result;
+    };
     const preview=staticView?'禁用脚本时首屏可见。':'';
     const total=key=>viewports.reduce((sum,view)=>sum+view[key],0);
     if(cases){
@@ -346,7 +370,7 @@ export async function checkBrowser(html,{signal,playwright,path=[],staticView=fa
         (total('keys')?'每种宽度实按 '+total('keys')/2+' 次键盘，其中 Tab 或反向 Tab '+total('tabs')/2+' 次、回车 '+total('enters')/2+' 次。':'')+
         (total('assertions')?'每种宽度核对 '+total('assertions')/2+' 项预期，其中焦点 '+total('focus')/2+' 项、禁用 '+total('disabled')/2+' 项。':'')+
         (viewports.some(v=>v.simulated)?'联网标志为模拟，未访问网络。':'');
-      return {ok:true,summary,viewports};
+      return success(summary);
     }
     const dialogs=total('dialogs');
     const summary=preview+'隔离浏览器已检查 1280×800 和 375×667，整页无横向溢出。'+
@@ -355,7 +379,7 @@ export async function checkBrowser(html,{signal,playwright,path=[],staticView=fa
       (dialogs?'原生弹窗 Tab、Esc 检查通过。'+(total('focusReturns')?'已核对焦点返回。':'')+
         (total('triggers')<dialogs?'未关联按钮的弹窗仅检查原生行为。':''):'未检测到可检查的原生弹窗。')+
       (path.length?'':'仅基础检查。整页、链接和表单请加 --steps 实测。');
-    return {ok:true,summary,viewports};
+    return success(summary);
   }catch{return failure(signal?.aborted?cancelled:'节点未能完成隔离浏览器检查。');}
   finally{
     clearTimeout(timer);

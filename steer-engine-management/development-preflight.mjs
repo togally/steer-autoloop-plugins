@@ -22,8 +22,17 @@ export function fileIssue(name,text,index){
   return '清单第 '+(index+1)+' 项第 '+line+' 行含疑似凭据或私有路径，请核对并移除敏感内容后复验';
 }
 
+// 仅普通原型任务可以在根目录附上节点生成的离线图片。归档前另核实本轮内存凭据。
+export const captureName=name=>typeof name==='string'&&/^steer-(?:before|after)-[0-9a-f]{16}-(?:1280x800|375x667)[.]png$/.test(name);
+export function captureStep(input){
+  const c=input?.config;
+  return (c?.stepType||c?.type)==='rd.design'&&[3,53,54,58].includes(c.key)&&
+    !!input.githubDelivery&&!!input.handoff&&!input.authorizedAction&&!input.analysis&&!input.kickoff&&
+    !input.migration&&!input.alignment&&!input.deliveryOnly&&!input.documentationDelivery&&!input.quality?.documentScope;
+}
+
 // 报错只标清单序号，不将未经核验的路径或内容写入工作台。
-export function manifestIssues(files,result,repos,handoff,documentation=false){
+export function manifestIssues(files,result,repos,handoff,documentation=false,captures=false){
   if(!Array.isArray(files)||!files.length||files.length>160)return ['清单须包含 1 至 160 项'];
   const seen=new Set(),issues=[];
   for(const [index,entry] of files.entries()){
@@ -35,7 +44,7 @@ export function manifestIssues(files,result,repos,handoff,documentation=false){
     const repo=repos.find(r=>name.startsWith(r.prefix+'/'));
     if(name===result||handoff&&name==='steer-progress.md'||seen.has(name)){
       issues.push(label+'重复或列入内部文件');
-    }else if(!repo&&!/^[^/]+[.](?:md|txt|json)$/.test(name)){
+    }else if(!repo&&!/^[^/]+[.](?:md|txt|json)$/.test(name)&&!(captures&&captureName(name))){
       issues.push(label+'不在对应仓库目录');
     }else if(documentation&&repo?.kind==='code'){
       issues.push(label+'文档开发不能修改代码仓库');
@@ -687,7 +696,7 @@ export function receiptIssue(output){
   if(tooLarge(output))return '交付回执过长，请缩短摘要或拆分任务';
 }
 
-function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,documentation,correction,codeReview,kickoff,canBlock,choices,quality,prototype,inquiry,verify,checkpoint}){
+function checkLocal({result,repos,captures,handoff,event,task,inputs,review,codeDelivery,documentation,correction,codeReview,kickoff,canBlock,choices,quality,prototype,inquiry,verify,checkpoint}){
 
   const cwd=realpathSync(process.cwd());
   function read(name,max){
@@ -704,7 +713,7 @@ function checkLocal({result,repos,handoff,event,task,inputs,review,codeDelivery,
     if(unsafe)return [unsafe];
     if(typeof manifest.evidence!=='string'||manifest.evidence.trim().length<8)throw Error();
   }catch{return ['请核对结果 JSON、任务、事件、证据及 64 KiB 限制'];}
-  const issues=manifestIssues(manifest.files,result,repos,handoff,documentation);
+  const issues=manifestIssues(manifest.files,result,repos,handoff,documentation,captures);
   const reference=textReference(verify,manifest.evidence,manifest.files?.[0]);
   const qualityError=qualityIssue(manifest,quality,reference);
   if(qualityError)issues.push(qualityError);
@@ -795,6 +804,7 @@ export function installPreflight({cwd,name,event,task,repos=[],input,readSet}){
   const options={result:name,event,task,handoff:!!input.handoff,kickoff:input.kickoff===true,canBlock:canReportBlock(input),
     repos:repos.map(({kind,prefix})=>({kind,prefix}))};
   options.prototype=prototypeRequired(input);
+  options.captures=captureStep(input);
   if(input.review?.userInquiry===true)options.inquiry=input.review.items.length;
   options.codeDelivery=input.codeDelivery===1;
   options.documentation=input.documentationDelivery===1;

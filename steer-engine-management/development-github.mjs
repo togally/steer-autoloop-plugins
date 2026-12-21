@@ -4,7 +4,7 @@ import {checkParallel,serialPublish} from './rd-migrations.mjs';
 import {stageRenumber} from './rd-renumber.mjs';
 import {swiftCache,NetworkFailure,pushWithReadback} from './delivery-recovery.mjs';
 import {hasGuidance} from './development-guidance.mjs';
-import {documentationAsset,documentationFile,documentationText,frontendRecheckAllowed} from './development-preflight.mjs';
+import {captureName,captureStep,documentationAsset,documentationFile,documentationText,frontendRecheckAllowed} from './development-preflight.mjs';
 import {githubEnvironment,githubAccount,sshOptions} from './github-account.mjs';
 // 仅可信 Worker 进程访问 GitHub。执行器只看到检出的文件，Git 元数据和凭据不在工作区内。
 import {writeFileSync} from 'node:fs';
@@ -416,7 +416,7 @@ export function instructions(scope) {
 export async function planPush(scope,files,{verifiedOnly=false}={}) {
   const results = [];
   if (files.some(f=>!scope.repos.some(r=>f.name.startsWith(r.prefix+'/')) &&
-      !/^[^/]+[.](?:md|txt|json)$/.test(f.name))) throw new DeliveryError('请按对应仓库目录交付业务文件');
+      !/^[^/]+[.](?:md|txt|json)$/.test(f.name)&&!(captureStep(scope.input)&&captureName(f.name)))) throw new DeliveryError('请按对应仓库目录交付业务文件');
   for (const r of scope.repos) {
     for (const file of files.filter(f => f.name.startsWith(r.prefix+'/'))) {
       const name = file.name.slice(r.prefix.length+1);

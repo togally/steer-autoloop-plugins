@@ -162,3 +162,15 @@ test('隔离 Git 验证真实正文差异、压缩回执、分仓推送和文档
   assert.equal(requests.length,1);
   assert.match(requests[0],/repos\/team\/handbook\/pulls.*draft=true/);
 });
+
+test('工作区仅允许原型岗位附上规定命名的截图，普通根目录图片仍禁止',async()=>{
+  const {captureStep}=await import('../steer-engine-management/development-preflight.mjs');
+  const input={config:{key:3,stepType:'rd.design'},githubDelivery:true,handoff:{version:1}};
+  const issues=(name,i)=>manifestIssues([{name}],'result',[],true,false,captureStep(i));
+  const image='steer-before-0123456789abcdef-1280x800.png';
+  assert.deepEqual(issues(image,input),[]);
+  for(const name of ['other.png','foo/'+image,image.replace('1280','1281'),image.replace('before','custom')])
+    assert.equal(issues(name,input).length,1);
+  for(const change of [{config:{key:8,type:'rd.develop'}},{analysis:true},{authorizedAction:true},{handoff:null},{githubDelivery:false}])
+    assert.equal(issues(image,{...input,...change}).length,1);
+});
