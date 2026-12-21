@@ -6,6 +6,7 @@ import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {setTimeout as delay} from 'node:timers/promises';
 import {githubAccount,githubEnvironment} from './github-account.mjs';
 import {checkedPins,git,validate,validContinuations,DeliveryError} from './development-github.mjs';
+import {verifyMergedFollowup} from './merged-followup.mjs';
 
 const run=promisify(execFile);
 const valid=(v,r)=>typeof v==='string'&&r.test(v);
@@ -39,7 +40,10 @@ export function validateProposal(command){
 }
 
 export function validProposalResults(items){
-  return Array.isArray(items)&&items.length>0&&items.length<=32&&items.every(r=>only(r,['state','number'])&&
+  return Array.isArray(items)&&items.length>0&&items.length<=32&&items.every(r=>
+    only(r,['state','number','mergedHead','mergeCommit'])?
+      r.state==='MERGED'&&number(r.number)&&sha(r.mergedHead)&&sha(r.mergeCommit)&&r.mergedHead!==r.mergeCommit:
+    only(r,['state','number'])&&
     (['OPEN','DRAFT','CLOSED','MERGED'].includes(r.state)?number(r.number):
       r.state==='CONFLICT'?r.number===0||number(r.number):
       ['UNCHANGED','MISSING','MOVED','ERROR','NO_DEVELOP'].includes(r.state)&&r.number===0));
@@ -210,13 +214,33 @@ async function status(r,pr,ref,firstConflict){
   return result('ERROR');
 }
 
-async function sameVersion(r,refs,update,firstConflict=false){
+// 仅用于 INSPECT 的唯一已合并申请。追加提交只补充合入证据，不能修改冻结版本或取得续写许可。
+async function inspectMerged(r,refs,pr,review){
+  const ref=review?r.ref+'-review':r.ref;
+  const head=refs.get(ref);
+  const mergedHead=pr.sha,mergeCommit=pr.merge_commit_sha;
+  if(pr.draft||head&&head!==mergedHead)return result('MOVED');
+  // 专用候选已为原版复验拉取过。普通分支被删除时只能读取该 PR 的固定引用。
+  if(!review)await fetch(r,[[r.baseRef,r.base],[head?ref:'refs/pull/'+pr.number+'/head',mergedHead]]);
+  if(!await verifyMergedFollowup(r,{mergedHead,mergeCommit,review}))return result('MOVED');
+  const detail=await api(r,'/'+pr.number,projection);
+  const current=await tips(r);
+  if(!matches(r,detail,pr.head)||detail.number!==pr.number||detail.draft||!detail.merged_at||
+      detail.sha!==mergedHead||detail.merge_commit_sha!==mergeCommit||current.get(r.baseRef)!==r.base||
+      current.get(ref)!==head||current.get(r.ref)!==refs.get(r.ref))return result('MOVED');
+  return {...result('MERGED',pr.number),mergedHead,mergeCommit};
+}
+
+async function sameVersion(r,refs,update,firstConflict=false,inspect=false){
   const direct=await history(r,r.ref);
   const same=direct.filter(v=>v.sha===r.before);
   if(direct.some(v=>v.state==='open'&&v.sha!==r.before))return result('MOVED');
   // 原 PR 和专用缩进分支不能有两个开放版本。关闭且不属本版的原分支历史不影响新版本。
   const alt=r.ref+'-review';
   const review=r.kind==='code'?await history(r,alt):[];
+  if(inspect&&!same.length&&!review.length&&direct.some(pr=>pr.merged_at))
+    return direct.length===1?inspectMerged(r,refs,direct[0],false):result('CONFLICT');
+  if(inspect&&refs.has(r.ref)&&refs.get(r.ref)!==r.before)return result('MOVED');
   if(!same.length&&!review.length)return;
   if(same.length+review.length!==1)return result('CONFLICT');
   const pr=same[0]||review[0],ref=same.length?r.ref:alt;
@@ -230,6 +254,7 @@ async function sameVersion(r,refs,update,firstConflict=false){
   if(ref===alt){
     const {verifyProposalHead,updateProposalConflict}=await import('./proposal-conflict.mjs');
     if(!await verifyProposalHead(r,pr.sha)){
+      if(inspect&&pr.merged_at&&!direct.length)return inspectMerged(r,refs,pr,true);
       if(!update||pr.state!=='open'||pr.draft||!updateProposalConflict)return result('MOVED');
       const next=await updateProposalConflict(r,update.command,pr.sha,update.checkActive);
       if(!next)return result('MOVED');
@@ -264,9 +289,10 @@ async function processRepo(r,index,command,active,allowCreate){
   const source='refs/heads/'+r.branch;
   const original=refs.get(source);
   const tip=refs.get(r.ref);
-  if(tip&&tip!==r.before)return result('MOVED');
+  const inspect=p.op==='INSPECT';
+  if(tip&&tip!==r.before&&(!inspect||!r.base))return result('MOVED');
   if(r.base){
-    const known=await sameVersion(r,refs,allowCreate&&tip&&{command,checkActive});
+    const known=await sameVersion(r,refs,allowCreate&&tip&&{command,checkActive},false,inspect);
     if(known)return known;
   }
   if(!tip)return result('MISSING');

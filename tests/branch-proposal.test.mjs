@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {cleanupHandler,executeCleanup,executeProposal} from '../steer-engine-management/branch-cleanup.mjs';
+import {validProposalResults} from '../steer-engine-management/branch-proposal.mjs';
 import {deliver,isolate,prepareGithub} from '../steer-engine-management/development-work.mjs';
 import {checkout,git as workerGit,instructions,planPush,publish} from '../steer-engine-management/development-github.mjs';
 import {migrationGuide} from '../steer-engine-management/rd-migrations.mjs';
@@ -19,7 +20,7 @@ function fixture(t,options={}){
   const root=realpathSync(mkdtempSync(join(tmpdir(),'proposal-'))),path=process.env.PATH;
   const real=execFileSync('which',['git'],{encoding:'utf8'}).trim();
   t.after(()=>{process.env.PATH=path;rmSync(root,{recursive:true,force:true});});
-  const task=randomUUID(),branchTask=options.revision?randomUUID():task,name='steer/'+branchTask+'/code';
+  const task=randomUUID(),branchTask=options.revision?randomUUID():task,kind=options.kind||'code',name='steer/'+branchTask+'/'+kind;
   const remote='team/catalog.git',repo='team/catalog',target='refs/heads/develop',ref='refs/heads/'+name;
   const git=(dir,...args)=>execFileSync(real,['-C',join(root,dir),'-c','user.name=Test','-c','user.email=test@example.org',...args],
     {encoding:'utf8',stdio:'pipe'}).trim();
@@ -44,7 +45,7 @@ function fixture(t,options={}){
   const tip=key=>git(remote,'for-each-ref','--format=%(objectname)',key);
   const update=(key,sha)=>git(remote,'update-ref',...(sha?[key,sha]:['-d',key]));
   const id=()=>randomUUID();
-  const repositories=[{kind:'code',path:repo,branch:options.revision?'develop':'main'}];
+  const repositories=[{kind,path:repo,branch:options.revision?'develop':'main'}];
   const command=(op='INSPECT')=>{
     const requestId=id();
     return {type:'BRANCH_CLEANUP',schemaVersion:1,tenant:'steer',operationId:requestId,requestId,traceId:requestId,
@@ -56,7 +57,7 @@ function fixture(t,options={}){
   const pins=join(root,'steer-node','branch-pins');
   mkdirSync(pins,{recursive:true});
   const pin=join(pins,branchTask+'.json');
-  writeFileSync(pin,JSON.stringify([{prefix:'code/'+repo,head:initial,branch:repositories[0].branch,
+  writeFileSync(pin,JSON.stringify([{prefix:kind+'/'+repo,head:initial,branch:repositories[0].branch,
     ...(options.revision&&{task})}]),{mode:0o600});
   const posts=join(root,'posts'),count=()=>existsSync(posts)?readFileSync(posts,'utf8').trim().split('\n').length:0;
   const status=join(root,'history');
@@ -398,6 +399,78 @@ test('合并后删除任务分支仍认已合入版本，伪造合入记录不�
   assert.equal(count(),0);
 });
 
+function followupCommit(f,tree,...parents){
+  return f.git(f.remote,'commit-tree',f.git(f.remote,'rev-parse',tree+'^{tree}'),
+    ...parents.flatMap(p=>['-p',p]),'-m','follow-up');
+}
+function mergedProposal(f,head,merge,review=false){
+  const name=f.name+(review?'-review':'');
+  const pr=f.pr({head:name,sha:head,state:'closed',merged_at:'2026-01-21T12:00:00Z',merge_commit_sha:merge});
+  f.rows([pr]);
+  f.update('refs/heads/'+name,head);
+  f.update('refs/pull/31/head',head);
+  f.update(f.target,merge);
+  return pr;
+}
+
+test('只有已合并回执可以附带配对且不同的完整版本，旧回执仍有效',()=>{
+  const old={state:'MERGED',number:31};
+  const next={...old,mergedHead:'a'.repeat(40),mergeCommit:'b'.repeat(40)};
+  assert.ok(validProposalResults([old,next]));
+  for(const patch of [{state:'OPEN'},{state:'CLOSED'},{number:0},{number:'31'},{extra:true},
+    {mergedHead:'A'.repeat(40)},{mergeCommit:'b'.repeat(39)},{mergeCommit:next.mergedHead}]){
+    assert.equal(validProposalResults([{...next,...patch}]),false);
+  }
+  assert.equal(validProposalResults([{...old,mergedHead:next.mergedHead}]),false);
+  assert.equal(validProposalResults([{...old,mergeCommit:next.mergeCommit}]),false);
+});
+
+for(const kind of ['code','docs'])test('只读复核原申请追加提交的合并和后续快进，原分支可已删除 · '+kind,async t=>{
+  const f=fixture(t,{revision:true,kind});
+  const mergedHead=followupCommit(f,f.base,f.head),mergeCommit=followupCommit(f,mergedHead,f.base,mergedHead);
+  mergedProposal(f,mergedHead,mergeCommit);
+  const latest=followupCommit(f,f.base,mergeCommit);
+  f.update(f.target,latest);
+  const expected={state:'MERGED',number:31,mergedHead,mergeCommit};
+  assert.deepEqual(await f.run(),expected);
+  assert.deepEqual(await f.run('PROPOSE'),{state:'MOVED',number:0});
+  assert.equal(f.tip(f.ref),mergedHead);
+  f.update(f.ref);
+  assert.deepEqual(await f.run(),expected);
+  assert.equal(f.tip(f.ref),'');
+  assert.equal(f.tip(f.target),latest);
+  assert.equal(f.count(),0);
+  f.update('refs/pull/31/head',f.head);
+  assert.notEqual((await f.run()).state,'MERGED');
+});
+
+test('追加合入拒绝错仓、错状态、多个申请、引用变化以及错误的父链和合入顺序',async t=>{
+  const f=fixture(t);
+  const {head,base,initial,update,target,ref}=f;
+  const next=followupCommit(f,base,head),merge=followupCommit(f,next,base,next);
+  const pr=mergedProposal(f,next,merge);
+  const reject=async()=>assert.notEqual((await f.run()).state,'MERGED');
+  for(const rows of [[{...pr,source:'other/catalog'}],[{...pr,target:'other/catalog'}],[{...pr,draft:true}],
+    [{...pr,merged_at:null}],[{...pr,state:'open',merged_at:null}],[pr,{...pr,number:32}]]){
+    f.rows(rows);
+    await reject();
+  }
+  f.rows([pr]);
+  update(ref,head);
+  await reject();
+  update(ref,next);
+  update(target,followupCommit(f,next,base,merge));
+  await reject();
+  for(const wrong of [next,followupCommit(f,next,next,base),followupCommit(f,next,base,next,initial)]){
+    mergedProposal(f,next,wrong);
+    await reject();
+  }
+  const side=followupCommit(f,head,initial,head);
+  mergedProposal(f,side,followupCommit(f,side,base,side));
+  await reject();
+  assert.equal(f.count(),0);
+});
+
 test('历史提交已在最新树内时跳过',async t=>{
   const a=fixture(t,{develop:'changed\n'});
   assert.notEqual(a.head,a.base);
@@ -489,6 +562,32 @@ function indentFixture(t){
     .replace('            close();','            close();\n        } finally { finish(); }');
   return fixture(t,{indent:true,base:source,task:work,develop:source.replace('run();','run();\n        check();')});
 }
+
+test('原候选经复演后才能认领专用提审分支的追加合入，禁止冒用普通分支或伪造候选',async t=>{
+  const f=indentFixture(t);
+  const {head,base,tip,ref,update}=f;
+  assert.deepEqual(await f.run('PROPOSE'),{state:'OPEN',number:31});
+  const candidate=tip(ref+'-review');
+  const sync=followupCommit(f,candidate,candidate,base);
+  const mergedHead=followupCommit(f,base,sync),mergeCommit=followupCommit(f,mergedHead,base,mergedHead);
+  const pr=mergedProposal(f,mergedHead,mergeCommit,true);
+  const expected={state:'MERGED',number:31,mergedHead,mergeCommit};
+  assert.deepEqual(await f.run(),expected);
+  assert.equal((await f.run('PROPOSE')).state,'MOVED');
+  update(ref,mergedHead);
+  assert.notEqual((await f.run()).state,'MERGED');
+  update(ref);
+  update(ref+'-review');
+  assert.deepEqual(await f.run(),expected);
+  f.rows([pr,{...pr,head:f.name,number:32}]);
+  assert.notEqual((await f.run()).state,'MERGED');
+  for(const fake of [head,followupCommit(f,base,head,base)]){
+    const next=followupCommit(f,candidate,fake);
+    mergedProposal(f,next,followupCommit(f,next,base,next),true);
+    assert.notEqual((await f.run()).state,'MERGED');
+  }
+  assert.equal(f.count(),1);
+});
 
 test('专用提审分支按复验后的候选和当前 develop 推导冲突，拒绝调换候选',async t=>{
   const f=indentFixture(t);

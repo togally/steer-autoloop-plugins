@@ -7,6 +7,7 @@ import {join} from 'node:path';
 import {githubEnvironment} from './github-account.mjs';
 import {DeliveryError,git,validate} from './development-github.mjs';
 import {verifyProposalHead} from './proposal-conflict.mjs';
+import {verifyMergedFollowup} from './merged-followup.mjs';
 
 const run=promisify(execFile);
 const hash=v=>typeof v==='string'&&/^[a-f0-9]{40}$/.test(v);
@@ -28,7 +29,7 @@ async function page(repo,item,keys,cursor,signal){
   const query=`query($owner:String!,$name:String!,$number:Int!,$cursor:String){
     viewer { login }
     repository(owner:$owner,name:$name){nameWithOwner pullRequest(number:$number){
-      number state isDraft url baseRefName headRefName headRefOid headRef { target { oid } } headRepository {nameWithOwner}
+      number state isDraft url baseRefName headRefName headRefOid headRef { target { oid } } mergeCommit { oid } headRepository {nameWithOwner}
       ${keys.map(k=>k+'(first:40,after:$cursor){pageInfo{hasNextPage endCursor} nodes{'+nodes[k]+'}}').join('\n')}
     }}}`;
   const args=['api','--hostname','github.com','graphql','-f','query='+query,'-f','owner='+owner,
@@ -48,6 +49,23 @@ async function page(repo,item,keys,cursor,signal){
 async function source(repo,item,pr){
   const name='steer/'+item.branchTask+'/'+repo.kind,ref='refs/heads/'+name;
   if(item.state!=='MERGED')check(ref===repo.ref&&hash(repo.before)&&repo.before===repo.remote);
+  if(item.mergedHead!==undefined||item.mergeCommit!==undefined){
+    const review=pr.headRefName===name+'-review';
+    check(item.state==='MERGED'&&!pr.isDraft&&hash(item.mergedHead)&&hash(item.mergeCommit)&&
+      pr.headRefOid===item.mergedHead&&pr.mergeCommit?.oid===item.mergeCommit&&
+      (pr.headRef===null||pr.headRef?.target?.oid===item.mergedHead)&&(pr.headRefName===name||review));
+    const tmp=await mkdtemp(join(tmpdir(),'steer-merged-pr-'));
+    try{
+      const r={...repo,ref,meta:tmp,dir:tmp,before:item.head,baseRef:'refs/heads/develop'};
+      await git(r,'init','--quiet','--template=');
+      await git(r,'fetch','--no-tags','--no-recurse-submodules',repo.url,
+        'refs/pull/'+item.number+'/head:refs/steer-check/source',r.baseRef+':refs/steer-check/base');
+      check(await git(r,'rev-parse','refs/steer-check/source')===item.mergedHead);
+      r.base=await git(r,'rev-parse','refs/steer-check/base');
+      check(await verifyMergedFollowup(r,{mergedHead:item.mergedHead,mergeCommit:item.mergeCommit,review}));
+    }finally{await rm(tmp,{recursive:true,force:true});}
+    return;
+  }
   const heads=[item.head];
   if(item.state!=='MERGED')heads.push(repo.before);
   if(pr.headRefName===name){
@@ -137,7 +155,7 @@ export async function readPrFeedback(repo,item,signal){
         check(n<3&&hasNextPage===true&&typeof endCursor==='string'&&endCursor.length>0&&endCursor.length<=1024);
         const next=await page(repo,item,[key],endCursor,signal);
         check(next.headRefOid===pr.headRefOid&&next.headRefName===pr.headRefName&&
-          next.headRef?.target?.oid===pr.headRef?.target?.oid);
+          next.headRef?.target?.oid===pr.headRef?.target?.oid&&next.mergeCommit?.oid===pr.mergeCommit?.oid);
         data=next[key];
       }
     }
