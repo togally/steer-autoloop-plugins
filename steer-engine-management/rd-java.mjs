@@ -20,7 +20,8 @@ const trustedCli=['/usr/local/bin/docker','/opt/homebrew/bin/docker','/usr/bin/d
 const common=['--pull=never','--rm','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges',
   '--log-driver=none','--ulimit','nofile=1024:1024','--entrypoint','/usr/bin/timeout'];
 const MiB=1024*1024;
-export const javaCheckSeconds=480;
+// 正式验收包含完整集成测试。复制源码、核对迁移、起库和运行 Maven 共用一次时限。
+export const javaCheckSeconds=15*60;
 const failure=(code,summary)=>({ok:false,code,summary});
 const busy=failure('BUSY','隔离数据库仍被其他验收占用，本次未执行，不计入验收次数。');
 const cancelled=failure('CANCELLED','Java 验收已取消');
@@ -343,8 +344,10 @@ async function check(dir,signal,probe,migrationRepo){
   if(running) return busy;
   if(signal!=null&&!(signal instanceof AbortSignal)) return invalid;
   const lifetime=probe?35:javaCheckSeconds;
+  const deadline=performance.now()+lifetime*1000;
   const timeout=AbortSignal.timeout(lifetime*1000);
   const stop=signal?AbortSignal.any([signal,timeout]):timeout;
+  const stopped=()=>signal?.aborted?cancelled:failure('TIMEOUT','Java 验收超时');
   const label='org.steer.java='+randomUUID();
   let scratch,docker,project,outcome,stage=invalid,started=false;
   running=true;
@@ -372,12 +375,13 @@ async function check(dir,signal,probe,migrationRepo){
     if(ids.length!==2||!ids.every(id=>/^sha256:[0-9a-f]{64}$/.test(id))) throw dockerFailure;
     // 固定 PG 容器名同时充当同一 Docker 引擎上的独占锁。回收时只按本次随机标签筛选。
     const commonRun=['run',...common,'--label',label];
-    const ttl=['-k','3',String(lifetime+10),'/bin/sh','-ec'];
+    // 协调器意外退出时，两个容器也只保留剩余时间和短暂的退出余量。
+    const ttl=()=>['-k','3',String(Math.max(0,Math.ceil((deadline-performance.now())/1000))+10),'/bin/sh','-ec'];
     started=true;
     const pg=await docker([...commonRun,'--detach','--name','steer-rd-java-isolated-db','--network','none',
       '--user','999:999','--cpus=1','--memory=768m','--memory-swap=768m','--pids-limit=160',
       '--tmpfs','/var/lib/postgresql:rw,nosuid,nodev,noexec,uid=999,gid=999,mode=0700,size=384m',
-      '--tmpfs','/tmp:rw,nosuid,nodev,noexec,uid=999,gid=999,mode=0700,size=32m',ids[0],...ttl,database])
+      '--tmpfs','/tmp:rw,nosuid,nodev,noexec,uid=999,gid=999,mode=0700,size=32m',ids[0],...ttl(),database])
       .catch(error=>{
         // 只有争用数据库容器名才算排队，项目自身的构建错误一律不得重置次数。
         if(/container name .*steer-rd-java-isolated-db.*already in use/i.test(error.stderr||''))throw busy;
@@ -392,12 +396,12 @@ async function check(dir,signal,probe,migrationRepo){
       ...distribution,'-e','MAVEN_SKIP_RC=1','-e','HOME=/tmp/home','-e','MAVEN_CONFIG=/tmp/home/.m2','-e','MAVEN_OPTS=-Xmx640m',
       '-e','JAVA_TOOL_OPTIONS=-Duser.home=/tmp/home -XX:ActiveProcessorCount=2',
       '-e','STEER_TEST_POSTGRES_URL=jdbc:postgresql://127.0.0.1:5432/postgres',
-      ids[1],...ttl,verify+(probe?'':'\n'+build(project.steer))],
+      ids[1],...ttl(),verify+(probe?'':'\n'+build(project.steer))],
       {timeout:lifetime*1000,input:project?.archive});
     outcome=probe?{ok:true,code:'READY',summary:'Java 21 编译、Maven 3.9 及临时 PostgreSQL 连接检查通过'}:report(result.stdout);
     if(!probe&&outcome.ok) outcome.files=project.files;
   }catch(error){
-    if(stop.aborted) outcome=signal?.aborted?failure('CANCELLED','Java 验收已取消'):failure('TIMEOUT','Java 验收超时');
+    if(stop.aborted) outcome=stopped();
     else if(error?.ok===false) outcome=error;
     else outcome=docker?buildFailure(error,project?.methods):stage;
   }finally{
@@ -407,7 +411,7 @@ async function check(dir,signal,probe,migrationRepo){
     catch{outcome=failure('CLEANUP','Java 验收工作副本清理失败');}
     running=false;
   }
-  if(outcome.ok&&stop.aborted) return failure('CANCELLED','Java 验收已取消');
+  if(outcome.ok&&stop.aborted) return stopped();
   if(project&&['NO_TESTS','COMPILE','TEST','MAVEN','MIGRATION'].includes(outcome.code)){
     outcome.sourceDigest=sourceDigest(project.files);
   }

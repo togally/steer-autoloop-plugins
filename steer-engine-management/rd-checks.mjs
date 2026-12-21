@@ -20,8 +20,9 @@ const tools={checkBrowser,probeBrowser,checkJava,probeJava};
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const invalid='请检查文件名、大小和工作区，不能读取链接或其他任务。';
 const maxRuns=10;
-// 可等待前两次完整验收和清理，实际运行另计时。不要让它占住原生接单连接。
-const javaQueueMs=2*(javaCheckSeconds+30)*1000;
+// 每轮给容器回收（最多三次查询、强制移除）和回执共留一分钟。排队最多等前两轮。
+const javaRoundSeconds=javaCheckSeconds+60;
+const javaQueueMs=2*javaRoundSeconds*1000;
 const javaProbeWait=1500;
 const message=result=>String(result?.summary||'工具未返回可核验的结果。').slice(0,300);
 const fail=summary=>({ok:false,summary});
@@ -65,7 +66,7 @@ mv "$key.tmp" ${prefix}.ask
 i=0
 while [ ! -s "$key.out" ]; do
   i=$((i+1))
-  if [ "$i" -ge ${browser?510:javaQueueMs/1000+javaCheckSeconds+60} ]; then echo '本次实测未完成，不能作为通过依据。'; exit 1; fi
+  if [ "$i" -ge ${browser?510:javaQueueMs/1000+javaRoundSeconds} ]; then echo '本次实测未完成，不能作为通过依据。'; exit 1; fi
   sleep 1
 done
 cat "$key.out"

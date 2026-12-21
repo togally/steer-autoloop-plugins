@@ -24,6 +24,20 @@ test('离线验收拒绝符号链接、硬链接、相对路径和缺少 Maven �
   assert.equal((await checkJava(dir)).code,'SOURCE');
 });
 
+test('预检仍限 35 秒，正式验收共享 15 分钟超时，超时后释放独占锁',async t=>{
+  const dir=await fixture(t);
+  const limits=[];
+  const timer=t.mock.method(AbortSignal,'timeout',ms=>{
+    limits.push(ms);
+    return AbortSignal.abort();
+  });
+  assert.equal((await probeJava()).code,'TIMEOUT');
+  assert.equal((await checkJava(dir)).code,'TIMEOUT');
+  assert.deepEqual(limits,[35_000,900_000]);
+  timer.mock.restore();
+  assert.equal((await checkJava(dir)).code,'NO_POM');
+});
+
 test('同一节点不并发执行，取消后释放独占锁',async t=>{
   const dir=await fixture(t);
   const ctrl=new AbortController();
