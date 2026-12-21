@@ -1,4 +1,5 @@
 import {canRecheck,recheckBase} from './rd-base-recheck.mjs';
+import {checkoutProof} from './rd-checkout-proof.mjs';
 import {scopeNothing,requireScopeResult,checkScopeSource} from './rd-scope-receipt.mjs';
 import {reviewInput} from './rd-review-input.mjs';
 import {checkFrontendRecheck} from './rd-recheck.mjs';
@@ -364,6 +365,8 @@ export async function prepareGithub(scope,job) {
   configureRepair(scope,job);
   await prepareMigration(scope,job);
   await checkout(scope);
+  const proof=await checkoutProof(scope);
+  if(proof)job.rule.prompt=proof+'\n'+job.rule.prompt;
   await checkScopeSource(scope,file);
   await prepareFieldProof(scope);
   job.rule.cwd=scope.cwd;

@@ -140,3 +140,35 @@ else if(!args.includes('init'))process.exit(2);
   write({...lag,headRef:{target:{oid:older}}},'next');
   await assert.rejects(read,DeliveryError);
 });
+
+test('追加提交的合并申请须对应原冻结头、合入提交和实际第一父链',async t=>{
+  const {write,repo,item,read}=fixture(t);
+  const dir=process.env.PATH.split(':')[0],mergedHead='b'.repeat(40),mergeCommit='c'.repeat(40),base='d'.repeat(40);
+  Object.assign(item,{state:'MERGED',mergedHead,mergeCommit});
+  const old=item.head;
+  const pr={state:'MERGED',isDraft:false,headRefOid:mergedHead,headRef:null,mergeCommit:{oid:mergeCommit}};
+  write(pr);
+  writeFileSync(join(dir,'git'),`#!/usr/bin/env node
+const args=process.argv.slice(2),head='${mergedHead}',merge='${mergeCommit}',base='${base}',old='${old}';
+if(args.includes('fetch')){
+ if(!args.includes('refs/pull/25/head:refs/steer-check/source')||
+    !args.includes('refs/heads/develop:refs/steer-check/base')||
+    !args.includes('${repo.url}')||!args.includes('--no-recurse-submodules'))process.exit(2);
+}else if(args.includes('rev-parse')){
+ console.log(args.at(-1)==='--is-shallow-repository'?'false':args.at(-1)==='refs/steer-check/source'?head:base);
+}else if(args.includes('rev-list')&&args.includes('--first-parent')){
+ console.log((args.at(-1)===base?[base,merge]:[head,old]).join('\\n'));
+}else if(args.includes('show')&&args.at(-1)===merge)console.log(old+' '+head);
+else if(!args.includes('init'))process.exit(2);
+`,{mode:0o700});
+  const result=await read();
+  assert.equal(result.head,old);
+  assert.equal(result.reviewHead,mergedHead);
+  for(const patch of [{headRefOid:older},{headRef:{target:{oid:older}}},{mergeCommit:null},{mergeCommit:{oid:older}}]){
+    write({...pr,...patch});
+    await assert.rejects(read,DeliveryError);
+  }
+  write(pr);
+  item.head=older;
+  await assert.rejects(read,DeliveryError);
+});
