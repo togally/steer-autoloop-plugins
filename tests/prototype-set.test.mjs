@@ -606,6 +606,31 @@ for(const prefix of ['<h1>首页</h1>','<h1>概览</h1>','<span>今日</span>'])
         submit(page.replace('等待付款','已付款'));
         assert.throws(()=>submit(page.replace('订单列表','天气预报').replace('等待付款','晴')),/历史入口/);
       });
+      for(const [original,replacement,allowed] of [
+        ['今日订单待付款','今日天气有阵雨','今日订单已付款'],
+        ['订单详情','天气详情'],
+        ['等待付款','天气已付款','已付款'],
+        ['今日订单待付款','今日天气待付款'],
+      ]){
+        test(['冻结正文',original,replacement,prefix,tag,channel].join(' '),()=>{
+          const row=text=>'<'+tag+'>'+text+'</'+tag+'>';
+          const content=row(original);
+          const body=tag==='td'?'<table><tr>'+content+'</tr></table>':tag==='li'?'<ul>'+content+'</ul>':content;
+          const page='<nav>首页</nav><main>'+prefix+body+'<button onclick="location.reload()">刷新</button></main>';
+          const repo=singlePage(page),name=repo.prefix+'/'+repo.prototypeSet.entry;
+          const cwd=realpathSync(mkdtempSync(join(tmpdir(),'single-page-')));
+          mkdirSync(join(cwd,repo.prefix,'ui'),{recursive:true});
+          function submit(html){
+            if(channel==='入口')return checks.verifySet(repo.prototypeSet,()=>html);
+            writeFileSync(join(cwd,name),html);
+            const sha256=createHash('sha256').update(html).digest('hex');
+            checks.checkSets([repo],[{name,sha256}],cwd);
+          }
+          submit(page);
+          if(allowed)submit(page.replace(original,allowed));
+          assert.throws(()=>submit(page.replace(original,replacement)),/历史入口/);
+        });
+      }
     }
   }
 }
@@ -616,4 +641,11 @@ test('只有通用标题时单段正文也需保留可比对的文字',()=>{
   assert.throws(()=>checks.verifySet(set,()=>page.replace('等待付款','天气预报')),/历史入口/);
   checks.verifySet(set,()=>page.replace('等待付款','已付款'));
   checks.verifySet(set,()=>page.replace('等待付款','等待确认'));
+});
+
+test('旧记录只有首尾摘要时只接受原稿',()=>{
+  const set=singlePage().prototypeSet;
+  set.shell.fields=set.shell.fields.map(({full})=>({full,last:createHash('sha256').update('付款').digest('hex')}));
+  checks.verifySet(set,()=>orderPage);
+  assert.throws(()=>checks.verifySet(set,()=>orderPage.replace('等待付款','已付款')),/历史入口/);
 });

@@ -1166,6 +1166,16 @@ function templateHash(set,read){
   return digest(JSON.stringify(shell));
 }
 
+// 仅将已知的状态后缀视为可改字段。其前的业务文字和两侧空白都必须逐字保留。
+const paymentStatus = /(等待付款|待付款|已付款|等待确认)(\s*)$/u;
+
+function textField(text){
+  const status=paymentStatus.exec(text);
+  if(!status)return {full:digest(text)};
+  const context=digest(JSON.stringify([text.slice(0,status.index),status[2]]));
+  return {full:digest(text),paymentContext:context};
+}
+
 // 无构建程序时只接受可静态核对的局部正文编辑。保留标签、属性、脚本、导航和操作全文。
 // 仅保存摘要，旧记录缺少证据或结构超出支持范围时仍可原样交回。
 function staticShell(html){
@@ -1185,10 +1195,7 @@ function staticShell(html){
     if(anchored&&editable&&text.trim()){
       // 限制随任务保存的摘要数量，超出范围仅允许原稿。
       if(fields.length>=256)return;
-      const value=text.trim();
-      const first=value.match(/^[\p{L}\p{N}]{2}/u)?.[0];
-      const last=value.match(/[\p{L}\p{N}]{2}$/u)?.[0];
-      fields.push({full:digest(text),first:first&&digest(first),last:last&&digest(last)});
+      fields.push(textField(text));
       hash.update('\0');
     }else hash.update(text);
     if((heading||editable)&&/[\p{L}\p{N}]/u.test(text))anchored=true;
@@ -1231,15 +1238,16 @@ function staticShell(html){
   }
 }
 
-// 仅接受一处局部修改，且该段开头或结尾须保留至少两个连续文字或数字。
+// 新旧两段都须识别出状态，且冻结的业务上下文一致。旧版首尾摘要不能授权修改。
 function localTextEdit(base,current){
   if(!base?.structure||base.structure!==current?.structure||!Array.isArray(base.fields)||
     base.fields.length!==current.fields.length)return false;
   let changed=false;
   for(const [i,field] of current.fields.entries()){
     const prior=base.fields[i];
+    if(!prior?.full)return false;
     if(prior.full===field.full)continue;
-    if(changed||!(field.first&&field.first===prior.first||field.last&&field.last===prior.last))return false;
+    if(changed||!prior.paymentContext||field.paymentContext!==prior.paymentContext)return false;
     changed=true;
   }
   return changed;
