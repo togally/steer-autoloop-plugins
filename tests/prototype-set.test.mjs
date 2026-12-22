@@ -441,3 +441,24 @@ test('读取页面后向临时流写入文本不构成路径写入',()=>{
   checks.prototypeGuide(repo,Object.keys(files),n=>files[n]);
   assert.equal(repo.prototypeSet.entry,'guide/index.html');
 });
+
+for(const [kind,source] of [
+  ['复制文件','from shutil import copyfile\ncopyfile("a.js","../page.html")'],
+  ['文件流读入','from pathlib import Path\nfrom io import FileIO\n'+
+    'Path("../page.html").write_bytes(FileIO("a.js","r").read())'],
+  ['文件流写出','from pathlib import Path\nfrom io import FileIO\n'+
+    'with FileIO("../page.html","w") as out:\n    out.write(Path("a.js").read_bytes())'],
+  ['拼接文件名','from helper import render\nrender("a."+"js","../page."+"ht"+"ml")'],
+  ['未知构建函数','from helper import render\nrender("a.js","../page.html")']
+]){
+  for(const extra of [false,true]){
+    test('未证实构建关系时停止登记 '+kind+(extra?' 双页':' 单页'),()=>{
+      const repo={prefix:'docs/a/b',kind:'docs'};
+      const files={'page.html':'run()','ui/a.js':'run()','ui/compose.py':source};
+      if(extra)files['other.html']='other';
+      assert.throws(()=>checks.prototypeGuide(repo,Object.keys(files),n=>files[n]),
+        /构建读写范围不明 ui\/compose\.py/);
+      assert.equal(repo.prototypeSet,undefined);
+    });
+  }
+}

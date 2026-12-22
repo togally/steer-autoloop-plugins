@@ -957,20 +957,35 @@ def static_build(origin):
         if isinstance(n, ast.arg) and n.arg in protected:
             return False
     return True
+def path_suffixes():
+    # 只保留最长扩展名所需的尾部，避免长拼接产生大量中间文本。结果仅用于发现候选。
+    tails = {}
+    for n in reversed(nodes):
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            tails[n] = n.value[-5:].lower()
+        elif isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add) and n.right in tails:
+            tails[n] = (tails.get(n.left, '') + tails[n.right])[-5:]
+    return set(tails.values())
+
 def inspect():
+    # 同时引用页面和资源的脚本可能通过任意函数构建。未知调用不能证明它是静态页。
+    paths = path_suffixes()
+    page = any(value.endswith(('.html', '.htm')) for value in paths)
+    asset = any(value.endswith(('.css', '.js')) for value in paths)
+    candidate = page and asset
     # 先判定读写范围，再决定能否用文本构建规则验证。保留绑定到变量的方法引用。
     attrs = [n for n in nodes if isinstance(n, ast.Attribute)]
     inputs = [n for n in attrs if n.attr in ('read_text', 'read_bytes')]
     outputs = [n for n in attrs if n.attr in ('write_text', 'write_bytes')]
     opens = any(isinstance(n, ast.Name) and n.id == 'open' for n in nodes) or any(
         n.attr == 'open' for n in attrs)
-    if not inputs and not opens:
+    if not candidate and not inputs and not opens:
         return None
     reads = calls('read_text')
     writes = calls('write_text')
     unsupported = opens or len(inputs) != len(reads) or len(outputs) != len(writes)
-    if unsupported or not any(literal(n).lower().endswith(('.css','.js','.html')) for n in nodes):
-        if not outputs and not opens:
+    if unsupported or not (page or asset) or (candidate and (not reads or not writes)):
+        if not candidate and not outputs and not opens:
             return None
         # 明确使用路径的候选即使缺件也不能回退。其余工具由调用方按冻结目录区分。
         receivers = [n.value for n in inputs + outputs]
