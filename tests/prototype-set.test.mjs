@@ -374,3 +374,33 @@ for(const [reason,source] of [
     assert.throws(()=>checks.prototypeGuide({prefix:'docs/a/b',kind:'docs'},Object.keys(data),n=>data[n]),/无法确认|无法唯一确认/);
   });
 }
+
+for(const [first,last] of [['old','new'],['new','old']]){
+  for(const pages of [1,2]){
+    for(const mode of ['不移动','直接移动','别名移动']){
+      test(`拼接扩展名时停止生成清单：${pages}页 ${first} ${mode}`,()=>{
+        const repo={prefix:'docs/a/b',kind:'docs'};
+        const data={'ui/a.js':'run()',[first+'.html']:'run()',
+          'ui/compose.py':['from pathlib import Path',`output=Path("../${first}."+"html")`,
+            'output.write_text(Path("a."+"js").read_text())',
+            mode==='别名移动'?'dest=output':'',
+            mode==='不移动'?'':`${mode==='别名移动'?'dest':'output'}.replace("../${last}."+"html")`
+          ].join('\n')};
+        if(pages===2)data[last+'.html']='run()';
+        assert.throws(()=>checks.prototypeGuide(repo,Object.keys(data),n=>data[n]),/无法唯一确认历史入口.*ui\/compose\.py/);
+        assert.equal(repo.prototypeSet,undefined);
+      });
+    }
+  }
+}
+
+test('同一脚本缓存不跨项目复用目录判断',()=>{
+  const script='from pathlib import Path\nsource=Path("a."+"js")\noutput=Path("../old."+"html")\noutput.write_text(source.read_text())';
+  const guide=files=>checks.prototypeGuide({},Object.keys(files),n=>files[n]);
+  assert.throws(()=>guide({'tools/job.py':script}),/构建读写范围不明/);
+  const helper='output.write_text(source.read_text())';
+  assert.match(guide({'tools/job.py':helper}),/尚未识别/);
+  assert.throws(()=>guide({'ui/job.py':helper,'old.html':'run()'}),/构建读写范围不明/);
+  assert.throws(()=>guide({'ui/job.py':script,'old.html':'run()'}),/构建读写范围不明/);
+  assert.throws(()=>guide({'ui/job.py':script,'ui/a.js':'run()'}),/构建读写范围不明/);
+});

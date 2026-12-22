@@ -960,8 +960,19 @@ def static_build(origin):
 def inspect():
     reads = calls('read_text')
     writes = calls('write_text')
-    if not reads or not any(literal(n).lower().endswith(('.css','.js','.html')) for n in nodes):
+    if not reads:
         return None
+    # 扩展名可能由表达式生成。读写并存时不能仅凭缺少后缀就认定是静态页。
+    if not any(literal(n).lower().endswith(('.css','.js','.html')) for n in nodes):
+        if not writes:
+            return None
+        # 路径可先赋给变量再读写，缺少配套文件时也要阻止回退。
+        receivers = [call.func.value for call in reads + writes]
+        receivers.extend(n.value for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign)))
+        if any(isinstance(src, ast.Call) and isinstance(src.func, ast.Name)
+               and src.func.id == 'Path' for src in receivers):
+            return False
+        return 'unresolved'
     bindings = [n for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign))
                 and path(n.value).lower().endswith('.html')]
     if not bindings and not writes:
@@ -1022,7 +1033,7 @@ def inspect():
 print(json.dumps(inspect()))
 `;
 const buildCache=new Map();
-export function prototypeSet(build,read){
+export function prototypeSet(build,read,inScope=true){
   const body=read(build);
   if(!body.includes('read_text'))return;
   const key=digest(body);
@@ -1033,7 +1044,8 @@ export function prototypeSet(build,read){
     buildCache.set(key,JSON.parse(parsed.stdout));
   }
   const result=buildCache.get(key);
-  if(result===null)return;
+  if(result===null||(result==='unresolved'&&!inScope))return;
+  if(result===false||result==='unresolved')throw Error('无法唯一确认历史入口，构建读写范围不明 '+build);
   if(!result||!/^\.\.\/[^/]+\.html$/.test(result[0]))throw Error('无法唯一确认历史入口 '+build);
   const folder=build.split('/').slice(0,-1);
   const entry=[...folder.slice(0,-1),result[0].slice(3)].join('/');
@@ -1106,14 +1118,22 @@ export function prototypeRole(config){
 export function prototypeGuide(repo,names,read){
   // 只在当前冻结文件清单内解析构建关系。未找到构建时，单页仍是固定入口。
   const builds=names.filter(n=>n.endsWith('.py')&&permitted(n));
+  // 按支持的目录关系识别候选，避免把其他目录的配置读写工具当作原型构建。
+  const folders=new Set();
+  for(const name of names){
+    if(!/\.(html?|js|css)$/i.test(name))continue;
+    folders.add(name.split('/').slice(0,-1).join('/'));
+  }
   let selected;
   for(const build of builds){
+    const parts=build.split('/');
+    const inScope=folders.has(parts.slice(0,-1).join('/'))||folders.has(parts.slice(0,-2).join('/'));
     const body=read(build);
     const set=prototypeSet(build,n=>{
       if(n===build)return body;
       if(!names.includes(n))throw Error('缺少已检出的原型依赖 '+n);
       return read(n);
-    });
+    },inScope);
     if(!set)continue;
     if(selected)throw Error('多个原型入口，请核对目标端和版本');
     selected=set;
