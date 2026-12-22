@@ -29,14 +29,16 @@ const {unpack}=await import('../steer-engine-management/development-bundle.mjs')
 const {permitted,sensitive}=await import('../steer-engine-management/development-preflight.mjs');
 hooks.deregister();
 
-function fixture(){
+function fixture(extra=false){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'set-')));
   const task=randomUUID(),projectId=randomUUID(),repo={kind:'docs',path:'org/demo',branch:'develop'};
   const prefix='docs/'+repo.path,entry='ui/home.html',script='ui/src/site.js',css='ui/src/site.css';
   const build='ui/src/build-page.py';
-  const files=value=>new Map([[build,"target=Path('../home.html')\nPath('site.js').read_text()+Path('site.css').read_text()"],
+  const shellRead=extra?"Path('shell.js').read_text()+":'';
+  const files=value=>new Map([[build,"target=Path('../home.html')\ntarget.write_text("+shellRead+"Path('site.js').read_text()+Path('site.css').read_text())"],
+    ...(extra?[['ui/src/shell.js','shell('+value+')']]:[]),
     [script,value+'()'],[css,'body{color:'+value+'}'],
-    [entry,'x'.repeat(2**21)+'<script>'+value+'()</script><style>body{color:'+value+'}</style>']]);
+    [entry,'x'.repeat(2**21)+(extra?'<script>shell('+value+')</script>':'')+'<script>'+value+'()</script><style>body{color:'+value+'}</style>']]);
   const base=files('red'),set=prototypeSet(build,n=>base.get(n));
   async function round(attempt,project=projectId,missing){
     const parent=join(home,'.steer-tasks',task);
@@ -218,4 +220,48 @@ test('混合仓审查仅对服务改件要求实测',async()=>{
   assert.equal(await plan('code/a/plugin/a.mjs'),undefined);
   const verification={plan:await plan('code/a/service/App.java'),evidence:new Map(),failures:new Map()};
   assert.throws(()=>validateChecks({verification,input:{config:{key:32}}},{files:[]},false),/尚未完成实测/);
+});
+
+test('旧归档只有核验报告时按冻结记录补接增量外壳，缺证据不写入',async()=>{
+  const {home,round,change,check}=fixture(true);
+  const old=await round(1);
+  delete old.repos[0].prototypeSet;
+  change(old,'green');
+  const entry=join(old.cwd,old.changes.at(-1));
+  writeFileSync(entry,'<!--增量-->'+readFileSync(entry,'utf8'));
+  assert.equal((await saveWorkDraft(home,old)).omitted,3);
+  const current=await round(2),repo=current.repos[0];
+  const doc=current.doc=join(current.cwd,'../../record/doc');
+  mkdirSync(join(doc,'1'),{recursive:true});
+  const work={task:old.task,event:'1',step:1,workspace:old.cwd.split('/').slice(-2).join('/'),
+    repos:[{prefix:repo.prefix,base:repo.before}]};
+  const store=()=>writeFileSync(join(doc,'work-1.json'),JSON.stringify(work));
+  store();
+  current.input.handoff={version:'1',resumeFrom:'1'};
+  current.input.branchPolicy.heads=[[repo.before,repo.before]];
+  writeFileSync(join(doc,'read-1.json'),JSON.stringify({event:'1',version:'1',notes:[]}));
+  const name='核验.txt',report=old.changes.map(n=>n+' '+createHash('sha256').update(readFileSync(join(old.cwd,n))).digest('hex')).join('\n');
+  writeFileSync(join(doc,'1',name),report);
+  writeFileSync(join(old.cwd,'steer-result-1-1.json'),JSON.stringify({task:old.task,event:'1',handoff:[],
+    files:[{name,sha256:createHash('sha256').update(report).digest('hex')}]}));
+  for(const mismatch of [{step:2},{task:randomUUID()},{event:'3'},{repos:[{prefix:repo.prefix,base:'b'.repeat(40)}]}]){
+    writeFileSync(join(doc,'work-1.json'),JSON.stringify({...work,...mismatch}));
+    assert.equal((await restoreWorkDraft(home,current)).restored,false);
+    check(current,'red');
+  }
+  store();
+  current.input.handoff.version='2';
+  assert.equal((await restoreWorkDraft(home,current)).restored,false);
+  check(current,'red');
+  current.input.handoff.version='1';
+  writeFileSync(join(doc,'1',name),report.slice(1));
+  assert.equal((await restoreWorkDraft(home,current)).restored,false);
+  check(current,'red');
+  writeFileSync(join(doc,'1',name),report);
+  const result=await restoreWorkDraft(home,current);
+  assert.ok(result.restored,result.summary);
+  assert.match(result.summary,/未验收/);
+  for(const n of old.changes)assert.ok(readFileSync(join(old.cwd,n)).equals(readFileSync(join(current.cwd,n))));
+  current.changes=old.changes;
+  assert.equal(await checkpoint(current,permitted,sensitive),null);
 });

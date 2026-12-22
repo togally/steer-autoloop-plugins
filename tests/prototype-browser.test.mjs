@@ -12,8 +12,12 @@ test('双宽真实键盘跳转和抽屉退场',integration,async()=>{
     'text:标题','Tab','focus:跳至正文','Enter','text:标题','click:预览','text:标题');
   assert.ok(result.ok,result.summary);
 });
-test('持续遮挡、同名按钮和跳转失败均拒绝',integration,async()=>{
-  assert.match((await run(page+'<aside></aside>','text:标题')).summary,/遮挡/);
+test('持续遮挡指出步骤、标题和覆盖物',integration,async()=>{
+  assert.match((await run(page+'<aside></aside>','text:标题')).summary,/第 1 步.*H1.*ASIDE.*遮挡/);
+});
+test('同名按钮拒绝',integration,async()=>{
   assert.match((await run(page+'<button>预览</button>','click:预览')).summary,/唯一/);
+});
+test('跳转失败拒绝',integration,async()=>{
   assert.match((await run(page.replace('href=', 'onclick="return false" href='),'text:标题')).summary,/目标/);
 });

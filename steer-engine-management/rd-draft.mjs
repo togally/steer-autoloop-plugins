@@ -5,7 +5,7 @@ import {lstat,mkdir,open,realpath} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {captureInputs as captureRound,kickoffUnchanged} from './branch-rounds.mjs';
 import {changedFiles,DeliveryError,git,validate} from './development-github.mjs';
-import {draftSensitive as sensitive,fileIssue,permitted,sourceForScan,verifySet} from './development-preflight.mjs';
+import {draftSensitive as sensitive,fileIssue,permitted,sourceForScan,prototypeSet,verifySet} from './development-preflight.mjs';
 
 const state=Symbol('local work draft');
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -122,7 +122,7 @@ function entryFor(scope,name){
 
 // 草稿只保存改件。其余文件必须仍与冻结版本逐字相同，入口必须能由同一组源码重建。
 class BundleIssue extends Error {}
-async function validateBundles(scope,changes,restoring=false){
+async function validateBundles(scope,changes,restoring=false,legacy=false){
   for(const {prefix,prototypeSet:set} of scope.repos){
     if(!set)continue;
     const texts=new Map();
@@ -137,7 +137,14 @@ async function validateBundles(scope,changes,restoring=false){
       if(!Buffer.from(text).equals(bytes)||text.includes('\0'))invalid();
       texts.set(relative,text);
     }
-    try{verifySet(set,n=>texts.get(n));}
+    try{
+      // 只对归档逐件认证过的未验收稿重新定位内嵌资源。发布仍使用检出的外壳摘要。
+      const read=n=>texts.get(n);
+      const candidate=legacy&&set.build?prototypeSet(set.build,read):set;
+      if(candidate.entry!==set.entry||candidate.pins[set.build]!==set.pins[set.build]||
+         JSON.stringify(candidate.assets)!==JSON.stringify(set.assets))invalid();
+      verifySet(candidate,read);
+    }
     catch(error){
       if(error.message.includes('安全检查'))throw new BundleIssue('原型安全检查失败');
       throw new BundleIssue('原型混版，入口与构建资源不一致，'+set.entry);
@@ -343,11 +350,61 @@ async function completeLegacy(scope,source,files,omitted){
   return true;
 }
 
+// 旧节点漏收大文件时，只按已认证草稿绑定的事件和节点记录读取。报告不能指定读取路径。
+async function archivedSet(scope,source,files,omitted){
+  const {doc,input,cwd,task,repos}=scope;
+  if(!doc||doc!==join(cwd,'../../record/doc')||source!==input.handoff?.resumeFrom||
+      !input.handoff.version||!Array.isArray(files)||!files.length)return false;
+  const json=async path=>JSON.parse(await regular(path,65536));
+  const work=await json(join(doc,'work-'+source+'.json'));
+  const read=await json(join(doc,'read-'+source+'.json'));
+  if(work.task!==task||work.event!==source||work.step!==input.step||
+     (work.branchTask??task)!==(input.branchPolicy.branchTask??task)||
+     read.event!==source||read.version!==input.handoff.version||
+     !/^round-[a-zA-Z0-9]{6}\/workspace$/.test(work.workspace)||
+     work.repos.length!==repos.length||repos.some((r,i)=>work.repos[i].prefix!==r.prefix||
+       work.repos[i].base!==r.before||input.branchPolicy.heads?.[i]?.[1]!==r.before))return false;
+  const prior=join(doc,'../..',work.workspace);
+  if(prior===cwd)return false;
+  const result=await json(join(prior,'steer-result-'+input.step+'-'+(input.attempt-1)+'.json'));
+  if(result.event!==source||result.task!==task||!Array.isArray(read.notes)||
+     JSON.stringify(result.handoff)!==JSON.stringify(read.notes)||result.files.length>160)return false;
+  const reports=result.files.filter(f=>permitted(f.name)&&/^[^/]+\.txt$/.test(f.name));
+  if(reports.length!==1)return false;
+  const report=await regular(join(doc,source,reports[0].name),512*1024);
+  if(sha(report)!==reports[0].sha256)return false;
+  const lines=report.toString('utf8').split(/\r?\n/);
+  const fixed=repos.filter(r=>r.prototypeSet?.build);
+  if(fixed.length!==1)return false;
+  const {prefix,prototypeSet:set}=fixed[0];
+  if(sha(await regular(join(prior,prefix,set.build),maxFile))!==set.pins[set.build])return false;
+  const original=new Map(files),changes=[];
+  if(original.size!==files.length)return false;
+  let budget=maxBytes;
+  for(const path of [set.entry,...set.assets]){
+    const name=prefix+'/'+path;
+    if(!eligible(scope,name))return false;
+    const bytes=await regular(join(prior,name),budget);
+    budget-=bytes.length;
+    const hash=sha(bytes);
+    if(hash===set.pins[path])continue;
+    const matches=lines.filter(line=>line.split(/[\s|`，：]+/).some(token=>token===name||token===path));
+    if(matches.length!==1||matches[0].match(/[a-f0-9]{64}/g)?.join()!==hash)return false;
+    const data=bytes.toString('base64');
+    if(original.has(name)&&original.get(name)!==data)return false;
+    original.delete(name);
+    changes.push([name,data]);
+  }
+  if(original.size||changes.length!==files.length+omitted||!changes.some(([n])=>n===prefix+'/'+set.entry))return false;
+  files.splice(0,files.length,...changes);
+  return true;
+}
+
 export async function restoreWorkDraft(home,scope){
   const source=scope?.input?.workDraft?.resumeFrom;
   if(source===undefined)return skipped('');
   if(scope[state]?.heads.some((head,n)=>head!==scope.repos[n]?.before))return skipped('仓库基线漂移，未写入。');
-  let plan,paths,omitted;
+  let plan,paths,omitted,legacy=false;
   try{
     const {bindingHash,event,attempt}=prepared(home,scope);
     if(!eventId(source)||BigInt(source)>=BigInt(event)||attempt<2||
@@ -366,8 +423,10 @@ export async function restoreWorkDraft(home,scope){
     omitted=draft.omitted??0;
     if(!Number.isSafeInteger(omitted)||omitted<0)invalid();
     if(omitted&&scope.repos.some(r=>r.prototypeSet)){
-      if(!await completeLegacy(scope,source,files,omitted))
-        return skipped('旧版草稿缺件，缺少同事件可信原件与摘要，已隔离，未写入。');
+      if(!await completeLegacy(scope,source,files,omitted)){
+        legacy=await archivedSet(scope,source,files,omitted).catch(()=>false);
+        if(!legacy)return skipped('旧版草稿缺件，缺少同事件可信原件与摘要，已隔离，未写入。');
+      }
       omitted=0;
     }
     await checkCheckout(scope,true);
@@ -375,7 +434,7 @@ export async function restoreWorkDraft(home,scope){
       scope[state].prestart=true;
       return {...skipped('上一轮启动前停止，已核实当轮无仓库写入，本轮沿用相同冻结版本。'),prestart:true};
     }
-    await validateBundles(scope,new Map(files.map(([name,data])=>[name,Buffer.from(data,'base64')])),true);
+    await validateBundles(scope,new Map(files.map(([name,data])=>[name,Buffer.from(data,'base64')])),true,legacy);
     plan=await preflight(scope,files);
     if(paths&&(!scope.repairAgent||!Array.isArray(paths)||paths.length>12||!paths.every(p=>
       Array.isArray(p.path)&&p.path.length<=107&&p.path.every(arg=>typeof arg==='string')&&
@@ -384,7 +443,7 @@ export async function restoreWorkDraft(home,scope){
   try{
     for(const entry of plan)await apply(scope,entry);
     for(const entry of plan)if(!(await regular(entry.path,maxBytes)).equals(entry.bytes))invalid();
-    await validateBundles(scope,new Map(plan.map(f=>[f.name,f.bytes])));
+    await validateBundles(scope,new Map(plan.map(f=>[f.name,f.bytes])),false,legacy);
   }catch{
     throw new DeliveryError('草稿接续时工作区变化，已停止本轮，未推送。');
   }
@@ -406,7 +465,7 @@ export async function restoreWorkDraft(home,scope){
       return {name,content};
     });
   }
-  return {restored:true,count:plan.length,summary:'已恢复本机 '+plan.length+' 个未完成文件，仍需核对并验证。'+
+  return {restored:true,legacy,count:plan.length,summary:(legacy?'已按归档补接未验收稿，保留外壳增量，交付仍需独立核验。':'')+'已恢复本机 '+plan.length+' 个未完成文件，仍需核对并验证。'+
     (omitted?'另有 '+omitted+' 个变动因文件类型、安全检查或容量限制未随草稿恢复。核对依赖和编译结果，补齐缺失的实现和测试，不得降低验收标准。':'')+
     (scope.input.workDraft.supplement?'按最新补充逐项复查原草稿，修正冲突，切勿把已恢复文件当作已经完成。':'')};
 }

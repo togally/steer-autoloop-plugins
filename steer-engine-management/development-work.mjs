@@ -485,7 +485,7 @@ export async function prepareGithub(scope,job) {
       if(scope.input.captureRecheck&&(scope.input.captureRecheck!==scope.input.workDraft?.resumeFrom||
           !captureStep(scope.input)||!recovery.restored||scope.verification?.plan.kind!=='browser'))
         throw new EnvironmentUnavailable('截图补查未能恢复原草稿或原型工具，已保留原任务，本轮未启动 AI。');
-      if(recovery.prestart)job.rule.prompt=job.rule.prompt.replace('本轮无可传输草稿，核对远端与已验收清单，无法确认上次写入时停止并申请核对。','');
+      if(recovery.prestart||recovery.legacy)job.rule.prompt=job.rule.prompt.replace('本轮无可传输草稿，核对远端与已验收清单，无法确认上次写入时停止并申请核对。','');
       if(recovery.summary)job.rule.prompt+='\n'+recovery.summary;
       scope.restored=!!recovery.restored;
       await prepareRepair(scope,job);

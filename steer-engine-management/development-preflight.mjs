@@ -1,3 +1,4 @@
+import {spawnSync} from 'node:child_process';
 // 沙箱内的预检只读当前工作区，不复制凭据、仓库地址或平台回执。最终交付仍由 Worker 独立核验。
 import {createHash} from 'node:crypto';
 import {lstatSync,readFileSync,realpathSync,writeFileSync} from 'node:fs';
@@ -852,22 +853,73 @@ export function installPreflight({cwd,name,event,task,repos=[],input,readSet}){
 
 // 仅从干净检出读取声明。绝不执行仓库构建程序，按原入口的字节顺序核对内嵌资源。
 const digest=value=>createHash('sha256').update(value).digest('hex');
+// 只解析语法树，不导入或执行项目脚本。输出变量必须只有一次直接绑定。
+const inspectBuild=String.raw`
+import ast, json, sys
+tree = ast.parse(sys.stdin.buffer.read().decode('utf8'))
+nodes = list(ast.walk(tree))
+def calls(method):
+    return [n for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr == method]
+def literal(node):
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ''
+def path(node):
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'Path'
+            and len(node.args) == 1 and not node.keywords):
+        return literal(node.args[0])
+    return ''
+def inspect():
+    reads = calls('read_text')
+    writes = calls('write_text')
+    if not reads or not any(literal(n).lower().endswith(('.css','.js')) for n in nodes):
+        return None
+    bindings = [n for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign))
+                and path(n.value).lower().endswith('.html')]
+    if not bindings and not writes:
+        return None
+    if len(bindings) != 1 or len(writes) != 1:
+        return False
+    binding = bindings[0]
+    targets = binding.targets if isinstance(binding, ast.Assign) else [binding.target]
+    if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+        return False
+    name = targets[0].id
+    if any(isinstance(n, ast.Name) and n.id == name and n is not targets[0]
+           and not isinstance(n.ctx, ast.Load) for n in nodes):
+        return False
+    dest = writes[0].func.value
+    if not isinstance(dest, ast.Name) or dest.id != name or writes[0].lineno <= binding.lineno:
+        return False
+    assets = []
+    for read in reads:
+        src = read.func.value
+        if isinstance(src, ast.Name) and src.id == name:
+            continue
+        if read.args or any(k.arg != 'encoding' or literal(k.value).lower() not in ('utf8','utf-8')
+                            for k in read.keywords):
+            return False
+        assets.append(path(src))
+    return [path(binding.value), assets]
+print(json.dumps(inspect()))
+`;
+const buildCache=new Map();
 export function prototypeSet(build,read){
   const body=read(build);
-  // 只接受唯一的静态目标。发现构建线索却无法还原时，不能退回新建流程。
-  const targets=[...body.matchAll(/^[ \t]*target(?:[ \t]*:[ \t]*Path)?\s*=\s*Path\s*\(\s*(['"])\.\.\/([^/'"\r\n]+\.html)\1\s*(?:,\s*)?\)[ \t]*(?:#.*)?$/gm)];
-  const assignments=body.match(/\btarget\s*(?::[^=\r\n]*|[+*/%-]?)=(?!=)/g)||[];
-  if(!targets.length&&!/\.html?\b|\btarget\s*\.\s*write_text\b/i.test(body)&&
-      !(assignments.length&&/\bread_text\s*\(/.test(body)))return;
-  if(targets.length!==1||assignments.length!==1)throw Error('无法唯一确认历史入口 '+build);
+  if(!body.includes('read_text'))return;
+  const key=digest(body);
+  if(!buildCache.has(key)){
+    const parsed=spawnSync('python3',['-I','-S','-B','-c',inspectBuild],{input:body,encoding:'utf8',timeout:10000});
+    if(parsed.status!==0)throw Error('无法解析历史入口，请检查 Python 3 和脚本语法 '+build);
+    if(buildCache.size>=64)buildCache.clear();
+    buildCache.set(key,JSON.parse(parsed.stdout));
+  }
+  const result=buildCache.get(key);
+  if(result===null)return;
+  if(!result||!/^\.\.\/[^/]+\.html$/.test(result[0]))throw Error('无法唯一确认历史入口 '+build);
   const folder=build.split('/').slice(0,-1);
-  const entry=[...folder.slice(0,-1),targets[0][2]].join('/');
-  const reads=[...body.matchAll(/\bPath\s*\(\s*(['"])([^/'"\r\n]+\.(?:js|css))\1\s*(?:,\s*)?\)\s*\.\s*read_text\s*\(([^)]*)\)/g)];
-  const sources=body.replace(/\btarget\s*\.\s*read_text\s*\(/g,'');
-  if(!reads.length||reads.length!==(sources.match(/\.\s*read_text\s*\(/g)||[]).length||
-      reads.some(m=>!/^\s*(?:encoding\s*=\s*['"]utf-?8['"]\s*,?\s*)?$/i.test(m[3])))
-    throw Error('无法确认历史入口的构建资源或读取编码');
-  const assets=reads.map(m=>[...folder,m[2]].join('/'));
+  const entry=[...folder.slice(0,-1),result[0].slice(3)].join('/');
+  if(!result[1].length||result[1].some(n=>!/^[^/]+\.(js|css)$/.test(n)))throw Error('无法确认历史入口的构建资源');
+  const assets=result[1].map(n=>[...folder,n].join('/'));
   if(![entry,build,...assets].every(permitted)||assets.length>32)throw Error('构建路径或数量异常');
   if(new Set(assets).size!==assets.length)throw Error('构建资源重复');
   const html=read(entry);
@@ -905,8 +957,8 @@ function templateHash(set,read){
 }
 
 export function verifySet(set,read){
-  if(digest(read(set.build))!==set.pins[set.build])throw Error('构建基线变化 '+set.build);
-  if(templateHash(set,read)!==set.shell)throw Error('入口外壳变化 '+set.entry);
+  if(set.build&&digest(read(set.build))!==set.pins[set.build])throw Error('构建基线变化 '+set.build);
+  if(set.build&&templateHash(set,read)!==set.shell)throw Error('入口外壳变化 '+set.entry);
   if(fileIssue('docs/'+set.entry,read(set.entry),0,[{prefix:'docs',prototypeSet:set}]))throw Error('入口安全检查失败');
   for(const n of set.assets)if(fileIssue("docs/"+n,read(n),0,[{prefix:"docs",prototypeSet:set}]))throw Error('资源安全检查失败 '+n);
 }
@@ -933,16 +985,11 @@ export function prototypeRole(config){
 }
 
 export function prototypeGuide(repo,names,read){
-  // 构建脚本可以改名。其他工具可能仅引用 HTML，需同时有目标声明或写入线索。
+  // 只在当前冻结文件清单内解析构建关系。未找到构建时，单页仍是固定入口。
   const builds=names.filter(n=>n.endsWith('.py')&&permitted(n));
   let selected;
   for(const build of builds){
     const body=read(build);
-    const builder=/^build/i.test(build.split('/').pop());
-    const writesTarget=/\btarget\s*\.\s*write_text\b/.test(body);
-    const readsSource=/\btarget\s*[:=]/.test(body)&&/\.\s*read_text\s*\(/.test(body);
-    const webAsset=/\.(?:html?|js|css)\b/i.test(body);
-    if(!builder&&!writesTarget&&!(readsSource&&webAsset))continue;
     const set=prototypeSet(build,n=>{
       if(n===build)return body;
       if(!names.includes(n))throw Error('缺少已检出的原型依赖 '+n);
@@ -951,6 +998,14 @@ export function prototypeGuide(repo,names,read){
     if(!set)continue;
     if(selected)throw Error('多个原型入口，请核对目标端和版本');
     selected=set;
+  }
+  if(!selected){
+    const pages=names.filter(n=>/\.html?$/i.test(n));
+    if(pages.length>1||pages.length&&!permitted(pages[0]))throw Error('无法唯一确认历史入口，请核对项目和版本');
+    if(pages.length){
+      const entry=pages[0],html=read(entry);
+      selected={entry,assets:[],pins:{[entry]:digest(html)},sizes:{[entry]:Buffer.byteLength(html)}};
+    }
   }
   if(!selected)return '尚未识别构建关系，先查历史入口和版本，确认没有历史原型才可按生产建立。';
   repo.prototypeSet=selected;

@@ -8,7 +8,7 @@ for(const root of ['guide/desktop','another/place/ui']){
     const script=root+'/parts/view.js',style=root+'/parts/layout.css';
     const shell='x'.repeat(2**21);
     const render=(js,css)=>shell+'<style>'+css+'</style><script>'+js+'</script>';
-    const files=new Map([[build,"target=Path('../page.html')\nPath('layout.css').read_text()+Path('view.js').read_text()"],
+    const files=new Map([[build,"target=Path('../page.html')\ntarget.write_text(Path('layout.css').read_text()+Path('view.js').read_text())"],
       [script,'show()'],[style,'body{}'],[entry,render('show()','body{}')]]);
     const set=checks.prototypeSet(build,n=>files.get(n));
     assert.equal(set.entry,entry);
@@ -33,7 +33,7 @@ test('敏感赋值和私有路径仍拦截',()=>{
   for(const text of ['pass'+'word="example"','/Us'+'ers/example'])assert.ok(checks.fileIssue('docs/a.js',text,0));
 });
 
-import {exercise} from '../steer-engine-management/rd-interactions.mjs';
+import {exercise,probeSkip} from '../steer-engine-management/rd-interactions.mjs';
 test('短时遮挡消退后复查，持续遮挡报告步骤与覆盖物',async()=>{
   for(const transient of [true,false]){
     let calls=0;
@@ -58,7 +58,7 @@ test('混合仓插件可接单，实际改服务必须具备最终测试记录',
   assert.throws(()=>delivery(repo.prefix+'/pom.xml'),/尚未完成实测/);
 });
 test('新派原型、界面和评审使用同一冻结入口',()=>{
-  const data=new Map([['view/build.py',"target=Path('../index.html')\nPath('code.js').read_text()"],
+  const data=new Map([['view/build.py',"target=Path('../index.html')\ntarget.write_text(Path('code.js').read_text())"],
     ['index.html','<script>main()</script>'],['view/code.js','main()']]);
   const prompts=new Set();
   for(const [type,key] of [['rd.design',3],['rd.design',53],['rd.design',54],['rd.design',58],['rd.review',52]]){
@@ -74,7 +74,7 @@ test('新派原型、界面和评审使用同一冻结入口',()=>{
 
 test('显式编码也要锁定历史入口，无法解析的读取不能绕过',()=>{
   const repo={prefix:'docs/a/project',kind:'docs'};
-  const files={'ui/build.py':"target=Path('../home.html')\nPath('view.js').read_text(encoding='utf-8')",
+  const files={'ui/build.py':"target=Path('../home.html')\ntarget.write_text(Path('view.js').read_text(encoding='utf-8'))",
     'ui/view.js':'show()','home.html':'<script>show()</script>'};
   const guide=()=>checks.prototypeGuide(repo,Object.keys(files),n=>files[n]);
   assert.match(guide(),/home.html/);
@@ -178,4 +178,50 @@ test('发布工具写入网页时，资源目录不能被当成原型入口',()=
   const repo={prefix:'docs/a/b',kind:'docs'};
   checks.prototypeGuide(repo,Object.keys(files),n=>files[n]);
   assert.equal(repo.prototypeSet,undefined);
+});
+
+for(const mode of ['output','rebind','static']){
+  test('冻结入口拒绝错页 '+mode,()=>{
+    const repo={prefix:'docs/a/b',kind:'docs',before:'b'.repeat(40)};
+    const data={'ui/index.html':'run()'};
+    if(mode!=='static')Object.assign(data,{'ui/a.js':'run()','old.html':'run()',
+      'ui/compose.py':"output=Path('../old.html')\n"+(mode==='rebind'?"(output)=Path('../index.html')\n":'')+
+        "output.write_text(Path('a.js').read_text())"});
+    const guide=()=>checks.prototypeGuide(repo,Object.keys(data),n=>data[n]);
+    if(mode==='rebind')return assert.throws(guide,/历史入口/);
+    guide();
+    assert.equal(repo.prototypeSet?.entry,mode==='static'?'ui/index.html':'old.html');
+    assert.ok(checks.manifestIssues([{name:'docs/a/b/temp/demo.html'}],'',[repo],false).length);
+  });
+}
+for(const playState of ['paused','running'])for(const blocked of [true,false]){
+  test('页脚动画不影响标题 '+playState+' '+blocked,async()=>{
+    let time=0;
+    const footer={tagName:'FOOTER',contains:()=>false};
+    const document={getAnimations:()=>[{playState,effect:{target:footer,getComputedTiming:()=>({endTime:5000})}}],
+      getElementsByTagName:()=>[],querySelectorAll:()=>[]};
+    const frame={locator:()=>({count:()=>0}),evaluate:(fn,arg)=>{
+      if(fn.name==='layout')return 0;
+      if(fn.name==='moving')return Function('document','arg','return ('+fn+')(arg)')(document,arg);
+      return time<100||blocked&&time>=500?'H1[0] 被 ASIDE[0] 遮挡':true;
+    }};
+    const result=await exercise(frame,{keyboard:{press(){}},waitForTimeout(ms){time+=ms;}},
+      [{op:'Enter'}],function layout(){},()=>null);
+    if(blocked)assert.match(result.summary,/第 1 步.*H1.*ASIDE/);
+    else assert.ok(result.ok,result.summary);
+  });
+}
+
+test('跳转检查遇到遮挡时保留键盘失败并给出标题与覆盖物',async()=>{
+  const responses=['#main',true,false,'H1[0] 被 ASIDE[0] 遮挡'];
+  const result=await probeSkip({evaluate:()=>responses.shift()},
+    {keyboard:{press:key=>assert.equal(key,'Tab')},waitForTimeout(){}});
+  assert.equal(result.ok,false);
+  assert.match(result.summary,/第 1 步.*Tab.*H1.*ASIDE.*遮挡/);
+});
+
+test('没有写入关系或多个独立页面时不猜入口',()=>{
+  assert.throws(()=>checks.prototypeGuide({},['a.html','b.html'],()=>''),/历史入口/);
+  assert.throws(()=>checks.prototypeGuide({},['ui/x.py'],()=>
+    "output=Path('../old.html')\nPath('a.js').read_text()"),/历史入口/);
 });
