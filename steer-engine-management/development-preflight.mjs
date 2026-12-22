@@ -1178,6 +1178,16 @@ function declaredValues(open){
   return {values:values.map(digest),control:match[1]&&digest(match[1])};
 }
 
+// 只有能证明是静态排版的元素才可忽略。未知控件和扩展属性无需猜测脚本行为。
+const staticLayout=new Set([
+  'main','section','article','aside','header','footer','div','p','span','small','output',
+  'h1','h2','h3','h4','h5','h6','strong','em','b','i','br','hr','ul','ol','li',
+  'table','thead','tbody','tfoot','tr','th','td'
+]);
+function plainLayout(tag,open){
+  return staticLayout.has(tag)&&/^<[a-z0-9]+(?:\s+(?:id|class|lang|dir)=(?:"[^"]*"|'[^']*'))*\s*\/?>$/i.test(open);
+}
+
 // 无构建程序时只接受可静态核对的局部正文编辑。保留标签、属性、脚本、导航和操作全文。
 // 仅保存摘要，旧记录缺少证据或结构超出支持范围时仍可原样交回。
 function staticShell(html){
@@ -1185,7 +1195,7 @@ function staticShell(html){
   const stack=[],fields=[],hash=createHash('sha256');
   const identities={};
   const areas=[{id:0}];
-  let declaration,activeControl,nextArea=0,navigation=false,action=false,main=false,cursor=0,locked=0;
+  let uncertainDepth,declaration,activeControl,nextArea=0,navigation=false,main=false,cursor=0,locked=0;
   while(cursor<html.length){
     const start=html.indexOf('<',cursor);
     if(start<0)break;
@@ -1224,9 +1234,11 @@ function staticShell(html){
       if(match[1]){
         if(['section','article','aside'].includes(tag))areas.pop();
         if(activeControl?.depth===stack.length)activeControl=undefined;
+        if(uncertainDepth===stack.length)uncertainDepth=undefined;
         if(locked===stack.length)locked=0;
         if(stack.pop()!==tag)return;
       }else if(['script','style','title','textarea'].includes(tag)){
+        if(stack.includes('main')&&!stack.includes('nav'))area.uncertain=true;
         const end=html.indexOf('</'+tag+'>',cursor);
         if(end<0)return;
         cursor=end+tag.length+3;
@@ -1237,8 +1249,11 @@ function staticShell(html){
           main=true;
         }
         // 每个控件只在开始标签计数。文字可分段或嵌套，无名控件也会造成归属歧义。
-        if(stack.includes('main')&&!stack.includes('nav')&&['button','a','input','select'].includes(tag)){
-          action=true;
+        const inContent=(tag==='main'||stack.includes('main'))&&!stack.includes('nav')&&tag!=='nav';
+        const nativeControl=['button','a','input','select'].includes(tag);
+        const values=declaredValues(match[0]);
+        const uncertain=inContent&&!nativeControl&&!values&&!plainLayout(tag,match[0]);
+        if(inContent&&nativeControl){
           area.controls=(area.controls||0)+1;
           if(tag==='button'||tag==='a'){
             activeControl={area,depth:stack.length+1};
@@ -1255,15 +1270,18 @@ function staticShell(html){
           if(/^h[1-6]$/.test(tag)&&stack.includes('main')&&!stack.includes('nav')){
             areas[areas.length-1]={id:++nextArea};
           }
+          // 包含新标题的交互容器仍影响标题下的字段，独立分区内的操作不影响外层。
+          if(uncertain&&!uncertainDepth)uncertainDepth=stack.length+1;
+          if(inContent&&uncertainDepth)areas.at(-1).uncertain=true;
           stack.push(tag);
-          declaration=declaredValues(match[0]);
+          declaration=values;
           if(!declaration&&!locked&&/\s(?:role|tabindex|on\w+|contenteditable|data-[-\w]+)\b/i.test(match[0]))locked=stack.length;
-        }
+        }else if(uncertain)area.uncertain=true;
       }
     }
     hash.update(html.slice(start,cursor));
   }
-  if(!stack.length&&fields.length&&navigation&&main&&action&&!html.includes('\0')){
+  if(!stack.length&&fields.length&&navigation&&main&&!html.includes('\0')){
     return {version:3,identities,structure:hash.update(html.slice(cursor)).digest('hex'),fields};
   }
 }
@@ -1287,7 +1305,8 @@ function textDifference(base,current){
   const index=changes[0],prior=base.fields[index],field=current.fields[index];
   const location='第 '+(index+1)+' 处 '+prior.path;
   const difference=location+' 正文已变更（原稿与改稿摘要 '+prior.full.slice(0,12)+' → '+field.full.slice(0,12)+'）';
-  if(prior.area?.controls!==1||field.area?.controls!==1||!field.area.named||prior.area.id!==field.area.id)
+  if(prior.area?.uncertain||field.area?.uncertain||prior.area?.controls!==1||field.area?.controls!==1||
+     !prior.area.named||!field.area.named||prior.area.id!==field.area.id)
     return difference+'，缺少同一区域唯一可核对的具名控件';
   if(prior.control&&prior.control!==prior.area.controlId)return difference+'，字段引用与本区控件不匹配';
   if(!Array.isArray(prior.allowed)||!prior.allowed.includes(prior.full))

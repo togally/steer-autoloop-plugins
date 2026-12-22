@@ -811,3 +811,43 @@ for(const channel of ['入口','清单']){
     });
   }
 }
+
+for(const channel of ['入口','清单']){
+  const run='<button>R<span>u</span>n</button>';
+  const page=controls=>declareValues('<nav>Home</nav><main><h1>Lab</h1><p>Busy</p>'+controls+'</main>','Busy','Idle');
+  for(const other of [
+    '<span role="button" tabindex="0" onclick="stop()">Stop</span>',
+    '<span role="button">Stop</span>',
+    '<div onclick="stop()">Stop</div>',
+    '<span onkeydown="stop()">Stop</span>',
+    '<span tabindex="0">Stop</span>',
+    '<x-action>Stop</x-action>',
+    '<div data-action="stop">Stop</div>',
+    '<textarea>Stop</textarea>',
+    '<details><summary>Stop</summary></details>'
+  ]){
+    test('未知操作归属 '+channel+' '+other,()=>{
+      for(const button of ['<button>Run</button>',run]){
+        for(const controls of [button+other,other+button]){
+          const original=page(controls);
+          checkRevision(original,original,channel);
+          assert.throws(()=>checkRevision(original,original.replace('>Busy<','>Idle<'),channel),
+            /第 1 处 main\/p.*摘要.*控件.*设计评审/);
+        }
+      }
+    });
+  }
+  test('未知操作归属 '+channel+' 隔离其他区域并保留静态文字',()=>{
+    const original=page('<div><strong>Note</strong>'+run+'</div><section><x-action>Stop</x-action></section>');
+    checkRevision(original,original.replace('>Busy<','>Idle<'),channel);
+  });
+}
+
+for(const channel of ['入口','清单']){
+  test('仅有自定义操作时仍定位变更 '+channel,()=>{
+    const original=declareValues('<nav>Home</nav><main><h1>Lab</h1><p>Busy</p>'+
+      '<x-action>Stop</x-action></main>','Busy','Idle');
+    assert.throws(()=>checkRevision(original,original.replace('>Busy<','>Idle<'),channel),
+      /第 1 处 main\/p.*摘要.*控件.*设计评审/);
+  });
+}
