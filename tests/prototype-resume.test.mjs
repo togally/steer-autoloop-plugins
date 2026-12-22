@@ -5,7 +5,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {mkdirSync,mkdtempSync,readFileSync,realpathSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {prototypeSet} from '../steer-engine-management/development-preflight.mjs';
+import {prototypeSet,verifySet} from '../steer-engine-management/development-preflight.mjs';
 
 // 只模拟版本库的查询结果。草稿存储、身份校验、解密和文件读写均走生产实现。
 const hooks=registerHooks({resolve(spec,ctx,next){
@@ -17,6 +17,7 @@ const hooks=registerHooks({resolve(spec,ctx,next){
       export const changedFiles=async scope=>scope.changes;
       export function git(repo,command){
         if(command==='rev-parse')return repo.before;
+        if(command==='check-ignore')return '';
         if(command!=='diff-index')throw Error(command);
       }`;
     return {url:'data:text/javascript,'+encodeURIComponent(adapter),shortCircuit:true};
@@ -222,14 +223,22 @@ test('混合仓审查仅对服务改件要求实测',async()=>{
   assert.throws(()=>validateChecks({verification,input:{config:{key:32}}},{files:[]},false),/尚未完成实测/);
 });
 
-test('旧归档只有核验报告时按冻结记录补接增量外壳，缺证据不写入',async()=>{
+for(const mode of ['四件','六件双来源','六件仅草稿来源']){
+test(mode+'按冻结记录补接增量外壳并连续保存，缺证据不写入',async()=>{
   const {home,round,change,check}=fixture(true);
   const old=await round(1);
   delete old.repos[0].prototypeSet;
   change(old,'green');
   const entry=join(old.cwd,old.changes.at(-1));
   writeFileSync(entry,'<!--增量-->'+readFileSync(entry,'utf8'));
-  assert.equal((await saveWorkDraft(home,old)).omitted,3);
+  const notes=mode==='四件'?[]:['ui/规范一.md','ui/规范二.md'].map(n=>old.repos[0].prefix+'/'+n);
+  for(const n of notes){
+    writeFileSync(join(old.cwd,n),'规范内容 '+n);
+    old.changes.push(n);
+  }
+  const saved=await saveWorkDraft(home,old);
+  assert.equal(saved.omitted,3);
+  assert.equal(saved.count,1+notes.length);
   const current=await round(2),repo=current.repos[0];
   const doc=current.doc=join(current.cwd,'../../record/doc');
   mkdirSync(join(doc,'1'),{recursive:true});
@@ -237,13 +246,23 @@ test('旧归档只有核验报告时按冻结记录补接增量外壳，缺证�
     repos:[{prefix:repo.prefix,base:repo.before}]};
   const store=()=>writeFileSync(join(doc,'work-1.json'),JSON.stringify(work));
   store();
-  current.input.handoff={version:'1',resumeFrom:'1'};
+  current.input.handoff=mode==='六件仅草稿来源'?{version:'1'}:{version:'1',resumeFrom:'1'};
   current.input.branchPolicy.heads=[[repo.before,repo.before]];
   writeFileSync(join(doc,'read-1.json'),JSON.stringify({event:'1',version:'1',notes:[]}));
-  const name='核验.txt',report=old.changes.map(n=>n+' '+createHash('sha256').update(readFileSync(join(old.cwd,n))).digest('hex')).join('\n');
+  const name='核验.txt',report=old.changes.slice(0,4).map(n=>n+' '+createHash('sha256').update(readFileSync(join(old.cwd,n))).digest('hex')).join('\n');
   writeFileSync(join(doc,'1',name),report);
+  const archived=notes.map(n=>{
+    const bytes=readFileSync(join(old.cwd,n));
+    mkdirSync(join(doc,'1',repo.prefix,'ui'),{recursive:true});
+    writeFileSync(join(doc,'1',n),bytes);
+    return {name:n,sha256:createHash('sha256').update(bytes).digest('hex')};
+  });
+  for(const image of ['改前一.png','改前二.png']){
+    writeFileSync(join(doc,'1',image),'fixture');
+    archived.push({name:image,sha256:createHash('sha256').update('fixture').digest('hex')});
+  }
   writeFileSync(join(old.cwd,'steer-result-1-1.json'),JSON.stringify({task:old.task,event:'1',handoff:[],
-    files:[{name,sha256:createHash('sha256').update(report).digest('hex')}]}));
+    files:[...archived,{name,sha256:createHash('sha256').update(report).digest('hex')}]}));
   for(const mismatch of [{step:2},{task:randomUUID()},{event:'3'},{repos:[{prefix:repo.prefix,base:'b'.repeat(40)}]}]){
     writeFileSync(join(doc,'work-1.json'),JSON.stringify({...work,...mismatch}));
     assert.equal((await restoreWorkDraft(home,current)).restored,false);
@@ -258,10 +277,42 @@ test('旧归档只有核验报告时按冻结记录补接增量外壳，缺证�
   assert.equal((await restoreWorkDraft(home,current)).restored,false);
   check(current,'red');
   writeFileSync(join(doc,'1',name),report);
+  const handoff=current.input.handoff;
+  current.input.handoff={version:'1',resumeFrom:'9'};
+  assert.equal((await restoreWorkDraft(home,current)).restored,false);
+  current.input.handoff=handoff;
+  if(notes.length){
+    const path=join(doc,'1',notes[0]);
+    writeFileSync(path,'其他版本');
+    assert.equal((await restoreWorkDraft(home,current)).restored,false);
+    check(current,'red');
+    writeFileSync(path,readFileSync(join(old.cwd,notes[0])));
+  }
   const result=await restoreWorkDraft(home,current);
   assert.ok(result.restored,result.summary);
   assert.match(result.summary,/未验收/);
   for(const n of old.changes)assert.ok(readFileSync(join(old.cwd,n)).equals(readFileSync(join(current.cwd,n))));
   current.changes=old.changes;
   assert.equal(await checkpoint(current,permitted,sensitive),null);
+  let active=current;
+  for(const attempt of [3,4]){
+    active.changes=old.changes;
+    assert.equal((await saveWorkDraft(home,active)).count,old.changes.length);
+    active=await round(attempt);
+    const resumed=await restoreWorkDraft(home,active);
+    assert.match(resumed.summary,/未验收/);
+    assert.equal(resumed.count,old.changes.length);
+    for(const n of old.changes)assert.deepEqual(readFileSync(join(active.cwd,n)),readFileSync(join(old.cwd,n)));
+  }
+  active.changes=old.changes;
+  const page=join(active.cwd,old.changes[3]);
+  const verifyDelivery=()=>verifySet(repo.prototypeSet,n=>readFileSync(join(active.cwd,repo.prefix,n),'utf8'));
+  assert.throws(verifyDelivery,/入口未同步构建|入口外壳变化/);
+  writeFileSync(page,'其他页面'+readFileSync(page,'utf8'));
+  assert.equal((await saveWorkDraft(home,active)).saved,false);
+  const rebuilt=readFileSync(entry,'utf8').slice('<!--增量-->'.length);
+  writeFileSync(page,rebuilt);
+  verifyDelivery();
+  assert.equal((await saveWorkDraft(home,active)).count,old.changes.length);
 });
+}

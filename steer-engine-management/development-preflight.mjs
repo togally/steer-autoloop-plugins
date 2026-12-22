@@ -868,6 +868,51 @@ def path(node):
             and len(node.args) == 1 and not node.keywords):
         return literal(node.args[0])
     return ''
+# 仅允许能证明接收者为文本的替换。收集全部绑定，遇到不明来源或循环依赖就停止。
+def text_replacements():
+    assigned = {}
+    stores = set()
+    excluded = set()
+    for n in nodes:
+        if isinstance(n, (ast.Assign, ast.AnnAssign)):
+            targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    assigned.setdefault(target.id, []).append(n.value)
+                    stores.add(target)
+        if isinstance(n, ast.arg):
+            excluded.add(n.arg)
+        if isinstance(n, ast.FunctionDef):
+            excluded.add(n.name)
+    excluded.update(n.id for n in nodes if isinstance(n, ast.Name)
+                    and isinstance(n.ctx, ast.Store) and n not in stores)
+    def text(expr, known):
+        if isinstance(expr, ast.Constant):
+            return isinstance(expr.value, str)
+        if isinstance(expr, ast.Name):
+            return expr.id in known
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return text(expr.left, known) and text(expr.right, known)
+        if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
+            return text(expr.value, known)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+            if expr.func.attr == 'read_text':
+                return True
+            if expr.func.attr in ('replace', 'strip', 'join'):
+                return text(expr.func.value, known)
+        return False
+    known = set()
+    for _ in range(len(assigned)):
+        before = len(known)
+        for name, values in assigned.items():
+            if name not in excluded and text(values[0], known) and all(
+                    text(v, known | {name}) for v in values[1:]):
+                known.add(name)
+        if len(known) == before:
+            break
+    return all(text(c.func.value, known) and len(c.args) in (2, 3) and not c.keywords
+               for c in calls('replace'))
+
 # 只接受静态路径和文本拼装。限制整个脚本的调用来源，避免经别名或辅助函数改写模块字典。
 def static_build(origin):
     helpers = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
@@ -878,7 +923,16 @@ def static_build(origin):
     methods = {'read_text', 'write_text', 'replace', 'count', 'index', 'startswith', 'endswith',
                'strip', 'join', 'split', 'resolve', 'parent'}
     directory = ast.parse('os.chdir(Path(__file__).resolve().parent)').body[0].value
+    invoked = {n.func for n in nodes if isinstance(n, ast.Call)}
+    if not text_replacements():
+        return False
     for n in nodes:
+        if isinstance(n, ast.Attribute) and n.attr != 'parent' and n not in invoked:
+            return False
+        if isinstance(n, (ast.NamedExpr, ast.Starred, ast.Lambda, ast.comprehension)):
+            return False
+        if isinstance(n, ast.FunctionDef) and n.name in ('Path', 'os', '__file__'):
+            return False
         if isinstance(n, ast.ImportFrom):
             if n is not origin or len(n.names) != 1:
                 return False
@@ -906,7 +960,7 @@ def static_build(origin):
 def inspect():
     reads = calls('read_text')
     writes = calls('write_text')
-    if not reads or not any(literal(n).lower().endswith(('.css','.js')) for n in nodes):
+    if not reads or not any(literal(n).lower().endswith(('.css','.js','.html')) for n in nodes):
         return None
     bindings = [n for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign))
                 and path(n.value).lower().endswith('.html')]
@@ -926,12 +980,16 @@ def inspect():
     if len(imports) != 1 or name == 'Path':
         return False
     origin, constructor = imports[0]
+    directories = calls('chdir')
+    if len(directories) > 1 or any(d.lineno >= binding.lineno or
+                                   any(d.lineno >= r.lineno for r in reads) for d in directories):
+        return False
     if not static_build(origin):
         return False
     if any(isinstance(n, ast.Name) and n.id == 'Path' and
            (not isinstance(n.ctx, ast.Load) or n.lineno <= origin.lineno) for n in nodes):
         return False
-    if any(isinstance(n, ast.arg) and n.arg == 'Path' for n in nodes):
+    if any(isinstance(n, ast.arg) and n.arg in ('Path', name) for n in nodes):
         return False
     if any(isinstance(n, ast.Name) and n.id == name and n is not targets[0]
            and not isinstance(n.ctx, ast.Load) for n in nodes):
@@ -954,11 +1012,11 @@ def inspect():
     assets = []
     for read in reads:
         src = read.func.value
-        if isinstance(src, ast.Name) and src.id == name:
-            continue
         if read.args or any(k.arg != 'encoding' or literal(k.value).lower() not in ('utf8','utf-8')
                             for k in read.keywords):
             return False
+        if isinstance(src, ast.Name) and src.id == name:
+            continue
         assets.append(path(src))
     return [path(binding.value), assets]
 print(json.dumps(inspect()))

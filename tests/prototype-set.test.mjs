@@ -339,3 +339,38 @@ test('同内容双页只接受静态写入目标，拒绝经别名和辅助函�
     }
   }
 });
+
+for(const [first,last] of [['old','new'],['new','old']]){
+  for(const alias of [false,true]){
+    test(first+' 写入后'+(alias?'经别名':'直接')+'移动不能锁定原页',()=>{
+      const repo={prefix:'docs/a/b',kind:'docs'};
+      const data={'ui/a.js':'run()','old.html':'run()','new.html':'run()',
+        'ui/compose.py':['from pathlib import Path',`output=Path("../${first}.html")`,
+          "output.write_text(Path('a.js').read_text())",alias?'dest=output':'',
+          `${alias?'dest':'output'}.replace("../${last}.html")`].join('\n')};
+      assert.throws(()=>checks.prototypeGuide(repo,Object.keys(data),n=>data[n]),/无法唯一确认历史入口/);
+      assert.equal(repo.prototypeSet,undefined);
+    });
+  }
+}
+
+test('允许读取文本后连续替换',()=>{
+  const data={'ui/a.js':'run()','old.html':'run()',
+    'ui/compose.py':`from pathlib import Path
+output=Path("../old.html")
+text=Path("a.js").read_text()
+output.write_text(text.replace("a","b").replace("b","c"))`};
+  assert.equal(checks.prototypeSet('ui/compose.py',n=>data[n]).entry,'old.html');
+});
+
+for(const [reason,source] of [
+  ['动态拼接资源名','output.write_text(Path("a."+"js").read_text())'],
+  ['参数遮蔽入口','def read(output):\n    return output.read_text()\noutput.write_text(read(Path("other"))+Path("a.js").read_text())'],
+  ['先读取再改变目录','import os\ns=Path("a.js").read_text()\nos.chdir(Path(__file__).resolve().parent)\noutput.write_text(s)']
+]){
+  test(reason+'时停止推断读写范围',()=>{
+    const data={'ui/a.js':'run()','old.html':'run()',
+      'ui/compose.py':'from pathlib import Path\noutput=Path("../old.html")\n'+source};
+    assert.throws(()=>checks.prototypeGuide({prefix:'docs/a/b',kind:'docs'},Object.keys(data),n=>data[n]),/无法确认|无法唯一确认/);
+  });
+}

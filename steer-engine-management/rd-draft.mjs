@@ -122,6 +122,11 @@ function entryFor(scope,name){
 
 // 草稿只保存改件。其余文件必须仍与冻结版本逐字相同，入口必须能由同一组源码重建。
 class BundleIssue extends Error {}
+// 仅原样续存通过归档核验的整套旧稿。任何增删改都须重新符合冻结版本。
+function draftDigest(files){
+  return sha(JSON.stringify([...files].sort(([a],[b])=>a<b?-1:a>b?1:0)));
+}
+
 async function validateBundles(scope,changes,restoring=false,legacy=false){
   for(const {prefix,prototypeSet:set} of scope.repos){
     if(!set)continue;
@@ -214,9 +219,10 @@ export async function saveWorkDraft(home,scope,preparing,prestart=false){
         total+=bytes.length;
       }catch{/* 已删除的文件、链接或超限文件只留在原工作区，不生成删除指令。 */}
     }
+    const legacy=bundles&&scope[state].legacyDigest===draftDigest(files);
     if(bundles){
       if(files.length!==names.length)return skipped('整套草稿未保存，存在越界、超限或不安全的改件，保留本轮现场。');
-      try{await validateBundles(scope,new Map(files.map(([n,b])=>[n,Buffer.from(b,'base64')])));}
+      try{await validateBundles(scope,new Map(files.map(([n,b])=>[n,Buffer.from(b,'base64')])),false,legacy);}
       catch{return skipped('整套草稿未保存，入口、源码或冻结依赖不一致，请核对构建结果。');}
     }
     if(prestart&&(names.length||!scope.firstClaim||(scope.input.workDraft.resumeFrom&&!scope[state].prestart)||
@@ -235,7 +241,7 @@ export async function saveWorkDraft(home,scope,preparing,prestart=false){
     const complete=paths.length<=12&&raw.length<=32768&&safeText(raw)&&
       paths.every(p=>files.some(([name])=>name===p.name));
     const omitted=names.length-files.length;
-    const draft=prestart?{prestart:true,files:[]}:omitted||paths.length&&complete?{files,omitted,...(paths.length&&complete?{paths}:{})}:files;
+    const draft=prestart?{prestart:true,files:[]}:legacy||omitted||paths.length&&complete?{files,omitted,legacy,...(paths.length&&complete?{paths}:{})}:files;
     const body=Buffer.concat([cipher.update(JSON.stringify(draft)),cipher.final()]);
     preparing?.throwIfAborted();
     const handle=await open(pathFor(dir,event),'wx',0o600);
@@ -353,8 +359,8 @@ async function completeLegacy(scope,source,files,omitted){
 // 旧节点漏收大文件时，只按已认证草稿绑定的事件和节点记录读取。报告不能指定读取路径。
 async function archivedSet(scope,source,files,omitted){
   const {doc,input,cwd,task,repos}=scope;
-  if(!doc||doc!==join(cwd,'../../record/doc')||source!==input.handoff?.resumeFrom||
-      !input.handoff.version||!Array.isArray(files)||!files.length)return false;
+  if(!doc||doc!==join(cwd,'../../record/doc')||source!==input.workDraft.resumeFrom||
+      !input.handoff?.version||!Array.isArray(files)||!files.length)return false;
   const json=async path=>JSON.parse(await regular(path,65536));
   const work=await json(join(doc,'work-'+source+'.json'));
   const read=await json(join(doc,'read-'+source+'.json'));
@@ -395,7 +401,17 @@ async function archivedSet(scope,source,files,omitted){
     original.delete(name);
     changes.push([name,data]);
   }
-  if(original.size||changes.length!==files.length+omitted||!changes.some(([n])=>n===prefix+'/'+set.entry))return false;
+  // 规范不在四件构建报告内，须同时存在于已认证草稿、同事件清单和只读归档。
+  for(const [name,data] of original){
+    if(!name.startsWith(prefix+'/')||!name.endsWith('.md')||!eligible(scope,name))return false;
+    const entries=result.files.filter(f=>f.name===name);
+    if(entries.length!==1)return false;
+    const bytes=await regular(join(doc,source,name),Math.min(maxFile,budget));
+    if(sha(bytes)!==entries[0].sha256||bytes.toString('base64')!==data)return false;
+    budget-=bytes.length;
+    changes.push([name,data]);
+  }
+  if(changes.length!==files.length+omitted||!changes.some(([n])=>n===prefix+'/'+set.entry))return false;
   files.splice(0,files.length,...changes);
   return true;
 }
@@ -408,7 +424,7 @@ export async function restoreWorkDraft(home,scope){
   try{
     const {bindingHash,event,attempt}=prepared(home,scope);
     if(!eventId(source)||BigInt(source)>=BigInt(event)||attempt<2||
-      scope.input.handoff?.resumeFrom&&scope.input.handoff.resumeFrom!==source)invalid();
+      scope.input.handoff?.resumeFrom!==undefined&&scope.input.handoff.resumeFrom!==source)invalid();
     const {dir,key}=await storage(home);
     const origin=draftOrigin(scope,source,attempt,bindingHash);
     const bytes=await regular(pathFor(dir,origin.id),6*maxFile,true);
@@ -419,10 +435,12 @@ export async function restoreWorkDraft(home,scope){
     try{draft=JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)),cipher.final()]));}
     catch{return skipped('草稿来源、冻结基线或完整性无法核实，未写入。');}
     const files=Array.isArray(draft)?draft:draft.files;
+    legacy=draft.legacy===true;
     paths=draft.paths;
     omitted=draft.omitted??0;
     if(!Number.isSafeInteger(omitted)||omitted<0)invalid();
     if(omitted&&scope.repos.some(r=>r.prototypeSet)){
+      if(origin.id!==source||legacy)invalid();
       if(!await completeLegacy(scope,source,files,omitted)){
         legacy=await archivedSet(scope,source,files,omitted).catch(()=>false);
         if(!legacy)return skipped('旧版草稿缺件，缺少同事件可信原件与摘要，已隔离，未写入。');
@@ -447,6 +465,7 @@ export async function restoreWorkDraft(home,scope){
   }catch{
     throw new DeliveryError('草稿接续时工作区变化，已停止本轮，未推送。');
   }
+  if(legacy)scope[state].legacyDigest=draftDigest(plan.map(f=>[f.name,f.bytes.toString("base64")]));
   if(paths){
     scope.requiredPaths=new Map();
     for(const [i,{name,path,corrected}] of paths.entries()){
