@@ -879,6 +879,20 @@ for(const channel of ['入口','清单']){
 
 for(const channel of ['入口','清单']){
   for(const [control,named] of [
+    ['<button hidden>检查</button>',false],
+    ['<button disabled>检查</button>',false],
+    ['<button inert>检查</button>',false],
+    ['<button style="display:none">检查</button>',false],
+    ['<button hidden><span>检查</span></button>',false],
+    ['<button type="button" DISABLED="false">检查</button>',false],
+    ['<button onclick="run()" aria-disabled="true">检查</button>',false],
+    ['<button aria-hidden="true">检查</button>',false],
+    ['<button data-action="unknown">检查</button>',false],
+    ['<button><span hidden>检查</span></button>',false],
+    ['<button disabled>停止</button><button>检查</button>',false],
+    ['<button>检查</button><button disabled>停止</button>',false],
+    ['<button>检查</button><aside><button hidden>停止</button></aside>',true],
+    ['<button type="button" id="run" onclick="run()"><span>检查</span></button>',true],
     ['<a href="/help">&nbsp;</a>',false],
     ['<button>&#160;</button>',false],
     ['<button><span>&#xA0;</span></button>',false],

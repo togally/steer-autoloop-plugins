@@ -1189,10 +1189,10 @@ function plainLayout(tag,open){
 }
 
 // 逐个读取简单链接属性，避免把说明文字中的 href 或单独的 id 当成跳转依据。
-function staticLink(open){
-  const attribute=/[\t\n\f\r ]+(href|id|class|title|lang|dir|target|rel)[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+))/iy;
+function staticAttributes(open,offset,allowed){
+  const attribute=/[\t\n\f\r ]+([a-z]+)[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+))/iy;
   const attrs=new Map();
-  attribute.lastIndex=2;
+  attribute.lastIndex=offset;
   while(attribute.lastIndex<open.length){
     const start=attribute.lastIndex;
     const match=attribute.exec(open);
@@ -1201,10 +1201,25 @@ function staticLink(open){
       break;
     }
     const key=match[1].toLowerCase();
-    if(attrs.has(key))return;
+    if(!allowed.has(key)||attrs.has(key))return;
     attrs.set(key,match[2]??match[3]??match[4]);
   }
-  const target=attrs.get('href')?.trim();
+  return attrs;
+}
+
+const linkAttributes=new Set(['href','id','class','title','lang','dir','target','rel']);
+const buttonAttributes=new Set(['id','class','title','lang','dir','type','onclick']);
+
+// 只采信已知简单属性。不能确认是否可操作的按钮仍计数，但不能用子文字证明操作。
+function staticButton(open){
+  const attrs=staticAttributes(open,'<button'.length,buttonAttributes);
+  if(!attrs||!['button','submit','reset'].includes((attrs.get('type')??'submit').toLowerCase()))return;
+  return {id:attrs.get('id')};
+}
+
+function staticLink(open){
+  const attrs=staticAttributes(open,'<a'.length,linkAttributes);
+  const target=attrs?.get('href')?.trim();
   if(!target||target==='#'||/^[^/?#]*&|[\x00-\x1f]/.test(target))return;
   const url=URL.parse(target,'https://example.invalid/');
   if(url&&['http:','https:'].includes(url.protocol))return {id:attrs.get('id')};
@@ -1290,9 +1305,11 @@ function staticShell(html){
         if(inContent&&nativeControl){
           area.controls=(area.controls||0)+1;
           if(tag==='button'||tag==='a'){
-            activeControl={area,depth:stack.length+1};
-            const id=link?link.id:/^<button\s+id="([\w-]+)"\s*>$/.exec(match[0])?.[1];
-            if(id)area.controlId=digest(id);
+            const control=link||staticButton(match[0]);
+            if(control){
+              activeControl={area,depth:stack.length+1};
+              if(control.id)area.controlId=digest(control.id);
+            }else area.uncertain=true;
           }else if(tag==='input'){
             // 仅明确带文字的简单输入式按钮可单独作为依据。
             const input=/^<input\s+type="(?:button|submit|reset)"\s+value="([^"]*)"\s*\/?>$/i.exec(match[0]);
