@@ -90,7 +90,12 @@ function reachable(input){
         cover=hit;
         return hit&&node.contains(hit);
       });
-      if(!visible)return focus?false:describe(node)+' 被 '+describe(cover)+' 遮挡';
+      if(!visible){
+        if(focus)return false;
+        // 标签序号仅用于报错。退场时同标签的相邻节点可能接替原位置。
+        document[Symbol.for('steer.obstruction')]=[node,cover];
+        return describe(node)+' 被 '+describe(cover)+' 遮挡';
+      }
     }
     return true;
   }finally{
@@ -214,11 +219,8 @@ export const observationMs=sampleIntervalMs*maximumIntervals;
 // 在页面内查询，包含延迟启动的过渡。循环装饰动画没有退场终点。
 function moving(obstruction){
   // 只追踪最近一次命中失败的控件、覆盖物及其祖先，避免无关区域的动画阻塞检查。
-  const related=[];
-  for(const [,tag,index] of (obstruction||'').matchAll(/([A-Z0-9]+)\[(\d+)\]/g)){
-    const node=document.getElementsByTagName(tag)[Number(index)];
-    if(node)related.push(node);
-  }
+  if(!obstruction)return false;
+  const related=(document[Symbol.for('steer.obstruction')]||[]).filter(node=>node&&node.isConnected!==false);
   if(!related.length)return false;
   return document.getAnimations().some(animation=>{
     const target=animation.effect?.target;

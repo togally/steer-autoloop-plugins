@@ -8,7 +8,7 @@ for(const root of ['guide/desktop','another/place/ui']){
     const script=root+'/parts/view.js',style=root+'/parts/layout.css';
     const shell='x'.repeat(2**21);
     const render=(js,css)=>shell+'<style>'+css+'</style><script>'+js+'</script>';
-    const files=new Map([[build,"target=Path('../page.html')\ntarget.write_text(Path('layout.css').read_text()+Path('view.js').read_text())"],
+    const files=new Map([[build,"from pathlib import Path\ntarget=Path('../page.html')\ntarget.write_text(Path('layout.css').read_text()+Path('view.js').read_text())"],
       [script,'show()'],[style,'body{}'],[entry,render('show()','body{}')]]);
     const set=checks.prototypeSet(build,n=>files.get(n));
     assert.equal(set.entry,entry);
@@ -58,7 +58,7 @@ test('混合仓插件可接单，实际改服务必须具备最终测试记录',
   assert.throws(()=>delivery(repo.prefix+'/pom.xml'),/尚未完成实测/);
 });
 test('新派原型、界面和评审使用同一冻结入口',()=>{
-  const data=new Map([['view/build.py',"target=Path('../index.html')\ntarget.write_text(Path('code.js').read_text())"],
+  const data=new Map([['view/build.py',"from pathlib import Path\ntarget=Path('../index.html')\ntarget.write_text(Path('code.js').read_text())"],
     ['index.html','<script>main()</script>'],['view/code.js','main()']]);
   const prompts=new Set();
   for(const [type,key] of [['rd.design',3],['rd.design',53],['rd.design',54],['rd.design',58],['rd.review',52]]){
@@ -74,7 +74,7 @@ test('新派原型、界面和评审使用同一冻结入口',()=>{
 
 test('显式编码也要锁定历史入口，无法解析的读取不能绕过',()=>{
   const repo={prefix:'docs/a/project',kind:'docs'};
-  const files={'ui/build.py':"target=Path('../home.html')\ntarget.write_text(Path('view.js').read_text(encoding='utf-8'))",
+  const files={'ui/build.py':"from pathlib import Path\ntarget=Path('../home.html')\ntarget.write_text(Path('view.js').read_text(encoding='utf-8'))",
     'ui/view.js':'show()','home.html':'<script>show()</script>'};
   const guide=()=>checks.prototypeGuide(repo,Object.keys(files),n=>files[n]);
   assert.match(guide(),/home.html/);
@@ -114,7 +114,7 @@ test('预览只有唯一候选时可以点击',async()=>{
 for(const space of ['', ' ']){
   test('原入口声明括号内空格数 '+space.length+'，拒绝另交演示页',()=>{
     const repo={prefix:'docs/a/b',kind:'docs'};
-    const data={'ui/build.py':"target=Path("+space+"'../home.html')\ntarget.write_text(Path('a.js').read_text(encoding='utf-8'))",
+    const data={'ui/build.py':"from pathlib import Path\ntarget=Path("+space+"'../home.html')\ntarget.write_text(Path('a.js').read_text(encoding='utf-8'))",
       'ui/a.js':'run()','home.html':'run()'};
     checks.prototypeGuide(repo,Object.keys(data),n=>data[n]);
     assert.ok(checks.manifestIssues([{name:'docs/a/b/demo.html'}],'',[repo],false).length);
@@ -185,7 +185,7 @@ for(const mode of ['output','rebind','static']){
     const repo={prefix:'docs/a/b',kind:'docs',before:'b'.repeat(40)};
     const data={'ui/index.html':'run()'};
     if(mode!=='static')Object.assign(data,{'ui/a.js':'run()','old.html':'run()',
-      'ui/compose.py':"output=Path('../old.html')\n"+(mode==='rebind'?"(output)=Path('../index.html')\n":'')+
+      'ui/compose.py':"from pathlib import Path\noutput=Path('../old.html')\n"+(mode==='rebind'?"(output)=Path('../index.html')\n":'')+
         "output.write_text(Path('a.js').read_text())"});
     const guide=()=>checks.prototypeGuide(repo,Object.keys(data),n=>data[n]);
     if(mode==='rebind')return assert.throws(guide,/历史入口/);
@@ -212,7 +212,7 @@ test('抽屉内遮挡物已移开时仍等待抽屉退场并复查',async()=>{
   let time=0;
   const cover={},drawer={contains:node=>node===cover};
   const document={
-    getElementsByTagName:tag=>tag==='ASIDE'?[cover]:[],
+    [Symbol.for('steer.obstruction')]:[cover],
     getAnimations:()=>time<1100?[{playState:'running',effect:{
       target:drawer,getComputedTiming:()=>({endTime:1100})
     }}]:[]
@@ -233,7 +233,7 @@ for(const subtitle of [false,true])for(const playState of ['paused','running'])f
     const title={},secondary={},drawer={};
     const footer={tagName:'FOOTER',contains:node=>subtitle&&node===secondary};
     const document={getAnimations:()=>[{playState,effect:{target:footer,getComputedTiming:()=>({endTime:5000})}}],
-      getElementsByTagName:tag=>({H1:[title],ASIDE:[drawer]})[tag]||[],
+      [Symbol.for('steer.obstruction')]:[title,drawer],
       querySelectorAll:()=>subtitle?[title,secondary]:[title]};
     const frame={locator:()=>({count:()=>0}),evaluate:(fn,arg)=>{
       if(fn.name==='layout')return 0;
@@ -260,3 +260,43 @@ test('没有写入关系或多个独立页面时不猜入口',()=>{
   assert.throws(()=>checks.prototypeGuide({},['ui/x.py'],()=>
     "output=Path('../old.html')\nPath('a.js').read_text()"),/历史入口/);
 });
+
+for(const [outer,actual] of [['old','new'],['new','old']]){
+  test('同名 Path 将入口改到另一页时拒绝交付 '+outer,()=>{
+    const data={'ui/a.js':'run()','old.html':'run()','new.html':'run()'};
+    for(const source of [
+      'from pathlib import Path as File\ndef Path(name):\n    return File("../'+actual+'.html" if name == "../'+outer+'.html" else name)',
+      'from other import Path','from pathlib import Path\nPath = redirect',''
+    ]){
+      data['ui/compose.py']=source+"\noutput=Path('../"+outer+".html')\noutput.write_text(Path('a.js').read_text())";
+      const repo={prefix:'docs/a/b',kind:'docs'};
+      assert.throws(()=>checks.prototypeGuide(repo,Object.keys(data),n=>data[n]),/无法唯一确认历史入口/);
+      assert.equal(repo.prototypeSet,undefined);
+    }
+  });
+}
+
+function evaluatePage(document,fn,arg){
+  return Function('document','arg','self','getComputedStyle','innerWidth','innerHeight',
+    'return ('+fn+')(arg)')(document,arg,{origin:'null'},()=>({opacity:'1'}),375,667);
+}
+
+for(const state of ['隐藏','移除','持续遮挡']){
+  test('相邻侧栏动画不影响抽屉'+state,async()=>{
+    let time=0;
+    const title={tagName:'H1',checkVisibility:()=>true,closest:()=>null,scrollIntoView(){},
+      getBoundingClientRect:()=>({}),getClientRects:()=>[{left:0,right:20,top:0,bottom:20,width:20,height:20}],
+      contains:n=>n===title};
+    const drawer={tagName:'ASIDE',get isConnected(){return state!=='移除'||time<100;}};
+    const neighbor={tagName:'ASIDE',contains:()=>false};
+    const document={querySelector:()=>null,body:{querySelectorAll:()=>[title]},
+      elementFromPoint:()=>time<100||state==='持续遮挡'?drawer:title,
+      getElementsByTagName:tag=>tag==='H1'?[title]:drawer.isConnected?[drawer,neighbor]:[neighbor],
+      getAnimations:()=>[{playState:'running',effect:{target:neighbor,getComputedTiming:()=>({endTime:5000})}}]};
+    const frame={locator:()=>({count:()=>0}),evaluate:(fn,arg)=>fn.name==='layout'?0:evaluatePage(document,fn,arg)};
+    const result=await exercise(frame,{keyboard:{press(){}},waitForTimeout(ms){time+=ms;}},
+      [{op:'Enter'}],function layout(){},()=>null);
+    if(state==='持续遮挡')assert.match(result.summary,/第 1 步.*H1.*ASIDE.*遮挡/);
+    else assert.ok(result.ok,result.summary);
+  });
+}

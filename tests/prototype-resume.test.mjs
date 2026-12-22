@@ -35,7 +35,7 @@ function fixture(extra=false){
   const prefix='docs/'+repo.path,entry='ui/home.html',script='ui/src/site.js',css='ui/src/site.css';
   const build='ui/src/build-page.py';
   const shellRead=extra?"Path('shell.js').read_text()+":'';
-  const files=value=>new Map([[build,"target=Path('../home.html')\ntarget.write_text("+shellRead+"Path('site.js').read_text()+Path('site.css').read_text())"],
+  const files=value=>new Map([[build,"from pathlib import Path\ntarget=Path('../home.html')\ntarget.write_text("+shellRead+"Path('site.js').read_text()+Path('site.css').read_text())"],
     ...(extra?[['ui/src/shell.js','shell('+value+')']]:[]),
     [script,value+'()'],[css,'body{color:'+value+'}'],
     [entry,'x'.repeat(2**21)+(extra?'<script>shell('+value+')</script>':'')+'<script>'+value+'()</script><style>body{color:'+value+'}</style>']]);

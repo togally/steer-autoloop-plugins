@@ -884,6 +884,18 @@ def inspect():
     if len(targets) != 1 or not isinstance(targets[0], ast.Name):
         return False
     name = targets[0].id
+    # 只信任在使用前由模块直接导入的 pathlib.Path，排除别名冲突和重新绑定。
+    imports = [(stmt, alias) for stmt in tree.body if isinstance(stmt, ast.ImportFrom)
+               and stmt.module == 'pathlib' and not stmt.level for alias in stmt.names
+               if alias.name == 'Path' and alias.asname in (None, 'Path')]
+    if len(imports) != 1 or name == 'Path':
+        return False
+    origin, constructor = imports[0]
+    if any(isinstance(n, ast.Name) and n.id == 'Path' and
+           (not isinstance(n.ctx, ast.Load) or n.lineno <= origin.lineno) for n in nodes):
+        return False
+    if any(isinstance(n, ast.arg) and n.arg == 'Path' for n in nodes):
+        return False
     if any(isinstance(n, ast.Name) and n.id == name and n is not targets[0]
            and not isinstance(n.ctx, ast.Load) for n in nodes):
         return False
@@ -891,11 +903,13 @@ def inspect():
     if not any(isinstance(stmt, ast.Expr) and stmt.value is writes[0] for stmt in tree.body):
         return False
     for node in nodes:
-        if isinstance(node, ast.alias) and (node.asname or node.name.split('.')[0]) in (name, '*'):
+        if node is constructor:
+            continue
+        if isinstance(node, ast.alias) and (node.asname or node.name.split('.')[0]) in (name, 'Path', '*'):
             return False
-        if getattr(node, 'name', None) == name:
+        if getattr(node, 'name', None) in (name, 'Path'):
             return False
-        if getattr(node, 'rest', None) == name:
+        if getattr(node, 'rest', None) in (name, 'Path'):
             return False
     dest = writes[0].func.value
     if not isinstance(dest, ast.Name) or dest.id != name or writes[0].lineno <= binding.lineno:
