@@ -38,7 +38,7 @@ test('短时遮挡消退后复查，持续遮挡报告步骤与覆盖物',async(
   for(const transient of [true,false]){
     let calls=0;
     const frame={getByText:()=>({filter:()=>({first:()=>({waitFor:async()=>{}})})}),
-      locator:()=>({count:async()=>0}),evaluate:async fn=>fn.name==='layout'?0:
+      locator:()=>({count:async()=>0}),evaluate:async fn=>fn.name==='layout'?0:fn.name==='moving'?false:
         ++calls>2&&transient?true:'H1[0] 被 ASIDE[0] 遮挡'};
     const result=await exercise(frame,{waitForTimeout:async()=>{}},[{op:'text',arg:'标题'}],function layout(){},async()=>null);
     assert.equal(result.ok,transient);
@@ -87,7 +87,7 @@ test('显式编码也要锁定历史入口，无法解析的读取不能绕过',
 test('短暂露出后持续遮挡不能通过，重新打开后稳定可见才通过',async()=>{
   for(const stable of [false,true]){
     let calls=0;
-    const frame={locator:()=>({count:()=>0}),evaluate:fn=>fn.name==='layout'?0:
+    const frame={locator:()=>({count:()=>0}),evaluate:fn=>fn.name==='layout'?0:fn.name==='moving'?false:
       ++calls===2||stable&&calls>3?true:'H1 被 ASIDE 遮挡'};
     const result=await exercise(frame,{keyboard:{press(){}},waitForTimeout(){}},[{op:'Enter'}],function layout(){},()=>null);
     assert.equal(result.ok,stable);
@@ -102,7 +102,7 @@ test('预览只有唯一候选时可以点击',async()=>{
       evaluateAll:fn=>fn(Array.from({length:count},(_,x)=>({tagName:'BUTTON',getBoundingClientRect:()=>({x,y:5})}))),
       evaluate:()=>null,scrollIntoViewIfNeeded(){},hover(){},click(){clicks++}};
     const frame={url:()=>'',getByLabel:()=>loc,getByPlaceholder:()=>loc,getByRole:()=>loc,
-      locator:()=>({count:()=>0}),evaluate:fn=>fn.name==='layout'?0:true};
+      locator:()=>({count:()=>0}),evaluate:fn=>fn.name==='layout'?0:fn.name==='moving'?false:true};
     const result=await exercise(frame,{waitForTimeout(){}},[{op:'click',arg:'预览'}],function layout(){},()=>null);
     assert.equal(result.ok,count===1);
     assert.equal(clicks,Number(count===1));
@@ -132,7 +132,7 @@ test('疑似历史构建不能按空项目放行，无历史稿仍可新建',()=
 for(const start of [80,300]){
   test(start+' 毫秒起持续遮挡仍报告步骤、标题和覆盖物',async()=>{
     let time=0;
-    const frame={locator:()=>({count:()=>0}),evaluate:fn=>fn.name==='layout'?0:
+    const frame={locator:()=>({count:()=>0}),evaluate:fn=>fn.name==='layout'?0:fn.name==='moving'?false:
       time<start&&(start===80||time>=100)?true:'H1[0] 被 ASIDE[0] 遮挡'};
     const page={keyboard:{press(){}},waitForTimeout(ms){time+=ms;}};
     const result=await exercise(frame,page,[{op:'Enter'}],function layout(){},()=>null);
@@ -140,3 +140,42 @@ for(const start of [80,300]){
     assert.match(result.summary,/第 1 步.*H1.*ASIDE/);
   });
 }
+
+for(const typed of [false,true]){
+  test(typed?'带类型的再次赋值不能锁定旧入口':'构建脚本改名后仍拒绝演示页',()=>{
+    const repo={prefix:'docs/a/b',kind:'docs'};
+    const data={'ui/a.js':'run()','old.html':'run()','home.html':'run()'};
+    data[typed?'ui/build.py':'ui/buildView.py']=[
+      'from pathlib import Path',"target=Path('../old.html')",typed?"target: Path = Path('../home.html')":'',
+      "target.write_text(Path('a.js').read_text())"
+    ].join('\n');
+    const guide=()=>checks.prototypeGuide(repo,Object.keys(data),n=>data[n]);
+    if(typed)return assert.throws(guide,/无法唯一确认历史入口/);
+    guide();
+    assert.ok(checks.manifestIssues([{name:'docs/a/b/demo.html'}],'',[repo],false).length);
+    assert.equal(repo.prototypeSet.entry,'old.html');
+  });
+}
+
+for(const end of [0,1100,Infinity]){
+  test('退场跨越观察窗口，动画结束时间 '+end,async()=>{
+    let time=0;
+    const frame={locator:()=>({count:()=>0}),evaluate:fn=>{
+      if(fn.name==='layout')return 0;
+      if(fn.name==='moving')return time<end;
+      return time<100||time>=500&&time<950||!end&&time>=500?'H1[0] 被 ASIDE[0] 遮挡':true;
+    }};
+    const page={keyboard:{press(){}},waitForTimeout(ms){time+=ms;}};
+    const result=await exercise(frame,page,[{op:'Enter'}],function layout(){},()=>null);
+    if(!end)assert.match(result.summary||'',/第 1 步.*H1.*ASIDE/,'停止时间 '+time);
+    else if(end===Infinity)assert.match(result.summary||'',/第 1 步.*超时/);
+    else assert.ok(result.ok&&time>=end+150,'停止时间 '+time);
+  });
+}
+
+test('发布工具写入网页时，资源目录不能被当成原型入口',()=>{
+  const files={'release/compose.py':"target = output / 'assets'\n(output / 'index.html').write_text(html)"};
+  const repo={prefix:'docs/a/b',kind:'docs'};
+  checks.prototypeGuide(repo,Object.keys(files),n=>files[n]);
+  assert.equal(repo.prototypeSet,undefined);
+});

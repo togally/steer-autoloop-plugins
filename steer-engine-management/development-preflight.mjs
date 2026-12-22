@@ -855,8 +855,8 @@ const digest=value=>createHash('sha256').update(value).digest('hex');
 export function prototypeSet(build,read){
   const body=read(build);
   // 只接受唯一的静态目标。发现构建线索却无法还原时，不能退回新建流程。
-  const targets=[...body.matchAll(/^[ \t]*target\s*=\s*Path\s*\(\s*(['"])\.\.\/([^/'"\r\n]+\.html)\1\s*(?:,\s*)?\)[ \t]*(?:#.*)?$/gm)];
-  const assignments=body.match(/\btarget\s*=(?!=)/g)||[];
+  const targets=[...body.matchAll(/^[ \t]*target(?:[ \t]*:[ \t]*Path)?\s*=\s*Path\s*\(\s*(['"])\.\.\/([^/'"\r\n]+\.html)\1\s*(?:,\s*)?\)[ \t]*(?:#.*)?$/gm)];
+  const assignments=body.match(/\btarget\s*(?::[^=\r\n]*|[+*/%-]?)=(?!=)/g)||[];
   if(!targets.length&&!/\.html?\b|\btarget\s*\.\s*write_text\b/i.test(body)&&
       !(assignments.length&&/\bread_text\s*\(/.test(body)))return;
   if(targets.length!==1||assignments.length!==1)throw Error('无法唯一确认历史入口 '+build);
@@ -933,10 +933,18 @@ export function prototypeRole(config){
 }
 
 export function prototypeGuide(repo,names,read){
-  const builds=names.filter(n=>/(^|\/)build(?:[-_][^/]+)?[.]py$/.test(n)&&permitted(n));
+  // 构建脚本可以改名。其他工具可能仅引用 HTML，需同时有目标声明或写入线索。
+  const builds=names.filter(n=>n.endsWith('.py')&&permitted(n));
   let selected;
   for(const build of builds){
+    const body=read(build);
+    const builder=/^build/i.test(build.split('/').pop());
+    const writesTarget=/\btarget\s*\.\s*write_text\b/.test(body);
+    const readsSource=/\btarget\s*[:=]/.test(body)&&/\.\s*read_text\s*\(/.test(body);
+    const webAsset=/\.(?:html?|js|css)\b/i.test(body);
+    if(!builder&&!writesTarget&&!(readsSource&&webAsset))continue;
     const set=prototypeSet(build,n=>{
+      if(n===build)return body;
       if(!names.includes(n))throw Error('缺少已检出的原型依赖 '+n);
       return read(n);
     });

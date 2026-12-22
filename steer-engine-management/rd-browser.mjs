@@ -349,7 +349,7 @@ export async function checkBrowser(html,{signal,playwright,path=[],staticView=fa
     if(signal?.aborted)return failure(cancelled);
     if(!opened.browser)return opened;
     const {browser}=opened;
-    // 每步新增六次采样间隔，两种宽度串行执行。
+    // 按每步最长退场等待时间预留预算，两种宽度串行执行。
     const observationBudget=cases?cases.reduce((sum,c)=>sum+c.steps.length,0)*sizes.length*observationMs:0;
     const stop=new Promise(resolve=>{
       timer=setTimeout(()=>resolve(failure(timeout)),cases?65000+observationBudget:path.length?23000:10000);

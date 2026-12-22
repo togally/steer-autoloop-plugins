@@ -202,8 +202,16 @@ export async function probeSkip(frame,page){
 }
 
 const sampleIntervalMs=75;
-const minimumIntervals=6;
-export const observationMs=sampleIntervalMs*minimumIntervals;
+const minimumIntervals=10;
+const maximumIntervals=30;
+export const observationMs=sampleIntervalMs*maximumIntervals;
+
+// 在页面内查询，包含延迟启动的过渡。循环装饰动画没有退场终点。
+function moving(){
+  return document.getAnimations().some(animation=>
+    (animation.pending||animation.playState==='running'||animation.playState==='paused')&&
+    Number.isFinite(animation.effect?.getComputedTiming().endTime));
+}
 
 export async function exercise(frame,page,steps,layout,trouble,skip){
   const counts={keys:0,tabs:0,enters:0,focus:0,assertions:0,disabled:0,clicks:0,layouts:0,simulated:false};
@@ -221,10 +229,15 @@ export async function exercise(frame,page,steps,layout,trouble,skip){
       const scrolls=await frame.evaluate(layout,modal);
       if(!Number.isInteger(scrolls)||scrolls<0||scrolls>12)
         return fail(prefix+(scrolls===-2?'整页或弹窗横向溢出。':'内容为空、被截断或无法滚动。'));
-      // 首帧可见也可能尚未开始退场。至少观察 450 毫秒，末尾须连续三次可见。
-      let stable=0,obstruction;
-      for(let sample=0;sample<=10;sample++){
+      // 退场途中可能短暂露出标题。动画结束后重新累计连续三次可见的采样。
+      let stable=0,obstruction,active;
+      for(let sample=0;sample<=maximumIntervals;sample++){
         if(sample)await page.waitForTimeout(sampleIntervalMs);
+        active=await frame.evaluate(moving);
+        if(active){
+          stable=0;
+          continue;
+        }
         const hit=await frame.evaluate(reachable,{skip});
         if(hit===true){
           stable++;
@@ -234,7 +247,7 @@ export async function exercise(frame,page,steps,layout,trouble,skip){
           obstruction=hit;
         }else return fail(prefix+'标题或控件被遮挡，或页面控件过多。');
       }
-      if(stable<3)return fail(prefix+obstruction);
+      if(stable<3)return fail(prefix+(active||stable||!obstruction?'等待动画结束并确认控件可见超时。':obstruction));
       if((step.op==='Tab'||step.op==='Shift+Tab')&&!await frame.evaluate(reachable,true))
         return fail(prefix+'键盘焦点逃逸或被遮挡。');
       counts.layouts++;
