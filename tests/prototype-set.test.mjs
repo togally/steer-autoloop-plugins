@@ -700,3 +700,40 @@ test('多词英文标题下的自由段落不能整体替换，原稿输出字�
   checks.verifySet(singlePage(output).prototypeSet,()=>output.replace('Order processing','Order completed'));
   assert.throws(()=>checks.verifySet(set,()=>output),/历史入口.*设计评审/);
 });
+
+for(const [title,before,after,action,allow=false] of [
+  ['业务中心','订单管理','天气预报','刷新'],
+  ['系统管理','订单处理','明日天气晴。','刷新'],
+  ['工作中心','订单处理','天气预报','刷新'],
+  ['System Overview','Orders','Weather','Refresh'],
+  ['System Overview','Orders','Weather forecast','Refresh'],
+  ['订单办理','待确认','天气预报，明天有雨。','刷新'],
+  ['订单办理','待确认','已通过','刷新',true],
+  ['苗圃灌溉','缺水','供水正常','启动',true],
+  ['Telescope scheduling','Queued','In progress','Refresh',true]
+]){
+  for(const channel of ['入口','清单']){
+    test(['单段复验',channel,title,before,after].join(' '),()=>{
+      const page='<nav>Home</nav><main><h1>'+title+'</h1><p>'+before+'</p><button>'+action+'</button></main>';
+      const repo=singlePage(page),html=page.replace(before,after);
+      function submit(){
+        if(channel==='入口')return checks.verifySet(repo.prototypeSet,()=>html);
+        const name=repo.prefix+'/'+repo.prototypeSet.entry;
+        const cwd=realpathSync(mkdtempSync(join(tmpdir(),'single-page-')));
+        mkdirSync(join(cwd,repo.prefix,'ui'),{recursive:true});
+        writeFileSync(join(cwd,name),html);
+        checks.checkSets([repo],[{name,sha256:createHash('sha256').update(html).digest('hex')}],cwd);
+      }
+      if(allow)submit();
+      else assert.throws(submit,/第 1 处 main\/p.*设计评审/);
+    });
+  }
+}
+
+test('单段复验不能借用其他容器的操作或旧版宽松标记',()=>{
+  const html='<nav>Home</nav><main><h1>订单办理</h1><p>待确认</p><div><button>刷新</button></div></main>';
+  const set=singlePage(html).prototypeSet;
+  set.shell.fields[0].value=true;
+  assert.throws(()=>checks.verifySet(set,()=>html.replace('待确认','已通过')),/main\/p.*设计评审/);
+  assert.throws(()=>checks.verifySet(set,()=>html.replace('待确认','天气预报')),/main\/p.*设计评审/);
+});
