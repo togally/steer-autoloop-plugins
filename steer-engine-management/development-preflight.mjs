@@ -1188,6 +1188,28 @@ function plainLayout(tag,open){
   return staticLayout.has(tag)&&/^<[a-z0-9]+(?:\s+(?:id|class|lang|dir)=(?:"[^"]*"|'[^']*'))*\s*\/?>$/i.test(open);
 }
 
+// 逐个读取简单链接属性，避免把说明文字中的 href 或单独的 id 当成跳转依据。
+function staticLink(open){
+  const attribute=/[\t\n\f\r ]+(href|id|class|title|lang|dir|target|rel)[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+))/iy;
+  const attrs=new Map();
+  attribute.lastIndex=2;
+  while(attribute.lastIndex<open.length){
+    const start=attribute.lastIndex;
+    const match=attribute.exec(open);
+    if(!match){
+      if(!/^[\t\n\f\r ]*>$/.test(open.slice(start)))return;
+      break;
+    }
+    const key=match[1].toLowerCase();
+    if(attrs.has(key))return;
+    attrs.set(key,match[2]??match[3]??match[4]);
+  }
+  const target=attrs.get('href')?.trim();
+  if(!target||target==='#'||/^[^/?#]*&|[\x00-\x1f]/.test(target))return;
+  const url=URL.parse(target,'https://example.invalid/');
+  if(url&&['http:','https:'].includes(url.protocol))return {id:attrs.get('id')};
+}
+
 // 无构建程序时只接受可静态核对的局部正文编辑。保留标签、属性、脚本、导航和操作全文。
 // 仅保存摘要，旧记录缺少证据或结构超出支持范围时仍可原样交回。
 function staticShell(html){
@@ -1250,15 +1272,16 @@ function staticShell(html){
         }
         // 每个控件只在开始标签计数。文字可分段或嵌套，无名控件也会造成归属歧义。
         const inContent=(tag==='main'||stack.includes('main'))&&!stack.includes('nav')&&tag!=='nav';
-        const nativeControl=['button','a','input','select'].includes(tag);
+        const link=tag==='a'&&staticLink(match[0]);
+        const nativeControl=['button','input','select'].includes(tag)||!!link;
         const values=declaredValues(match[0]);
         const uncertain=inContent&&!nativeControl&&!values&&!plainLayout(tag,match[0]);
         if(inContent&&nativeControl){
           area.controls=(area.controls||0)+1;
           if(tag==='button'||tag==='a'){
             activeControl={area,depth:stack.length+1};
-            const control=/^<(?:button|a)\s+id="([\w-]+)"\s*>$/.exec(match[0]);
-            if(control)area.controlId=digest(control[1]);
+            const id=link?link.id:/^<button\s+id="([\w-]+)"\s*>$/.exec(match[0])?.[1];
+            if(id)area.controlId=digest(id);
           }else if(tag==='input'){
             // 仅明确带文字的简单输入式按钮可单独作为依据。
             area.named=/^<input\s+type="(?:button|submit|reset)"\s+value="[^"]*[^"\s][^"]*"\s*\/?>$/i.test(match[0]);

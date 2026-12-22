@@ -851,3 +851,28 @@ for(const channel of ['入口','清单']){
       /第 1 处 main\/p.*摘要.*控件.*设计评审/);
   });
 }
+
+for(const channel of ['入口','清单']){
+  for(const [anchor,linked] of [
+    ['<a>说明</a>',false],
+    ['<a id="info">说明</a>',false],
+    ['<a title=\'see href="#info"\'>说明</a>',false],
+    ['<a href=" ">说明</a>',false],
+    ['<a href="#">说明</a>',false],
+    ['<a href="" href="/help">说明</a>',false],
+    ['<a href="javascript:void(0)">说明</a>',false],
+    ['<a href="/help" onclick="return false">说明</a>',false],
+    ['<a onclick="show()">说明</a>',false],
+    ['<a href="#info">说明</a>',true],
+    ["<a id='help' HREF='/help'><span>说明</span></a>",true],
+    ['<a href=/help>说明</a>',true],
+  ]){
+    test('链接操作归属 '+channel+' '+anchor,()=>{
+      const original=declareValues('<nav>首页</nav><main><h1>设备</h1><p>忙碌</p>'+anchor+'</main>','忙碌','空闲');
+      checkRevision(original,original,channel);
+      const verify=()=>checkRevision(original,original.replace('>忙碌<','>空闲<'),channel);
+      if(linked)verify();
+      else assert.throws(verify,/第 1 处 main\/p.*摘要 2e260a37cbd6 → dae661d17c2d.*控件.*设计评审/);
+    });
+  }
+}
