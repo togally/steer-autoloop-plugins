@@ -152,6 +152,7 @@ async function validateBundles(scope,changes,restoring=false,legacy=false){
     }
     catch(error){
       if(error.message.includes('安全检查'))throw new BundleIssue('原型安全检查失败');
+      if(!set.build)throw new BundleIssue('无法确认历史入口的导航、外壳和操作延续，'+set.entry);
       throw new BundleIssue('原型混版，入口与构建资源不一致，'+set.entry);
     }
   }

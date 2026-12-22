@@ -1163,7 +1163,64 @@ function templateHash(set,read){
   return digest(JSON.stringify(shell));
 }
 
+// 无构建程序时只接受可静态核对的局部正文编辑。保留标签、属性、脚本、导航和操作全文。
+// 仅保存摘要，旧记录缺少证据或结构超出支持范围时仍可原样交回。
+function staticShell(html){
+  const tags=/<(\/?)([a-z][\w:-]*)(?:[^<>"']|"[^"]*"|'[^']*')*>/iy;
+  const stack=[],hash=createHash('sha256');
+  let navigation=false,action=false,main=false,cursor=0,locked=0;
+  while(cursor<html.length){
+    const start=html.indexOf('<',cursor);
+    if(start<0)break;
+    const text=html.slice(cursor,start);
+    if(stack.includes('nav')&&text.trim())navigation=true;
+    const editable=!locked&&stack.includes('main')&&['p','span','td','li','small'].includes(stack.at(-1))&&
+      !stack.some(t=>['nav','a','button','label','header','footer','h1','h2','h3','summary'].includes(t));
+    hash.update(editable&&text.trim()?'\0':text);
+    if(html.startsWith('<!--',start)){
+      const end=html.indexOf('-->',start+4);
+      if(end<0)return;
+      cursor=end+3;
+    }else if(html.slice(start,start+15).toLowerCase()==='<!doctype html>'){
+      cursor=start+15;
+    }else{
+      tags.lastIndex=start;
+      const match=tags.exec(html);
+      if(!match)return;
+      const tag=match[2].toLowerCase();
+      cursor=tags.lastIndex;
+      if(match[1]){
+        if(locked===stack.length)locked=0;
+        if(stack.pop()!==tag)return;
+      }else if(['script','style','title','textarea'].includes(tag)){
+        const end=html.indexOf('</'+tag+'>',cursor);
+        if(end<0)return;
+        cursor=end+tag.length+3;
+      }else{
+        if(['template','svg','math','noscript','iframe','xmp','plaintext'].includes(tag)||stack.length>128)return;
+        if(tag==='main'){
+          if(main)return;
+          main=true;
+        }
+        if(stack.includes('main')&&!stack.includes('nav')&&['button','a','input','select'].includes(tag))action=true;
+        if(!/^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/.test(tag)){
+          stack.push(tag);
+          if(!locked&&/\s(?:role|tabindex|on\w+|contenteditable|data-[-\w]+)\b/i.test(match[0]))locked=stack.length;
+        }
+      }
+    }
+    hash.update(html.slice(start,cursor));
+  }
+  if(!stack.length&&navigation&&main&&action&&!html.includes('\0'))return hash.update(html.slice(cursor)).digest('hex');
+}
+
 export function verifySet(set,read){
+  if(!set.build){
+    const html=read(set.entry);
+    if(digest(html)!==set.pins[set.entry]&&(!set.shell||staticShell(html)!==set.shell)){
+      throw Error('无法确认历史入口的导航、外壳和操作延续 '+set.entry);
+    }
+  }
   if(set.build&&digest(read(set.build))!==set.pins[set.build])throw Error('构建基线变化 '+set.build);
   if(set.build&&templateHash(set,read)!==set.shell)throw Error('入口外壳变化 '+set.entry);
   if(fileIssue('docs/'+set.entry,read(set.entry),0,[{prefix:'docs',prototypeSet:set}]))throw Error('入口安全检查失败');
@@ -1249,7 +1306,7 @@ export function prototypeGuide(repo,names,read){
     if(pages.length>1||pages.length&&!permitted(pages[0]))throw Error('无法唯一确认历史入口，请核对项目和版本');
     if(pages.length){
       const entry=pages[0],html=read(entry);
-      selected={entry,assets:[],pins:{[entry]:digest(html)},sizes:{[entry]:Buffer.byteLength(html)}};
+      selected={entry,assets:[],shell:staticShell(html),pins:{[entry]:digest(html)},sizes:{[entry]:Buffer.byteLength(html)}};
     }
   }
   if(!selected)return '尚未识别构建关系，先查历史入口和版本，确认没有历史原型才可按生产建立。';

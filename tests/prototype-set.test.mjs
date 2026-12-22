@@ -511,3 +511,63 @@ test('双宽各十二步静态检查保留三次采样，累计等待少于六�
   assert.ok(hits>=72);
   assert.ok(elapsed<6000,'累计等待 '+elapsed+' ms');
 });
+
+const orderPage='<body><nav><a href="#orders">订单</a></nav><main id="orders">'+
+  '<h1>订单列表</h1><p>等待付款</p><button onclick="pay()">付款</button></main></body>';
+const weatherPage='<body><nav>天气</nav><main><h1>天气预报</h1><p>晴</p><button>刷新</button></main></body>';
+function singlePage(html=orderPage){
+  const repo={kind:'docs',prefix:'docs/a/project',before:'a'.repeat(40)};
+  checks.prototypeGuide(repo,['ui/index.html'],()=>html);
+  return JSON.parse(JSON.stringify(repo));
+}
+
+test('无构建程序的订单入口拒绝另交天气页',()=>{
+  const issues=checks.manifestIssues([{name:'docs/a/project/temp/demo.html'}],'result.json',[singlePage()]);
+  assert.ok(issues.some(issue=>issue.includes('独立页面')));
+});
+
+for(const [scenario,page] of [
+  ['天气页改名覆盖',weatherPage],
+  ['更换导航',orderPage.replace('订单</a>','天气</a>')],
+  ['更换外壳',orderPage.replace('id="orders"','id="weather"')],
+  ['更换操作',orderPage.replace('pay()','forecast()')],
+  ['注释里藏有原稿',weatherPage+'<!--'+orderPage+'-->']
+]){
+  test('无构建程序的订单入口拒绝'+scenario,()=>{
+    assert.throws(()=>checks.verifySet(singlePage().prototypeSet,()=>page),/历史入口/);
+  });
+}
+
+test('无构建程序的订单入口允许局部状态文案变化，证据不足只允许原稿',()=>{
+  checks.verifySet(singlePage().prototypeSet,()=>orderPage.replace('等待付款','已付款'));
+  const set=singlePage('<main>订单</main>').prototypeSet;
+  checks.verifySet(set,()=>'<main>订单</main>');
+  assert.throws(()=>checks.verifySet(set,()=>'<main>天气</main>'),/历史入口/);
+});
+
+test('无构建程序时空导航、缺操作、交互文案和旧版缺证据均不得推断延续',()=>{
+  for(const page of [orderPage.replace('订单</a>','</a>'),orderPage.replace(/<button.*button>/,''),
+    orderPage.replace('<p>','<span role="button">').replace('</p>','</span>')]){
+    assert.throws(()=>checks.verifySet(singlePage(page).prototypeSet,()=>page.replace('等待付款','晴')),/历史入口/);
+  }
+  const old={...singlePage().prototypeSet,shell:undefined};
+  assert.throws(()=>checks.verifySet(old,()=>weatherPage),/历史入口/);
+});
+
+import {createHash} from 'node:crypto';
+import {mkdirSync,mkdtempSync,realpathSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+
+test('无构建程序时重新计算交付摘要也不能把天气页当作订单入口',()=>{
+  const cwd=realpathSync(mkdtempSync(join(tmpdir(),'single-page-')));
+  const repo=singlePage(),name=repo.prefix+'/'+repo.prototypeSet.entry;
+  mkdirSync(join(cwd,repo.prefix,'ui'),{recursive:true});
+  function submit(html){
+    writeFileSync(join(cwd,name),html);
+    const sha256=createHash('sha256').update(html).digest('hex');
+    checks.checkSets([repo],[{name,sha256}],cwd);
+  }
+  assert.throws(()=>submit(weatherPage),/历史入口/);
+  submit(orderPage.replace('等待付款','已付款'));
+});
