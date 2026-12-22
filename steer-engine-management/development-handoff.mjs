@@ -40,7 +40,9 @@ function safeBytes(path,limit){
 
 // 旧工作区只作取证，永不覆盖新检出的分支。跨节点仅交接允许交付的文本改动。
 export async function checkpoint(scope,permitted,sensitive){
-  const names=['steer-progress.md',...await changedFiles(scope).catch(()=>[])];
+  const changes=await changedFiles(scope).catch(()=>null);
+  if(!changes)return null;
+  const names=['steer-progress.md',...changes];
   const grouped=scope.repos?.some(r=>r.prototypeSet);
   if(grouped){
     // 把未改的依赖一起装入只读包。任何遗漏均不得交回部分原型。
@@ -60,7 +62,9 @@ export async function checkpoint(scope,permitted,sensitive){
     try{
       const bytes=safeBytes(join(scope.cwd,name),remaining);
       const content=bytes.toString('utf8');
-      if(!bytes.length||!Buffer.from(content).equals(bytes)||content.includes('\0')||(grouped?fileIssue(name,content,0,scope.repos):sensitive.test(content)))continue;
+      // 成套交接和草稿共用源码扫描。任一改件不安全就拒绝整包。
+      if(grouped&&fileIssue(name,content,0,scope.repos))return null;
+      if(!bytes.length||!Buffer.from(content).equals(bytes)||content.includes('\0')||(!grouped&&sensitive.test(content)))continue;
       files.push({name,content,sha256:digest(bytes)});
       remaining-=bytes.length;
     }catch{/* 删除、过大或不安全的文件留在原工作区。 */}

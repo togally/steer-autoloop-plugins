@@ -5,7 +5,7 @@ import {lstat,mkdir,open,realpath} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {captureInputs as captureRound,kickoffUnchanged} from './branch-rounds.mjs';
 import {changedFiles,DeliveryError,git,validate} from './development-github.mjs';
-import {permitted,sourceForScan,verifySet} from './development-preflight.mjs';
+import {draftSensitive as sensitive,fileIssue,permitted,sourceForScan,verifySet} from './development-preflight.mjs';
 
 const state=Symbol('local work draft');
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -110,32 +110,38 @@ export async function captureInputs(scope){
     const bindingHash=binding(scope);
     await checkCheckout(scope,true);
     await storage(scope.home,true);
-    scope[state]={bindingHash,cwd:scope.cwd,event:scope.event,attempt:scope.input.attempt,source:scope.input.workDraft.resumeFrom,
+    scope[state]={bindingHash,heads:scope.repos.map(r=>r.before),cwd:scope.cwd,event:scope.event,attempt:scope.input.attempt,source:scope.input.workDraft.resumeFrom,
       supplement:JSON.stringify(scope.input.workDraft.supplement)};
   }catch{/* 不符合边界的轮次禁止自动接续。 */}
 }
 
 const blockedPath=/(?:^|\/)(?:node_modules|dist|target|build|out|coverage|vendor|generated|cache|caches|__pycache__|DerivedData|Pods|tmp|temp|reports?|logs?)(?:\/|$)|(?:^|\/)(?:credentials?|secrets?|private|id_rsa|id_ed25519|application[.-]|config[.-]|steer-(?:progress|result|kickoff))|(?:secret|password|token|auth[-_]?key|api[-_]?key|credential|kubeconfig|keystore|\.min\.)/i;
-const sensitive=/(?:Bearer\s+|Basic\s+[\w+/=]{12}|PRIVATE[ ]KEY|(?:password|passwd|secret|token|api[_-]?key|authorization|access[_-]?key|密码|密钥|令牌|口令)["']?\s*[=:：]|\/Users\/|\/home\/|sk-[\w-]{10}|gh[pousr]_[a-z0-9]{16}|github[_]pat_|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-|:\/\/[^\s/:]+:[^\s/]+@|eyJ[\w-]+\.eyJ[\w-]+\.)/i;
 function entryFor(scope,name){
   return scope.repos.find(r=>r.prototypeSet&&name===r.prefix+'/'+r.prototypeSet.entry);
 }
 
 // 草稿只保存改件。其余文件必须仍与冻结版本逐字相同，入口必须能由同一组源码重建。
+class BundleIssue extends Error {}
 async function validateBundles(scope,changes,restoring=false){
   for(const {prefix,prototypeSet:set} of scope.repos){
     if(!set)continue;
     const texts=new Map();
     for(const [relative,pin] of Object.entries(set.pins)){
       const name=prefix+'/'+relative;
-      const base=await regular(join(scope.cwd,name),maxBytes);
-      if((restoring||!changes.has(name))&&sha(base)!==pin)invalid();
+      const base=await regular(join(scope.cwd,name),maxBytes).catch(error=>{
+        throw new BundleIssue((error.code==='ENOENT'?'原型缺件，':'原型文件不可安全读取，')+relative);
+      });
+      if((restoring||!changes.has(name))&&sha(base)!==pin)throw new BundleIssue('原型基线漂移，'+relative);
       const bytes=changes.get(name)||base;
       const text=bytes.toString('utf8');
       if(!Buffer.from(text).equals(bytes)||text.includes('\0'))invalid();
       texts.set(relative,text);
     }
-    verifySet(set,n=>texts.get(n));
+    try{verifySet(set,n=>texts.get(n));}
+    catch(error){
+      if(error.message.includes('安全检查'))throw new BundleIssue('原型安全检查失败');
+      throw new BundleIssue('原型混版，入口与构建资源不一致，'+set.entry);
+    }
   }
 }
 
@@ -157,9 +163,11 @@ function eligible(scope,name){
   return r.kind==='code'&&/\.(?:java|tsx?|jsx?|mjs|swift|kt|kts|vue|scss|css|html|go|rs|py|rb|cpp|c|h|sql)$/.test(file);
 }
 
-function safeText(bytes,name=''){
+function safeText(bytes,name='',repos=[]){
   if(!bytes.length||bytes.length>maxFile||bytes.includes(0))return false;
   const text=bytes.toString('utf8');
+  if(repos.some(r=>r.prototypeSet?.assets.some(n=>name===r.prefix+'/'+n)))
+    return Buffer.from(text).equals(bytes)&&!fileIssue(name,text,0,repos);
   let scan=sourceForScan(name,text);
   if(name.startsWith('code/')&&name.endsWith('.java')){
     // 动态生成的随机标识和空的查找前缀没有包含实际令牌。仍扫描整份文件中的字面值。
@@ -194,7 +202,7 @@ export async function saveWorkDraft(home,scope,preparing,prestart=false){
       if(!eligible(scope,name))continue;
       try{
         const bytes=await regular(join(scope.cwd,name),Math.min(entryFor(scope,name)?maxBytes:maxFile,maxBytes-total));
-        if((!entryFor(scope,name)&&!safeText(bytes,name))||scope.originalFiles?.get(name)===sha(bytes))continue;
+        if((!entryFor(scope,name)&&!safeText(bytes,name,scope.repos))||scope.originalFiles?.get(name)===sha(bytes))continue;
         files.push([name,bytes.toString('base64')]);
         total+=bytes.length;
       }catch{/* 已删除的文件、链接或超限文件只留在原工作区，不生成删除指令。 */}
@@ -204,7 +212,7 @@ export async function saveWorkDraft(home,scope,preparing,prestart=false){
       try{await validateBundles(scope,new Map(files.map(([n,b])=>[n,Buffer.from(b,'base64')])));}
       catch{return skipped('整套草稿未保存，入口、源码或冻结依赖不一致，请核对构建结果。');}
     }
-    if(prestart&&(names.length||!scope.firstClaim||scope.input.workDraft.resumeFrom||
+    if(prestart&&(names.length||!scope.firstClaim||(scope.input.workDraft.resumeFrom&&!scope[state].prestart)||
       !await kickoffUnchanged(scope)))return skipped('启动前写入状态无法核实，请保留现场。');
     if(!files.length&&!prestart)return skipped('没有可接续的源码或原型草稿。');
     const {dir,key}=await storage(home);
@@ -241,7 +249,7 @@ async function preflight(scope,files){
     seen.add(name);
     const bytes=Buffer.from(data,'base64');
     total+=bytes.length;
-    if(total>maxBytes||(!entryFor(scope,name)&&!safeText(bytes,name)))invalid();
+    if(total>maxBytes||(!entryFor(scope,name)&&!safeText(bytes,name,scope.repos)))invalid();
     const path=join(scope.cwd,name);
     const info=await lstat(path).catch(e=>{if(e.code!=='ENOENT')throw e;});
     const original=scope.originalFiles?.get(name);
@@ -338,6 +346,7 @@ async function completeLegacy(scope,source,files,omitted){
 export async function restoreWorkDraft(home,scope){
   const source=scope?.input?.workDraft?.resumeFrom;
   if(source===undefined)return skipped('');
+  if(scope[state]?.heads.some((head,n)=>head!==scope.repos[n]?.before))return skipped('仓库基线漂移，未写入。');
   let plan,paths,omitted;
   try{
     const {bindingHash,event,attempt}=prepared(home,scope);
@@ -349,7 +358,9 @@ export async function restoreWorkDraft(home,scope){
     const cipher=createDecipheriv('aes-256-gcm',key,bytes.subarray(0,12));
     cipher.setAuthTag(bytes.subarray(12,28));
     cipher.setAAD(aad(origin.bindingHash,origin.id,origin.round));
-    const draft=JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)),cipher.final()]));
+    let draft;
+    try{draft=JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)),cipher.final()]));}
+    catch{return skipped('草稿来源、冻结基线或完整性无法核实，未写入。');}
     const files=Array.isArray(draft)?draft:draft.files;
     paths=draft.paths;
     omitted=draft.omitted??0;
@@ -360,13 +371,16 @@ export async function restoreWorkDraft(home,scope){
       omitted=0;
     }
     await checkCheckout(scope,true);
-    if(draft.prestart===true&&files.length===0&&!omitted)return {...skipped('上一轮启动前停止，已核实当轮无仓库写入，本轮沿用相同冻结版本。'),prestart:true};
+    if(draft.prestart===true&&files.length===0&&!omitted){
+      scope[state].prestart=true;
+      return {...skipped('上一轮启动前停止，已核实当轮无仓库写入，本轮沿用相同冻结版本。'),prestart:true};
+    }
+    await validateBundles(scope,new Map(files.map(([name,data])=>[name,Buffer.from(data,'base64')])),true);
     plan=await preflight(scope,files);
-    await validateBundles(scope,new Map(plan.map(f=>[f.name,f.bytes])),true);
     if(paths&&(!scope.repairAgent||!Array.isArray(paths)||paths.length>12||!paths.every(p=>
       Array.isArray(p.path)&&p.path.length<=107&&p.path.every(arg=>typeof arg==='string')&&
       plan.some(f=>f.name===p.name&&f.name.endsWith('.html')))))invalid();
-  }catch{return result();}
+  }catch(error){return error instanceof BundleIssue?skipped(error.message+'，未写入。'):result();}
   try{
     for(const entry of plan)await apply(scope,entry);
     for(const entry of plan)if(!(await regular(entry.path,maxBytes)).equals(entry.bytes))invalid();

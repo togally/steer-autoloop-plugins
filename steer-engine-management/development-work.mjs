@@ -461,8 +461,11 @@ export async function prepareGithub(scope,job) {
         preparing.throwIfAborted();
         await captureInputs(scope);
         preparing.throwIfAborted();
-        if((await restoreWorkDraft(scope.home,scope)).restored&&(await saveWorkDraft(scope.home,scope,preparing)).saved)
-          error.message+=' 已保留本轮草稿。';
+        const recovery=await restoreWorkDraft(scope.home,scope);
+        if(recovery.restored||recovery.prestart){
+          const saved=await saveWorkDraft(scope.home,scope,preparing,!!recovery.prestart);
+          error.message+=' '+saved.summary;
+        }
       }
       if(error instanceof EnvironmentUnavailable&&scope.firstClaim&&scope.input.workDraft&&!scope.input.workDraft.resumeFrom){
         preparing.throwIfAborted();

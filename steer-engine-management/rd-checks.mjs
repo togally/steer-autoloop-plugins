@@ -84,7 +84,7 @@ export async function javaTestGuide(scope){
   return (await select(scope))?.verify===true;
 }
 
-async function select(scope){
+export async function select(scope){
   const i=scope.input;
   if(!scope.repos?.length||!i.handoff||!i.githubDelivery||i.kickoff||i.migration||i.analysis||
      i.authorizedAction||i.deliveryOnly||i.alignment)return;
@@ -101,6 +101,8 @@ async function select(scope){
       throw new DeliveryError('评审交接缺少唯一的冻结原型入口');
     const file=html[0];
     const copy=file&&scope.readSet.files.find(f=>f.sha256===file.sha256&&f.local.endsWith('/'+event+'/'+file.name));
+    const set=scope.repos.find(r=>r.prototypeSet&&r.prefix+'/'+r.prototypeSet.entry===file?.name)?.prototypeSet;
+    if(set&&(!copy||set.pins[set.entry]!==file.sha256))throw new DeliveryError('评审副本与冻结入口摘要不一致');
     const review=copy&&{name:relative(scope.cwd,copy.local),sha256:file.sha256};
     return {kind:'browser',staticView:true,review};
   }
@@ -116,6 +118,15 @@ async function select(scope){
       required=rules.kind==='java'||rules.due.some(d=>d.kind==='java');
     }catch{return;}
   }
+  const codeReview=role==='rd.review'&&key===32;
+  const event=i.previous?.[0]?.event;
+  const changes=codeReview&&event&&scope.readSet?.index.find(row=>!row.draft&&row.event===event)?.files;
+  // 仅使用本次送审事件已核对的代码清单。缺少依据时保留原有环境检查。
+  const reviewed=new Set();
+  for(const file of changes||[]){
+    const repo=scope.repos.find(r=>r.kind==='code'&&file.name.startsWith(r.prefix+'/'));
+    if(repo)reviewed.add(repo.prefix);
+  }
   const repos=[];
   for(const r of scope.repos){
     if(r.kind!=='code')continue;
@@ -124,11 +135,13 @@ async function select(scope){
       if(!verify||!tracked.includes('pom.xml'))throw new DeliveryError('缩进合并需要可实测的 Java 工程');
       required=true;
     }
-    if(tracked.includes('pom.xml'))repos.push(r);
+    if(!tracked.includes('pom.xml'))continue;
+    if(reviewed.size&&!reviewed.has(r.prefix))continue;
+    repos.push(r);
   }
   if(!repos.length)return;
   if(verify)return {kind:'java',repos,verify:true,required};
-  return {kind:'java',repos,codeReview:role==='rd.review'&&key===32};
+  return {kind:'java',repos,codeReview,reviewed};
 }
 
 function allowedHtml(name){
@@ -451,7 +464,7 @@ export function validateChecks(scope,initial,blocked,allowRepair=false){
       }
       if(!changed){
         // 审查报告不覆盖已发起的实测。明确阻断可交回开发，未涉及的仓库不凭环境就绪写通过。
-        if(plan.codeReview&&(plan.deferred||record||failure)){
+        if(plan.codeReview&&(plan.deferred||record||failure||plan.reviewed?.has(r.prefix))){
           let blockedReview=false;
           try{
             const gate=JSON.parse(initial.evidence)?.gate;

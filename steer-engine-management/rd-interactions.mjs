@@ -97,6 +97,7 @@ function reachable(input){
   }
 }
 
+class ControlIssue extends Error {}
 async function control(frame,name,field=false){
   // 文字和无障碍名称均按字面量查找。多个同名控件不能静默选择第一个。
   function find(exact){
@@ -108,7 +109,17 @@ async function control(frame,name,field=false){
   }
   let loc=find(true);
   if(!await loc.count())loc=find(false);
-  await loc.waitFor({state:'visible',timeout:2400});
+  const report=async count=>{
+    const positions=await loc.evaluateAll?.(nodes=>nodes.slice(0,5).map(el=>{
+      const box=el.getBoundingClientRect();
+      return el.tagName+'('+Math.round(box.x)+','+Math.round(box.y)+')';
+    }));
+    throw new ControlIssue('控件“'+name+'”无法唯一定位，候选 '+count+' 个。'+(positions?.join('、')||''));
+  };
+  const count=await loc.count();
+  if(count>1)await report(count);
+  try{await loc.waitFor({state:'visible',timeout:2400});}
+  catch{await report(await loc.count());}
   return loc;
 }
 
@@ -206,16 +217,25 @@ export async function exercise(frame,page,steps,layout,trouble,skip){
       const scrolls=await frame.evaluate(layout,modal);
       if(!Number.isInteger(scrolls)||scrolls<0||scrolls>12)
         return fail(prefix+(scrolls===-2?'整页或弹窗横向溢出。':'内容为空、被截断或无法滚动。'));
+      // 避免退场中间帧短暂露出。出现遮挡后连续三次命中才算稳定。
       let hit=await frame.evaluate(reachable,{skip});
-      for(let retry=0;typeof hit==='string'&&retry<8;retry++){
-        await page.waitForTimeout(75);
-        hit=await frame.evaluate(reachable,{skip});
+      if(typeof hit==='string'){
+        let stable=0,obstruction=hit;
+        for(let retry=0;retry<10&&stable<3;retry++){
+          await page.waitForTimeout(75);
+          hit=await frame.evaluate(reachable,{skip});
+          if(hit===true)stable++;
+          else if(typeof hit==='string'){stable=0;obstruction=hit;}
+          else break;
+        }
+        if(stable<3)return fail(prefix+obstruction);
       }
-      if(hit!==true)return fail(prefix+(typeof hit==='string'?hit:'标题或控件被遮挡，或页面控件过多。'));
+      if(hit!==true)return fail(prefix+'标题或控件被遮挡，或页面控件过多。');
       if((step.op==='Tab'||step.op==='Shift+Tab')&&!await frame.evaluate(reachable,true))
         return fail(prefix+'键盘焦点逃逸或被遮挡。');
       counts.layouts++;
-    }catch{
+    }catch(error){
+      if(error instanceof ControlIssue)return fail(prefix+error.message);
       return fail(prefix+(reasons[step.op]||'无法执行指定操作')+'。');
     }
   }

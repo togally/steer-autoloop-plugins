@@ -71,3 +71,42 @@ test('新派原型、界面和评审使用同一冻结入口',()=>{
   assert.equal(prompts.size,1);
   assert.equal(checks.prototypeRole({type:'rd.develop',key:13}),false);
 });
+
+test('显式编码也要锁定历史入口，无法解析的读取不能绕过',()=>{
+  const repo={prefix:'docs/a/project',kind:'docs'};
+  const files={'ui/build.py':"target=Path('../home.html')\nPath('view.js').read_text(encoding='utf-8')",
+    'ui/view.js':'show()','home.html':'<script>show()</script>'};
+  const guide=()=>checks.prototypeGuide(repo,Object.keys(files),n=>files[n]);
+  assert.match(guide(),/home.html/);
+  assert.ok(checks.manifestIssues([{name:repo.prefix+'/demo.html'}],'',[repo],false).length);
+  files['ui/build.py']=files['ui/build.py'].replace("'utf-8'",'unknown');
+  assert.throws(guide);
+  assert.match(checks.prototypeGuide({},[],()=>{}),/尚未识别/);
+});
+
+test('短暂露出后持续遮挡不能通过，重新打开后稳定可见才通过',async()=>{
+  for(const stable of [false,true]){
+    let calls=0;
+    const frame={locator:()=>({count:()=>0}),evaluate:fn=>fn.name==='layout'?0:
+      ++calls===2||stable&&calls>3?true:'H1 被 ASIDE 遮挡'};
+    const result=await exercise(frame,{keyboard:{press(){}},waitForTimeout(){}},[{op:'Enter'}],function layout(){},()=>null);
+    assert.equal(result.ok,stable);
+    if(!stable)assert.match(result.summary,/第 1 步.*H1.*ASIDE/);
+  }
+});
+
+test('预览只有唯一候选时可以点击',async()=>{
+  for(const count of [2,0,1]){
+    let clicks=0;
+    const loc={or(){return this},filter(){return this},count:()=>count,waitFor(){if(count!==1)throw Error()},
+      evaluateAll:fn=>fn(Array.from({length:count},(_,x)=>({tagName:'BUTTON',getBoundingClientRect:()=>({x,y:5})}))),
+      evaluate:()=>null,scrollIntoViewIfNeeded(){},hover(){},click(){clicks++}};
+    const frame={url:()=>'',getByLabel:()=>loc,getByPlaceholder:()=>loc,getByRole:()=>loc,
+      locator:()=>({count:()=>0}),evaluate:fn=>fn.name==='layout'?0:true};
+    const result=await exercise(frame,{waitForTimeout(){}},[{op:'click',arg:'预览'}],function layout(){},()=>null);
+    assert.equal(result.ok,count===1);
+    assert.equal(clicks,Number(count===1));
+    if(count===2)assert.match(result.summary,/BUTTON\(0,5\).*BUTTON\(1,5\)/);
+    if(count!==1)assert.match(result.summary,new RegExp('第 1 步.*预览.*候选.*'+count));
+  }
+});

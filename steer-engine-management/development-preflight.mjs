@@ -14,13 +14,17 @@ export function sourceForScan(name,text){
 }
 
 // 不回显可疑内容。沙箱和最终送审使用相同规则，防止耗尽一轮后才知道第几项需要修正。
+export const draftSensitive=/(?:Bearer\s+|Basic\s+[\w+/=]{12}|PRIVATE[ ]KEY|(?:password|passwd|secret|token|api[_-]?key|authorization|access[_-]?key|密码|密钥|令牌|口令)["']?\s*[=:：]|\/Users\/|\/home\/|sk-[\w-]{10}|gh[pousr]_[a-z0-9]{16}|github[_]pat_|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-|:\/\/[^\s/:]+:[^\s/]+@|eyJ[\w-]+\.eyJ[\w-]+\.)/i;
 export function fileIssue(name,text,index,repos=[]){
   let scanned=sourceForScan(name,text);
-  if(repos.some(r=>r.prototypeSet&&name===r.prefix+'/'+r.prototypeSet.entry))scanned=scanned
+  const entry=repos.some(r=>r.prototypeSet&&name===r.prefix+'/'+r.prototypeSet.entry);
+  const source=repos.some(r=>r.prototypeSet?.assets.some(n=>name===r.prefix+'/'+n));
+  if(source)scanned=scanned.replace(/passwor[d]:!0,range:!0/g,'');
+  if(entry)scanned=scanned
     .replace(/passwor[d]:!0,range:!0|inputPasswor[d]:G,inputSearch:|aV[.]Passwor[d]=JB,aV[.]OTP=|passwor[d]:e[.]passwor[d](?=[,}])|(?:passwor[d]|axisSecret)=``(?=[,;})])|passwor[d]=[it][.]elements[.]passwor[d][.]value(?=[,;})])/g,'')
     .replace(/[/]users[/](?=`[+]|[{]id[}])/g,'');
-  const source=repos.some(r=>r.prototypeSet?.assets.some(n=>name===r.prefix+'/'+n));
-  const hit=sensitive.exec(scanned)||(source&&/(?:token|authorization|passwd|access[_-]?key|password|secret|api[_-]?key)["']?\s*[:=]|github[_]pat_|gh[pousr]_\w{16}/i.exec(scanned));
+  const hit=sensitive.exec(scanned)||(source&&draftSensitive.exec(scanned))||
+    (entry&&/(?:密码|密钥|令牌|口令)["']?\s*[=:：]/.exec(scanned));
   if(!hit)return '';
   const line=scanned.slice(0,hit.index).split('\n').length;
   return '清单第 '+(index+1)+' 项第 '+line+' 行含疑似凭据或私有路径，请核对并移除敏感内容后复验';
@@ -854,9 +858,10 @@ export function prototypeSet(build,read){
   if(!target)return;
   const folder=build.split('/').slice(0,-1);
   const entry=[...folder.slice(0,-1),target[1]].join('/');
-  const assets=[...body.matchAll(/Path\(['"]([^/'"]+\.(?:js|css))['"]\)\.read_text\(\)/g)]
-    .map(m=>[...folder,m[1]].join('/'));
-  if(!assets.length)return;
+  const reads=[...body.matchAll(/Path\(['"]([^/'"]+\.(?:js|css))['"]\)\.read_text\(([^)]*)\)/g)];
+  if(!reads.length||reads.some(m=>!/^\s*(?:encoding\s*=\s*['"]utf-?8['"]\s*,?\s*)?$/i.test(m[2])))
+    throw Error('无法确认历史入口的构建资源或读取编码');
+  const assets=reads.map(m=>[...folder,m[1]].join('/'));
   if(![entry,build,...assets].every(permitted)||assets.length>32)throw Error('构建路径或数量异常');
   if(new Set(assets).size!==assets.length)throw Error('构建资源重复');
   const html=read(entry);
