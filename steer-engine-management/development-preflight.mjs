@@ -24,8 +24,11 @@ export function fileIssue(name,text,index,repos=[]){
   if(entry)scanned=scanned
     .replace(/passwor[d]:!0,range:!0|inputPasswor[d]:G,inputSearch:|aV[.]Passwor[d]=JB,aV[.]OTP=|passwor[d]:e[.]passwor[d](?=[,}])|(?:passwor[d]|axisSecret)=``(?=[,;})])|passwor[d]=[it][.]elements[.]passwor[d][.]value(?=[,;})])/g,'')
     .replace(/[/]users[/](?=`[+]|[{]id[}])/g,'');
-  const hit=sensitive.exec(scanned)||(source&&draftSensitive.exec(scanned))||
-    (entry&&/(?:密码|密钥|令牌|口令)["']?\s*[=:：]/.exec(scanned));
+  // 冻结入口内的主题组件使用变量、对象和解构绑定。保留引号字段及字面值检查。
+  if(entry)scanned=scanned
+    .replace(/token(?=:(?:[a-z_$][\w$]{0,3}(?:[.][\w$]+)*(?:[,}(]|=\{\})|\{|\(\)=>))/gi,'')
+    .replace(/token(?==uuid4\(\)[.]hex,|:\\", a[.]get\()/g,'');
+  const hit=sensitive.exec(scanned)||((entry||source)&&draftSensitive.exec(scanned));
   if(!hit)return '';
   const line=scanned.slice(0,hit.index).split('\n').length;
   return '清单第 '+(index+1)+' 项第 '+line+' 行含疑似凭据或私有路径，请核对并移除敏感内容后复验';
@@ -1168,7 +1171,7 @@ function templateHash(set,read){
 function staticShell(html){
   const tags=/<(\/?)([a-z][\w:-]*)(?:[^<>"']|"[^"]*"|'[^']*')*>/iy;
   const stack=[],hash=createHash('sha256');
-  let navigation=false,action=false,main=false,cursor=0,locked=0;
+  let anchored=false,navigation=false,action=false,main=false,cursor=0,locked=0;
   while(cursor<html.length){
     const start=html.indexOf('<',cursor);
     if(start<0)break;
@@ -1176,7 +1179,11 @@ function staticShell(html){
     if(stack.includes('nav')&&text.trim())navigation=true;
     const editable=!locked&&stack.includes('main')&&['p','span','td','li','small'].includes(stack.at(-1))&&
       !stack.some(t=>['nav','a','button','label','header','footer','h1','h2','h3','summary'].includes(t));
-    hash.update(editable&&text.trim()?'\0':text);
+    // 主区首个标题或正文作为固定依据，通用导航与按钮不能单独证明业务延续。
+    const heading=stack.includes('main')&&/^h[1-6]$/.test(stack.at(-1))&&
+      !stack.some(t=>['nav','a','button','footer'].includes(t));
+    hash.update(anchored&&editable&&text.trim()?'\0':text);
+    if((heading||editable)&&/[\p{L}\p{N}]/u.test(text))anchored=true;
     if(html.startsWith('<!--',start)){
       const end=html.indexOf('-->',start+4);
       if(end<0)return;
@@ -1211,7 +1218,7 @@ function staticShell(html){
     }
     hash.update(html.slice(start,cursor));
   }
-  if(!stack.length&&navigation&&main&&action&&!html.includes('\0'))return hash.update(html.slice(cursor)).digest('hex');
+  if(!stack.length&&anchored&&navigation&&main&&action&&!html.includes('\0'))return hash.update(html.slice(cursor)).digest('hex');
 }
 
 export function verifySet(set,read){

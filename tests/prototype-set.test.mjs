@@ -571,3 +571,16 @@ test('无构建程序时重新计算交付摘要也不能把天气页当作订�
   assert.throws(()=>submit(weatherPage),/历史入口/);
   submit(orderPage.replace('等待付款','已付款'));
 });
+
+for(const tag of ['p','span','li','td','small']){
+  test('通用首页保留订单正文依据 '+tag,()=>{
+    const row=text=>'<'+tag+'>'+text+'</'+tag+'>';
+    const content=row('订单列表')+row('等待付款');
+    const body=tag==='td'?'<table><tr>'+content+'</tr></table>':tag==='li'?'<ul>'+content+'</ul>':content;
+    const page='<nav>首页</nav><main>'+body+'<button onclick="location.reload()">刷新</button></main>';
+    const set=singlePage(page).prototypeSet;
+    checks.verifySet(set,()=>page);
+    checks.verifySet(set,()=>page.replace('等待付款','已付款'));
+    assert.throws(()=>checks.verifySet(set,()=>page.replace('订单列表','天气预报').replace('等待付款','晴')),/历史入口/);
+  });
+}

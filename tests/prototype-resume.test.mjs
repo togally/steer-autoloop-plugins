@@ -30,7 +30,7 @@ const {unpack}=await import('../steer-engine-management/development-bundle.mjs')
 const {permitted,sensitive}=await import('../steer-engine-management/development-preflight.mjs');
 hooks.deregister();
 
-function fixture(extra=false){
+function fixture(extra=false,size=2**21){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'set-')));
   const task=randomUUID(),projectId=randomUUID(),repo={kind:'docs',path:'org/demo',branch:'develop'};
   const prefix='docs/'+repo.path,entry='ui/home.html',script='ui/src/site.js',css='ui/src/site.css';
@@ -39,7 +39,7 @@ function fixture(extra=false){
   const files=value=>new Map([[build,"from pathlib import Path\ntarget=Path('../home.html')\ntarget.write_text("+shellRead+"Path('site.js').read_text()+Path('site.css').read_text())"],
     ...(extra?[['ui/src/shell.js','shell('+value+')']]:[]),
     [script,value+'()'],[css,'body{color:'+value+'}'],
-    [entry,'x'.repeat(2**21)+(extra?'<script>shell('+value+')</script>':'')+'<script>'+value+'()</script><style>body{color:'+value+'}</style>']]);
+    [entry,'x'.repeat(size)+(extra?'<script>shell('+value+')</script>':'')+'<script>'+value+'()</script><style>body{color:'+value+'}</style>']]);
   const base=files('red'),set=prototypeSet(build,n=>base.get(n));
   async function round(attempt,project=projectId,missing){
     const parent=join(home,'.steer-tasks',task);
@@ -316,3 +316,94 @@ test(mode+'按冻结记录补接增量外壳并连续保存，缺证据不写入
   assert.equal((await saveWorkDraft(home,active)).count,old.changes.length);
 });
 }
+
+// 生成旧版已收下的模拟草稿，仅旧写入器不做内容扫描。读回使用当前实现。
+const legacyHooks=registerHooks({resolve(spec,ctx,next){
+  if(spec==='mqtt')return {url:'data:text/javascript,export default {}',shortCircuit:true};
+  if(ctx.parentURL?.endsWith('rd-draft.mjs?oldWriter')){
+    if(spec==='./development-preflight.mjs'){
+      const url=new URL(spec,ctx.parentURL).href;
+      const code='export * from '+JSON.stringify(url)+'; export const verifySet=()=>{},fileIssue=()=>""';
+      return {url:'data:text/javascript,'+encodeURIComponent(code),shortCircuit:true};
+    }
+    if(spec==='./development-github.mjs'){
+      const code='export class DeliveryError extends Error{};export const validate=()=>{},changedFiles=s=>s.changes,git=r=>r.before';
+      return {url:'data:text/javascript,'+encodeURIComponent(code),shortCircuit:true};
+    }
+  }
+  return next(spec,ctx);
+}});
+const oldWriter=await import('../steer-engine-management/rd-draft.mjs?oldWriter');
+const {prove}=await import('../steer-engine-management/development-work.mjs');
+const {planPush}=await import('../steer-engine-management/development-github.mjs');
+legacyHooks.deregister();
+
+for(const field of ['password','secret','api_key']){
+  test('带引号字段拒绝进入交付链路 '+field,async()=>{
+    const {fileIssue,checkSets,prototypeGuide}=await import('../steer-engine-management/development-preflight.mjs');
+    const value=JSON.stringify({[field]:'invalid-example'});
+    for(const standalone of [true,false]){
+      const {round,home}=fixture(false,32);
+      const page='<nav>首页</nav><main><h1>订单</h1><p>等待付款</p><button>刷新</button></main>';
+      async function prepare(attempt){
+        const scope=await round(attempt),repo=scope.repos[0];
+        if(standalone){
+          writeFileSync(join(repo.dir,'ui/home.html'),page);
+          prototypeGuide(repo,['ui/home.html'],()=>page);
+        }
+        return scope;
+      }
+      const scope=await prepare(1),repo=scope.repos[0];
+      await oldWriter.captureInputs(scope);
+      const files=(standalone?['ui/home.html']:['ui/home.html','ui/src/site.js']).map(relative=>{
+        const name=repo.prefix+'/'+relative,path=join(scope.cwd,name);
+        const text=readFileSync(path,'utf8').replace(standalone?'等待付款':'red()',value);
+        writeFileSync(path,text);
+        scope.changes.push(name);
+        assert.ok(fileIssue(name,text,0,scope.repos),relative);
+        return {name,sha256:createHash('sha256').update(text).digest('hex')};
+      });
+      assert.equal((await saveWorkDraft(home,scope)).saved,false);
+      assert.equal(await checkpoint(scope,permitted,sensitive),null);
+      assert.throws(()=>checkSets(scope.repos,files,scope.cwd),/安全检查/);
+      scope.name='result.json';
+      const summary='检查订单原型交付结果';
+      writeFileSync(join(scope.cwd,scope.name),JSON.stringify({event:scope.event,task:scope.task,
+        summary,evidence:summary,outcome:'completed',files}));
+      assert.throws(()=>prove(scope,summary),/安全检查/);
+      await assert.rejects(planPush(scope,files),/安全检查/);
+      assert.ok((await oldWriter.saveWorkDraft(home,scope)).saved);
+      const target=await prepare(2);
+      const result=await restoreWorkDraft(home,target);
+      assert.equal(result.restored,false);
+      assert.match(result.summary,/安全检查/);
+      for(const {name} of files)assert.ok(!readFileSync(join(target.cwd,name),'utf8').includes(value));
+    }
+  });
+}
+
+test('组件布尔配置可恢复和只读归档，附加私有路径仍被拒绝',async()=>{
+  const {round,change,check,home}=fixture(false,32);
+  const scope=await round(1);
+  const component='pass'+'word:!0,range:!0;demo';
+  change(scope,component);
+  assert.ok((await saveWorkDraft(home,scope)).saved);
+  const next=await round(2);
+  assert.ok((await restoreWorkDraft(home,next)).restored);
+  check(next,component);
+  scope.doc=home;
+  scope.name='result.json';
+  const files=scope.changes.map(name=>({
+    name,sha256:createHash('sha256').update(readFileSync(join(scope.cwd,name))).digest('hex')
+  }));
+  const summary='保留订单页面的组件配置';
+  writeFileSync(join(scope.cwd,scope.name),JSON.stringify({event:scope.event,task:scope.task,
+    summary,evidence:summary,outcome:'completed',files}));
+  assert.ok(prove(scope,summary));
+  const {fileIssue}=await import('../steer-engine-management/development-preflight.mjs');
+  for(const {name,sha256} of files){
+    const bytes=readFileSync(join(home,scope.event,name));
+    assert.equal(createHash('sha256').update(bytes).digest('hex'),sha256);
+    assert.ok(fileIssue(name,bytes.toString()+'/Us'+'ers/demo',0,scope.repos));
+  }
+});
