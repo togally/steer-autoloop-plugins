@@ -5,6 +5,7 @@ import {chmodSync,existsSync,mkdirSync,readFileSync,realpathSync,renameSync,writ
 import {homedir} from 'node:os';
 import {dirname,isAbsolute,join,resolve} from 'node:path';
 import {execFileSync} from 'node:child_process';
+import {pathToFileURL} from 'node:url';
 
 const hubAnchor = '      const answer = await runtime.handle(request);';
 const hubHook = `      const steer = join(HOME, "plugins/steer-engine-management/worker-runtime-relay.mjs");
@@ -124,17 +125,35 @@ if (settings.worker) {
   runtime = {appHome:app};
   const mode = process.env.STEER_WORKER_RUNTIME || previous.executionMode ||
     (previous.minimaxOnly === true ? 'minimax' : 'codex');
+  if (process.platform==='win32' && mode!=='codex') throw Error('Windows Worker 当前只支持 Codex');
   if (mode === 'minimax' || mode === 'glm') {
     runtime.executionMode = mode;
     if (mode === 'minimax') runtime.minimaxOnly = true;
   } else {
+    let windowsCli;
+    if (process.platform==='win32') {
+      windowsCli=await import(pathToFileURL(join(app,'host/command.ts')).href);
+      runtime.windowsSandbox=process.env.STEER_WINDOWS_SANDBOX || previous.windowsSandbox || 'mxc';
+      if (!['mxc','elevated'].includes(runtime.windowsSandbox)) throw Error('请使用 mxc 或已配置的 elevated 沙箱');
+    }
     const codexPath = process.env.STEER_CODEX_BIN || previous.codex ||
-      execFileSync('/bin/sh',['-c','command -v codex'],{encoding:'utf8'}).trim();
+      (windowsCli ? windowsCli.findOnPath('codex',['.exe','.cmd']) || '' :
+      execFileSync('/bin/sh',['-c','command -v codex'],{encoding:'utf8'}).trim());
     if (!isAbsolute(codexPath)) throw new Error('STEER_CODEX_BIN 必须指向 Codex 的绝对路径');
     const codex = realpathSync(codexPath);
     const codexHome = resolve(process.env.STEER_CODEX_HOME || previous.codexHome || process.env.CODEX_HOME || join(homedir(),'.codex'));
-    execFileSync(codex,['--version'],{stdio:['ignore','inherit','inherit']});
-    Object.assign(runtime,{codex,codexHome});
+    let bin=codex;
+    if (windowsCli) {
+      const [program,argv]=windowsCli.commandLine([codex]);
+      if (argv.length) {
+        if (argv.length!==1 || !/\.[cm]?js$/i.test(argv[0])) throw Error('请指定原生 codex.exe 或 npm 的 codex.cmd');
+        runtime.codexScript=realpathSync(argv[0]);
+        bin=process.execPath;
+      } else if (!/\.exe$/i.test(program)) throw Error('未找到原生 Codex CLI');
+      else bin=realpathSync(program);
+    }
+    execFileSync(bin,[...(runtime.codexScript?[runtime.codexScript]:[]),'--version'],{stdio:['ignore','inherit','inherit']});
+    Object.assign(runtime,{codex:runtime.codexScript ? codex : bin,codexHome});
     if (existsSync(adapter) && readFileSync(adapter,'utf8') !== adapterSource) {
       const installed = readFileSync(adapter,'utf8');
       if (!installed.startsWith('// Installed as plugins/codex/agent.ts.')) {
@@ -179,7 +198,7 @@ if (settings.worker) {
 }
 if (!settings.hub && !settings.worker) throw new Error('Autoloop 实例没有引擎或 Worker');
 
-for (const name of ['worker-launch.cjs','codex-update.mjs','github-account.mjs','worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','minimax-cli.mjs','glm-cli.mjs','glm-provider.mjs','model-provider.mjs','directory-operations.mjs','workers.mjs',
+for (const name of ['worker-launch.cjs','windows-worker.mjs','codex-update.mjs','github-account.mjs','worker-runtime-relay.mjs','worker-runtime.mjs','run-worker-codex.mjs','minimax-cli.mjs','glm-cli.mjs','glm-provider.mjs','model-provider.mjs','directory-operations.mjs','workers.mjs',
   'worker-mqtt-bridge.mjs','worker-mqtt-transport.mjs','worker-preparation.mjs']) {
   const source = join(import.meta.dirname,name);
   const dest = join(home,'plugins','steer-engine-management',name);
@@ -193,7 +212,7 @@ for (const {file,full,original,content} of changes) {
 }
 if (runtime) {
   const initialRoot = join(homedir(),'steer-work');
-  if (!existsSync(localFile) && !existsSync(initialRoot)) mkdirSync(initialRoot,{mode:0o700});
+  if (process.platform!=='win32' && !existsSync(localFile) && !existsSync(initialRoot)) mkdirSync(initialRoot,{mode:0o700});
   if (process.platform === 'linux') {
     write(join(home,'steer-node/runtime-bin/bwrap'),readFileSync(join(import.meta.dirname,'worker-bwrap.sh')),0o700);
   }

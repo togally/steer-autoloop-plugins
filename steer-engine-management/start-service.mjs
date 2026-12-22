@@ -9,6 +9,11 @@ import {pathToFileURL} from 'node:url';
 export async function startService(home) {
   const app = realpathSync(join(home,'app'));
   const native = await import(pathToFileURL(join(app,'host/service.ts')).href);
+  if (process.platform === 'win32') {
+    if (realpathSync(process.env.AGENT_AUTOLOOP_HOME || join(homedir(),'.agent-autoloop'))!==home)
+      throw new Error('启动目录与当前实例不一致');
+    return native.installService();
+  }
   const label = home === join(homedir(),'.agent-autoloop') ? 'agent-autoloop'
     : 'agent-autoloop-' + createHash('sha256').update(home).digest('hex').slice(0,8);
   const linux = process.platform === 'linux';

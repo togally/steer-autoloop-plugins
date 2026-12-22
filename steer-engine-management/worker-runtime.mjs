@@ -1,3 +1,4 @@
+import {windowsEnvironment,windowsPath,plainDirectory,verifyWindowsIsolation} from './windows-worker.mjs';
 import {githubAccount} from './github-account.mjs';
 // Worker 从现有引擎地址实时取配置。配置失联时没有本地回退值。
 import { execFileSync } from 'node:child_process';
@@ -13,12 +14,15 @@ const RULE_ROOT = DEFAULT_ROOT + '/.steer-worker-root';
 const APP_CONFIG = 'steer-node/worker-runtime.json';
 const PROFILE = 'steer-job';
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const windows = process.platform === 'win32';
 const INVALID_PATH = /[\x00-\x1f\x7f\\]/;
 const errors = {
   MISSING:'Worker 工作目录不存在',
   DENIED:'Worker 不能安全读写该目录',
   INVALID_PATH:'Worker 工作目录格式不正确或超出已确认根目录',
-  ISOLATION_UNAVAILABLE:'Codex 文件系统隔离检查失败',
+  ISOLATION_UNAVAILABLE:windows
+    ? 'Windows Codex 隔离不可用。请在已登录的桌面检查 Codex 版本、沙箱配置和工作目录权限，再重试目录确认。'
+    : 'Codex 文件系统隔离检查失败',
 };
 
 export class RuntimeError extends Error {
@@ -29,6 +33,7 @@ export class RuntimeError extends Error {
 }
 
 function validPath(value) {
+  if (windows) return windowsPath(value);
   return typeof value === 'string' && value.length > 0 && value.length <= 1024 &&
     !INVALID_PATH.test(value) && !value.split('/').some(part => part === '..' || part === '.');
 }
@@ -45,7 +50,7 @@ function absolute(path, userHome) {
 
 function actualDir(path) {
   try {
-    if (realpathSync(path) !== path || !lstatSync(path).isDirectory()) throw new RuntimeError('DENIED');
+    if ((windows && !plainDirectory(path)) || realpathSync(path) !== path || !lstatSync(path).isDirectory()) throw new RuntimeError('DENIED');
     accessSync(path, constants.R_OK | constants.W_OK | constants.X_OK);
     return path;
   } catch (error) {
@@ -56,12 +61,14 @@ function actualDir(path) {
 
 export function workerRoot(value, {home, appHome, codex, codexHome, userHome = homedir()}) {
   const root = absolute(value, userHome);
+  if (windows && !includes(userHome,root)) throw new RuntimeError('DENIED');
   if (includes(root, userHome) || [home,appHome,...(codex ? [dirname(codex),codexHome] : [])].some(path =>
     includes(path,root) || includes(root,path))) throw new RuntimeError('DENIED');
   return actualDir(root);
 }
 
 export function ruleDirectory(root, requested, userHome = homedir()) {
+  if (windows && typeof requested==='string') requested=requested.replaceAll('\\','/');
   if (!validPath(requested)) throw new RuntimeError('INVALID_PATH');
   const dest = requested === RULE_ROOT ? root : requested.startsWith(RULE_ROOT + '/')
     ? resolve(root, requested.slice(RULE_ROOT.length + 1))
@@ -86,6 +93,7 @@ export function permissionArg(cwd) {
 
 // 仅从节点进程读取认证，不把引擎或 Broker 凭据交给 Codex。
 export function codexEnvironment(runtime) {
+  if (windows) return windowsEnvironment(runtime);
   return {
     HOME:homedir(), CODEX_HOME:runtime.codexHome,
     PATH:[
@@ -98,6 +106,10 @@ export function codexEnvironment(runtime) {
 }
 
 export function verifyIsolation(runtime, cwd) {
+  if (windows && runtime.codex) {
+    try {return verifyWindowsIsolation(runtime,cwd,permissionArg(cwd),PROFILE);}
+    catch {throw new RuntimeError('ISOLATION_UNAVAILABLE');}
+  }
   if (!runtime.codex || !['linux','darwin'].includes(process.platform)) throw new RuntimeError('ISOLATION_UNAVAILABLE');
   let outside, inside, adjacent;
   try {
@@ -230,17 +242,17 @@ async function reportSkills(home,snapshot,root) {
   const probe=await request(home,'POST',{kind:'skillProbe'});
   if (!probe.scope || probe.revision!==snapshot.revision || probe.trace!==snapshot.confirmationTraceId) return;
   const rows=inspectSkills(root,probe.scope);
-  const inventory={revision:probe.revision,trace:probe.trace,rows,github:await githubAccount(home)};
+  const inventory={revision:probe.revision,trace:probe.trace,rows,github:windows ? null : await githubAccount(home)};
   await request(home,'POST',{kind:'skillProbe',inventory});
 }
 
 export async function watchRuntimeConfig(home, signal, log) {
   let previous;
-  let providers;
+  let providers=windows ? [] : undefined;
   let lastSkillCheck=0;
   const modelErrors = new Map();
   const {hasMiniMaxRuntime,maintainMiniMaxRuntime,verifyMiniMaxKey} = await import('./minimax-cli.mjs');
-  void maintainMiniMaxRuntime(home,signal,log);
+  if (!windows) void maintainMiniMaxRuntime(home,signal,log);
   while (!signal.aborted) {
     try {
       const runtime = launchSettings(home);

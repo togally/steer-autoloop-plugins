@@ -32,7 +32,7 @@ function version(bin) {
     {cwd:'/',env:env(),timeout:4000,encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim())?.[1];}catch{}
 }
 export function selectedCodex(runtime) {
-  if (!runtime.codex) return runtime;
+  if (!runtime.codex || process.platform==='win32') return runtime;
   const saved=read(runtime.home);
   if(saved.base!==runtime.codex || !semver.test(saved.version)) return runtime;
   const binary=saved.app ? app : cli(join(tools(runtime.home),saved.version));
@@ -60,7 +60,7 @@ async function fromRegistry(home,current) {
   return cli(target);
 }
 export async function maintainCodex(runtime,root,verify,log,force=false,fetchCli=fromRegistry){
-  if(!runtime.codex) return false;
+  if(!runtime.codex || process.platform==='win32') return false;
   const {home}=runtime, previous=read(home),now=Date.now();
   if(previous.base===runtime.codex && now-previous.checked<(force?60000:86400000)) return false;
   const lock=statePath(home)+'.lock';
