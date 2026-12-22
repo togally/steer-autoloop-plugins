@@ -300,3 +300,42 @@ for(const state of ['隐藏','移除','持续遮挡']){
     else assert.ok(result.ok,result.summary);
   });
 }
+
+for(const [declared,actual] of [['old','new'],['new','old']]){
+  for(const changed of ['Path','output']){
+    test('间接改写 '+changed+' 时禁止锁定 '+declared+'.html',()=>{
+      const repo={prefix:'docs/a/b',kind:'docs'};
+      const data={'ui/a.js':'run()','old.html':'run()','new.html':'run()',
+        'ui/compose.py':[
+          'from pathlib import Path','File=Path',
+          changed==='Path'?`globals().update(Path=lambda p: File("../${actual}.html" if p.endswith(".html") else p))`:'',
+          `output=Path("../${declared}.html")`,
+          changed==='output'?`globals().update(output=Path("../${actual}.html"))`:'',
+          "output.write_text(Path('a.js').read_text())"
+        ].join('\n')};
+      assert.throws(()=>checks.prototypeGuide(repo,Object.keys(data),n=>data[n]),/无法唯一确认历史入口/);
+      assert.equal(repo.prototypeSet,undefined);
+    });
+  }
+}
+
+test('同内容双页只接受静态写入目标，拒绝经别名和辅助函数改写',()=>{
+  const data={'ui/a.js':'run()','old.html':'run()','new.html':'run()'};
+  for(const extra of ['', 'scope=globals\nscope()["output"]=Path("../new.html")',
+    'def redirect():\n    globals().update(output=Path("../new.html"))\nredirect()']){
+    const repo={prefix:'docs/a/b',kind:'docs'};
+    data['ui/compose.py']=['from pathlib import Path','output=Path("../old.html")',extra,
+      "output.write_text(Path('a.js').read_text())"].join('\n');
+    const guide=()=>checks.prototypeGuide(repo,Object.keys(data),n=>data[n]);
+    if(extra){
+      assert.throws(guide,/无法唯一确认历史入口/);
+      assert.equal(repo.prototypeSet,undefined);
+    }else{
+      guide();
+      assert.equal(repo.prototypeSet.entry,'old.html');
+      const issues=page=>checks.manifestIssues([page,'ui/a.js'].map(n=>({name:repo.prefix+'/'+n})),'',[repo],false);
+      assert.deepEqual(issues('old.html'),[]);
+      assert.ok(issues('new.html').length);
+    }
+  }
+});

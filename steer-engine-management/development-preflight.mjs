@@ -868,6 +868,41 @@ def path(node):
             and len(node.args) == 1 and not node.keywords):
         return literal(node.args[0])
     return ''
+# 只接受静态路径和文本拼装。限制整个脚本的调用来源，避免经别名或辅助函数改写模块字典。
+def static_build(origin):
+    helpers = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+    direct = {'Path', 'len', 'ValueError', 'str', 'print'} | helpers
+    protected = direct | {'__file__', 'os'}
+    statements = (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.Expr, ast.If, ast.For,
+                  ast.Assert, ast.Raise, ast.Global, ast.FunctionDef, ast.Return, ast.Pass)
+    methods = {'read_text', 'write_text', 'replace', 'count', 'index', 'startswith', 'endswith',
+               'strip', 'join', 'split', 'resolve', 'parent'}
+    directory = ast.parse('os.chdir(Path(__file__).resolve().parent)').body[0].value
+    for n in nodes:
+        if isinstance(n, ast.ImportFrom):
+            if n is not origin or len(n.names) != 1:
+                return False
+        if isinstance(n, ast.Import) and any(a.name != 'os' or a.asname for a in n.names):
+            return False
+        if isinstance(n, ast.stmt) and not isinstance(n, statements):
+            return False
+        if isinstance(n, ast.FunctionDef) and (n not in tree.body or n.decorator_list):
+            return False
+        if isinstance(n, (ast.Attribute, ast.Subscript)) and not isinstance(n.ctx, ast.Load):
+            return False
+        if isinstance(n, ast.Attribute) and n.attr not in methods:
+            if n.attr != 'chdir' or not any(isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+                    and stmt.value.func is n and ast.dump(stmt.value) == ast.dump(directory) for stmt in tree.body):
+                return False
+        if isinstance(n, ast.Call) and not isinstance(n.func, ast.Attribute):
+            if not isinstance(n.func, ast.Name) or n.func.id not in direct:
+                return False
+        # 禁止把可调用对象作为数据传递，再借受信任的名称调用。
+        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load) and n.id in protected:
+            return False
+        if isinstance(n, ast.arg) and n.arg in protected:
+            return False
+    return True
 def inspect():
     reads = calls('read_text')
     writes = calls('write_text')
@@ -891,6 +926,8 @@ def inspect():
     if len(imports) != 1 or name == 'Path':
         return False
     origin, constructor = imports[0]
+    if not static_build(origin):
+        return False
     if any(isinstance(n, ast.Name) and n.id == 'Path' and
            (not isinstance(n.ctx, ast.Load) or n.lineno <= origin.lineno) for n in nodes):
         return False
