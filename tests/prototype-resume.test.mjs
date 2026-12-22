@@ -1,8 +1,8 @@
-import {test} from 'node:test';
+import {afterEach,test} from 'node:test';
 import assert from 'node:assert/strict';
 import {registerHooks} from 'node:module';
 import {createHash,randomUUID} from 'node:crypto';
-import {mkdirSync,mkdtempSync,readFileSync,realpathSync,writeFileSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,rmSync,readFileSync,realpathSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {prototypeSet,verifySet} from '../steer-engine-management/development-preflight.mjs';
@@ -30,8 +30,18 @@ const {unpack}=await import('../steer-engine-management/development-bundle.mjs')
 const {permitted,sensitive}=await import('../steer-engine-management/development-preflight.mjs');
 hooks.deregister();
 
+// 只回收本用例由 mkdtemp 创建的独占目录，包括断言失败的情况。
+const homes=new Set();
+afterEach(()=>{
+  for(const home of homes){
+    rmSync(home,{recursive:true,force:true});
+    homes.delete(home);
+  }
+});
+
 function fixture(extra=false,size=2**21){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'set-')));
+  homes.add(home);
   const task=randomUUID(),projectId=randomUUID(),repo={kind:'docs',path:'org/demo',branch:'develop'};
   const prefix='docs/'+repo.path,entry='ui/home.html',script='ui/src/site.js',css='ui/src/site.css';
   const build='ui/src/build-page.py';

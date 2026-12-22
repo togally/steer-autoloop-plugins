@@ -649,3 +649,54 @@ test('旧记录只有首尾摘要时只接受原稿',()=>{
   checks.verifySet(set,()=>orderPage);
   assert.throws(()=>checks.verifySet(set,()=>orderPage.replace('等待付款','已付款')),/历史入口/);
 });
+
+for(const [title,action,before,after] of [
+  ['订单办理','刷新','待确认','已通过'],
+  ['苗圃灌溉','启动','缺水','供水正常'],
+  ['Telescope scheduling','Refresh','Queued','In progress']
+]){
+  test('冻结业务标题和操作可核对单个正文变化 '+title,()=>{
+    const html='<nav>Home</nav><main><h1>'+title+'</h1><p>'+before+'</p><button>'+action+'</button></main>';
+    const set=singlePage(html).prototypeSet;
+    const edited=html.replace(before,after);
+    checks.verifySet(set,()=>edited);
+    for(const changed of [edited.replace(title,'Other'),edited.replace(action,'Other')]){
+      assert.throws(()=>checks.verifySet(set,()=>changed),/历史入口.*设计评审/);
+    }
+  });
+}
+
+test('不同区域不能借用上一节的标题和控件，保留具体差异',()=>{
+  const html='<nav>Home</nav><main><section><h1>Telescope scheduling</h1><button>Refresh</button></section>'+
+    '<section><p>Weather</p></section></main>';
+  assert.throws(()=>checks.verifySet(singlePage(html).prototypeSet,()=>html.replace('Weather','Store')),/历史入口.*设计评审/);
+});
+
+test('原稿明确标明的输出值可以变化，控件身份仍须保留',()=>{
+  const html='<nav>Home</nav><main><h1>Lab</h1><output for="run">Busy</output><button id="run">Run</button></main>';
+  const set=singlePage(html).prototypeSet;
+  checks.verifySet(set,()=>html.replace('Busy','Idle'));
+  assert.throws(()=>checks.verifySet(set,()=>html.replace('Run','Stop')),/控件.*设计评审/);
+});
+
+test('英文通用标题和刷新按钮不能掩盖整段业务替换',()=>{
+  const html='<nav>Home</nav><main><h1>Overview</h1><p>Manage orders</p><button>Refresh</button></main>';
+  const set=singlePage(html).prototypeSet;
+  for(const next of ['Manage weather','Weather forecast']){
+    assert.throws(()=>checks.verifySet(set,()=>html.replace('Manage orders',next)),/第 1 处 main\/p.*设计评审/);
+  }
+});
+
+test('同一主区的其他标题下不能借用刷新按钮',()=>{
+  const html='<nav>Home</nav><main><h1>Sensor calibration</h1><p>Busy</p><h2>Log</h2><button>Refresh</button></main>';
+  assert.throws(()=>checks.verifySet(singlePage(html).prototypeSet,()=>html.replace('Busy','Idle')),/控件.*设计评审/);
+});
+
+test('多词英文标题下的自由段落不能整体替换，原稿输出字段可以更新',()=>{
+  const page='<nav>Home</nav><main><h1>System Overview</h1><p>Order processing</p><button>Refresh</button></main>';
+  const set=singlePage(page).prototypeSet;
+  assert.throws(()=>checks.verifySet(set,()=>page.replace('Order processing','Weather forecast')),/main\/p.*设计评审/);
+  const output=page.replace('<p>','<output>').replace('</p>','</output>');
+  checks.verifySet(singlePage(output).prototypeSet,()=>output.replace('Order processing','Order completed'));
+  assert.throws(()=>checks.verifySet(set,()=>output),/历史入口.*设计评审/);
+});

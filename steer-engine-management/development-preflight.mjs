@@ -1166,14 +1166,17 @@ function templateHash(set,read){
   return digest(JSON.stringify(shell));
 }
 
-// 仅将已知的状态后缀视为可改字段。其前的业务文字和两侧空白都必须逐字保留。
-const paymentStatus = /(等待付款|待付款|已付款|等待确认)(\s*)$/u;
-
-function textField(text){
-  const status=paymentStatus.exec(text);
-  if(!status)return {full:digest(text)};
-  const context=digest(JSON.stringify([text.slice(0,status.index),status[2]]));
-  return {full:digest(text),paymentContext:context};
+// 按词切分并只保存摘要。分隔符也参与比对，避免跨标签、跨字段拼接。
+const wordBreak=new Intl.Segmenter('und',{granularity:'word'});
+const graphemeBreak=new Intl.Segmenter('und');
+function units(text){
+  if(text.length>2048)return [];
+  const words=[];
+  for(const {segment,isWordLike} of wordBreak.segment(text)){
+    if(words.length>=64)return [];
+    words.push({key:digest(segment),word:isWordLike,compound:isWordLike&&graphemeBreak.segment(segment).containing(0).segment!==segment});
+  }
+  return words;
 }
 
 // 无构建程序时只接受可静态核对的局部正文编辑。保留标签、属性、脚本、导航和操作全文。
@@ -1181,24 +1184,38 @@ function textField(text){
 function staticShell(html){
   const tags=/<(\/?)([a-z][\w:-]*)(?:[^<>"']|"[^"]*"|'[^']*')*>/iy;
   const stack=[],fields=[],hash=createHash('sha256');
-  let anchored=false,navigation=false,action=false,main=false,cursor=0,locked=0;
+  const identities={};
+  const areas=[{id:0}];
+  let nextArea=0,navigation=false,action=false,main=false,cursor=0,locked=0;
   while(cursor<html.length){
     const start=html.indexOf('<',cursor);
     if(start<0)break;
     const text=html.slice(cursor,start);
     if(stack.includes('nav')&&text.trim())navigation=true;
-    const editable=!locked&&stack.includes('main')&&['p','span','td','li','small'].includes(stack.at(-1))&&
-      !stack.some(t=>['nav','a','button','label','header','footer','h1','h2','h3','summary'].includes(t));
+    const area=areas.at(-1);
+    const editable=!locked&&stack.includes('main')&&['p','span','td','li','small','output'].includes(stack.at(-1))&&
+      !stack.some(t=>['nav','a','button','label','header','footer','h1','h2','h3','h4','h5','h6','summary','select'].includes(t));
     // 固定首个标题或正文，其余可编辑段按出现顺序逐段核对。
     const heading=stack.includes('main')&&/^h[1-6]$/.test(stack.at(-1))&&
       !stack.some(t=>['nav','a','button','footer'].includes(t));
-    if(anchored&&editable&&text.trim()){
+    if(stack.includes('main')&&!stack.includes('nav')&&stack.some(t=>['button','a'].includes(t))&&text.trim())area.control=true;
+    const group=stack.includes('nav')?'导航':heading?'标题':stack.some(t=>['button','a','label','select'].includes(t))?'控件':'';
+    if(group&&text.trim())identities[group]=digest((identities[group]||'')+text);
+    if(heading&&text.trim()){
+      const terms=units(text).filter(t=>t.compound);
+      area.region = new Set(terms.map(t=>t.key)).size>=2;
+    }
+    if(area.anchored&&editable&&text.trim()){
       // 限制随任务保存的摘要数量，超出范围仅允许原稿。
       if(fields.length>=256)return;
-      fields.push(textField(text));
+      // 只从原稿划定可改范围。普通段落包含独立词组或标点时保留原文供评审对照。
+      const terms=units(text.trim());
+      const output=stack.at(-1)==='output';
+      const value=output||(area.region&&terms.every(term=>term.word));
+      fields.push({full:digest(text),path:stack.join('/'),terms,area,value});
       hash.update('\0');
     }else hash.update(text);
-    if((heading||editable)&&/[\p{L}\p{N}]/u.test(text))anchored=true;
+    if((heading||editable)&&/[\p{L}\p{N}]/u.test(text))area.anchored=true;
     if(html.startsWith('<!--',start)){
       const end=html.indexOf('-->',start+4);
       if(end<0)return;
@@ -1212,6 +1229,7 @@ function staticShell(html){
       const tag=match[2].toLowerCase();
       cursor=tags.lastIndex;
       if(match[1]){
+        if(['section','article','aside'].includes(tag))areas.pop();
         if(locked===stack.length)locked=0;
         if(stack.pop()!==tag)return;
       }else if(['script','style','title','textarea'].includes(tag)){
@@ -1226,6 +1244,11 @@ function staticShell(html){
         }
         if(stack.includes('main')&&!stack.includes('nav')&&['button','a','input','select'].includes(tag))action=true;
         if(!/^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/.test(tag)){
+          if(['section','article','aside'].includes(tag))areas.push({id:++nextArea});
+          // 同级标题开始新的内容范围，不能借用其他标题下的操作。
+          if(/^h[1-6]$/.test(tag)&&stack.includes('main')&&!stack.includes('nav')){
+            areas[areas.length-1]={id:++nextArea};
+          }
           stack.push(tag);
           if(!locked&&/\s(?:role|tabindex|on\w+|contenteditable|data-[-\w]+)\b/i.test(match[0]))locked=stack.length;
         }
@@ -1233,32 +1256,52 @@ function staticShell(html){
     }
     hash.update(html.slice(start,cursor));
   }
-  if(!stack.length&&anchored&&navigation&&main&&action&&!html.includes('\0')){
-    return {structure:hash.update(html.slice(cursor)).digest('hex'),fields};
+  if(!stack.length&&fields.length&&navigation&&main&&action&&!html.includes('\0')){
+    return {version:2,identities,structure:hash.update(html.slice(cursor)).digest('hex'),fields};
   }
 }
 
-// 新旧两段都须识别出状态，且冻结的业务上下文一致。旧版首尾摘要不能授权修改。
-function localTextEdit(base,current){
-  if(!base?.structure||base.structure!==current?.structure||!Array.isArray(base.fields)||
-    base.fields.length!==current.fields.length)return false;
-  let changed=false;
+// 冻结结构包括标题、导航、控件的属性与文字。修改只能落在同一处正文。
+function textDifference(base,current){
+  if(base?.version!==2||!Array.isArray(base.fields))return '冻结原稿缺少正文位置和控件依据';
+  if(!current)return '改稿无法定位完整导航、正文和操作';
+  for(const part of ['导航','标题','控件']){
+    if(base.identities?.[part]!==current.identities[part])return part+'文字与冻结原稿不同';
+  }
+  if(base.structure!==current.structure||base.fields.length!==current.fields.length)
+    return '固定结构或不可编辑内容变化，冻结可改位置为 '+base.fields.map(f=>f.path).slice(0,4).join('、');
+  const changes=[];
   for(const [i,field] of current.fields.entries()){
     const prior=base.fields[i];
-    if(!prior?.full)return false;
-    if(prior.full===field.full)continue;
-    if(changed||!prior.paymentContext||field.paymentContext!==prior.paymentContext)return false;
-    changed=true;
+    if(!prior?.full||prior.path!==field.path)return '第 '+(i+1)+' 处正文缺少冻结位置';
+    if(prior.full!==field.full)changes.push(i);
   }
-  return changed;
+  if(changes.length!==1)return '正文变化位置为 '+changes.map(i=>i+1).join('、')+'，仅允许一处';
+  const index=changes[0],prior=base.fields[index],field=current.fields[index];
+  const location='第 '+(index+1)+' 处 '+prior.path;
+  if(!prior.area?.control||!field.area?.control||prior.area.id!==field.area.id)return location+' 缺少可核对的控件名称';
+  if(!prior.terms?.length||!field.terms.some(t=>t.word))return location+' 超出可比对范围';
+  if(prior.value)return '';
+  const a=prior.terms,b=field.terms;
+  // 没有可独立识别的区域时，空格分开的自由文本不能凭一个相同的单词放行。
+  if(a.length===b.length&&a.every(t=>t.word)&&b.every(t=>t.word)){
+    // 无独立业务标题时保留正文中的复合词，禁止用新的复合词替换主题。
+    const changed=a.flatMap((part,i)=>part.key===b[i].key?[]:[i]);
+    const i=changed[0];
+    if(changed.length===1&&a[i].word&&b[i].word&&
+       a.some((part,j)=>part.compound&&part.key===b[j].key)&&
+       (!b[i].compound||i===a.length-1))return '';
+  }
+  return location+' 无法确认保留了原业务内容';
 }
 
 export function verifySet(set,read){
   if(!set.build){
     const html=read(set.entry);
     if(fileIssue('docs/'+set.entry,html,0,[{prefix:'docs',prototypeSet:set}]))throw Error('入口安全检查失败');
-    if(digest(html)!==set.pins[set.entry]&&!localTextEdit(set.shell,staticShell(html))){
-      throw Error('无法确认历史入口的导航、外壳、操作和正文局部修改依据 '+set.entry);
+    if(digest(html)!==set.pins[set.entry]){
+      const issue=textDifference(set.shell,staticShell(html));
+      if(issue)throw Error('历史入口 '+set.entry+' '+issue+'，请设计评审对照冻结原稿复核');
     }
   }
   if(set.build&&digest(read(set.build))!==set.pins[set.build])throw Error('构建基线变化 '+set.build);
