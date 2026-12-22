@@ -584,3 +584,36 @@ for(const tag of ['p','span','li','td','small']){
     assert.throws(()=>checks.verifySet(set,()=>page.replace('订单列表','天气预报').replace('等待付款','晴')),/历史入口/);
   });
 }
+
+for(const prefix of ['<h1>首页</h1>','<h1>概览</h1>','<span>今日</span>']){
+  for(const tag of ['p','span','li','td','small']){
+    for(const channel of ['入口','清单']){
+      test('通用前缀不能代替订单正文 '+prefix+' '+tag+' '+channel,()=>{
+        const row=text=>'<'+tag+'>'+text+'</'+tag+'>';
+        const content=row('订单列表')+row('等待付款');
+        const body=tag==='td'?'<table><tr>'+content+'</tr></table>':tag==='li'?'<ul>'+content+'</ul>':content;
+        const page='<nav>首页</nav><main>'+prefix+body+'<button onclick="location.reload()">刷新</button></main>';
+        const repo=singlePage(page),name=repo.prefix+'/'+repo.prototypeSet.entry;
+        const cwd=realpathSync(mkdtempSync(join(tmpdir(),'single-page-')));
+        mkdirSync(join(cwd,repo.prefix,'ui'),{recursive:true});
+        function submit(html){
+          if(channel==='入口')return checks.verifySet(repo.prototypeSet,()=>html);
+          writeFileSync(join(cwd,name),html);
+          const sha256=createHash('sha256').update(html).digest('hex');
+          checks.checkSets([repo],[{name,sha256}],cwd);
+        }
+        submit(page);
+        submit(page.replace('等待付款','已付款'));
+        assert.throws(()=>submit(page.replace('订单列表','天气预报').replace('等待付款','晴')),/历史入口/);
+      });
+    }
+  }
+}
+
+test('只有通用标题时单段正文也需保留可比对的文字',()=>{
+  const page='<nav>首页</nav><main><h1>概览</h1><p>等待付款</p><button>刷新</button></main>';
+  const set=singlePage(page).prototypeSet;
+  assert.throws(()=>checks.verifySet(set,()=>page.replace('等待付款','天气预报')),/历史入口/);
+  checks.verifySet(set,()=>page.replace('等待付款','已付款'));
+  checks.verifySet(set,()=>page.replace('等待付款','等待确认'));
+});

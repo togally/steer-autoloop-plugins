@@ -1170,7 +1170,7 @@ function templateHash(set,read){
 // 仅保存摘要，旧记录缺少证据或结构超出支持范围时仍可原样交回。
 function staticShell(html){
   const tags=/<(\/?)([a-z][\w:-]*)(?:[^<>"']|"[^"]*"|'[^']*')*>/iy;
-  const stack=[],hash=createHash('sha256');
+  const stack=[],fields=[],hash=createHash('sha256');
   let anchored=false,navigation=false,action=false,main=false,cursor=0,locked=0;
   while(cursor<html.length){
     const start=html.indexOf('<',cursor);
@@ -1179,10 +1179,18 @@ function staticShell(html){
     if(stack.includes('nav')&&text.trim())navigation=true;
     const editable=!locked&&stack.includes('main')&&['p','span','td','li','small'].includes(stack.at(-1))&&
       !stack.some(t=>['nav','a','button','label','header','footer','h1','h2','h3','summary'].includes(t));
-    // 主区首个标题或正文作为固定依据，通用导航与按钮不能单独证明业务延续。
+    // 固定首个标题或正文，其余可编辑段按出现顺序逐段核对。
     const heading=stack.includes('main')&&/^h[1-6]$/.test(stack.at(-1))&&
       !stack.some(t=>['nav','a','button','footer'].includes(t));
-    hash.update(anchored&&editable&&text.trim()?'\0':text);
+    if(anchored&&editable&&text.trim()){
+      // 限制随任务保存的摘要数量，超出范围仅允许原稿。
+      if(fields.length>=256)return;
+      const value=text.trim();
+      const first=value.match(/^[\p{L}\p{N}]{2}/u)?.[0];
+      const last=value.match(/[\p{L}\p{N}]{2}$/u)?.[0];
+      fields.push({full:digest(text),first:first&&digest(first),last:last&&digest(last)});
+      hash.update('\0');
+    }else hash.update(text);
     if((heading||editable)&&/[\p{L}\p{N}]/u.test(text))anchored=true;
     if(html.startsWith('<!--',start)){
       const end=html.indexOf('-->',start+4);
@@ -1218,19 +1226,36 @@ function staticShell(html){
     }
     hash.update(html.slice(start,cursor));
   }
-  if(!stack.length&&anchored&&navigation&&main&&action&&!html.includes('\0'))return hash.update(html.slice(cursor)).digest('hex');
+  if(!stack.length&&anchored&&navigation&&main&&action&&!html.includes('\0')){
+    return {structure:hash.update(html.slice(cursor)).digest('hex'),fields};
+  }
+}
+
+// 仅接受一处局部修改，且该段开头或结尾须保留至少两个连续文字或数字。
+function localTextEdit(base,current){
+  if(!base?.structure||base.structure!==current?.structure||!Array.isArray(base.fields)||
+    base.fields.length!==current.fields.length)return false;
+  let changed=false;
+  for(const [i,field] of current.fields.entries()){
+    const prior=base.fields[i];
+    if(prior.full===field.full)continue;
+    if(changed||!(field.first&&field.first===prior.first||field.last&&field.last===prior.last))return false;
+    changed=true;
+  }
+  return changed;
 }
 
 export function verifySet(set,read){
   if(!set.build){
     const html=read(set.entry);
-    if(digest(html)!==set.pins[set.entry]&&(!set.shell||staticShell(html)!==set.shell)){
-      throw Error('无法确认历史入口的导航、外壳和操作延续 '+set.entry);
+    if(fileIssue('docs/'+set.entry,html,0,[{prefix:'docs',prototypeSet:set}]))throw Error('入口安全检查失败');
+    if(digest(html)!==set.pins[set.entry]&&!localTextEdit(set.shell,staticShell(html))){
+      throw Error('无法确认历史入口的导航、外壳、操作和正文局部修改依据 '+set.entry);
     }
   }
   if(set.build&&digest(read(set.build))!==set.pins[set.build])throw Error('构建基线变化 '+set.build);
   if(set.build&&templateHash(set,read)!==set.shell)throw Error('入口外壳变化 '+set.entry);
-  if(fileIssue('docs/'+set.entry,read(set.entry),0,[{prefix:'docs',prototypeSet:set}]))throw Error('入口安全检查失败');
+  if(set.build&&fileIssue('docs/'+set.entry,read(set.entry),0,[{prefix:'docs',prototypeSet:set}]))throw Error('入口安全检查失败');
   for(const n of set.assets)if(fileIssue("docs/"+n,read(n),0,[{prefix:"docs",prototypeSet:set}]))throw Error('资源安全检查失败 '+n);
 }
 
