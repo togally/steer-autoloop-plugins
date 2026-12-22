@@ -1185,7 +1185,7 @@ function staticShell(html){
   const stack=[],fields=[],hash=createHash('sha256');
   const identities={};
   const areas=[{id:0}];
-  let declaration,controlId,nextArea=0,navigation=false,action=false,main=false,cursor=0,locked=0;
+  let declaration,activeControl,nextArea=0,navigation=false,action=false,main=false,cursor=0,locked=0;
   while(cursor<html.length){
     const start=html.indexOf('<',cursor);
     if(start<0)break;
@@ -1197,10 +1197,7 @@ function staticShell(html){
     // 固定首个标题或正文，其余可编辑段按出现顺序逐段核对。
     const heading=stack.includes('main')&&/^h[1-6]$/.test(stack.at(-1))&&
       !stack.some(t=>['nav','a','button','footer'].includes(t));
-    if(stack.includes('main')&&!stack.includes('nav')&&['button','a'].includes(stack.at(-1))&&text.trim()){
-      area.controls=(area.controls||0)+1;
-      area.controlId=controlId;
-    }
+    if(activeControl&&text.trim())activeControl.area.named=true;
     const group=stack.includes('nav')?'导航':heading?'标题':stack.some(t=>['button','a','label','select'].includes(t))?'控件':'';
     if(group&&text.trim())identities[group]=digest((identities[group]||'')+text);
     if(area.anchored&&editable&&text.trim()){
@@ -1212,7 +1209,6 @@ function staticShell(html){
     }else hash.update(text);
     if((heading||editable)&&/[\p{L}\p{N}]/u.test(text))area.anchored=true;
     declaration=undefined;
-    controlId=undefined;
     if(html.startsWith('<!--',start)){
       const end=html.indexOf('-->',start+4);
       if(end<0)return;
@@ -1227,6 +1223,7 @@ function staticShell(html){
       cursor=tags.lastIndex;
       if(match[1]){
         if(['section','article','aside'].includes(tag))areas.pop();
+        if(activeControl?.depth===stack.length)activeControl=undefined;
         if(locked===stack.length)locked=0;
         if(stack.pop()!==tag)return;
       }else if(['script','style','title','textarea'].includes(tag)){
@@ -1239,7 +1236,19 @@ function staticShell(html){
           if(main)return;
           main=true;
         }
-        if(stack.includes('main')&&!stack.includes('nav')&&['button','a','input','select'].includes(tag))action=true;
+        // 每个控件只在开始标签计数。文字可分段或嵌套，无名控件也会造成归属歧义。
+        if(stack.includes('main')&&!stack.includes('nav')&&['button','a','input','select'].includes(tag)){
+          action=true;
+          area.controls=(area.controls||0)+1;
+          if(tag==='button'||tag==='a'){
+            activeControl={area,depth:stack.length+1};
+            const control=/^<(?:button|a)\s+id="([\w-]+)"\s*>$/.exec(match[0]);
+            if(control)area.controlId=digest(control[1]);
+          }else if(tag==='input'){
+            // 仅明确带文字的简单输入式按钮可单独作为依据。
+            area.named=/^<input\s+type="(?:button|submit|reset)"\s+value="[^"]*[^"\s][^"]*"\s*\/?>$/i.test(match[0]);
+          }
+        }
         if(!/^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/.test(tag)){
           if(['section','article','aside'].includes(tag))areas.push({id:++nextArea});
           // 同级标题开始新的内容范围，不能借用其他标题下的操作。
@@ -1247,8 +1256,6 @@ function staticShell(html){
             areas[areas.length-1]={id:++nextArea};
           }
           stack.push(tag);
-          const control=/^<(?:button|a)\s+id="([\w-]+)"\s*>$/.exec(match[0]);
-          if(control)controlId=digest(control[1]);
           declaration=declaredValues(match[0]);
           if(!declaration&&!locked&&/\s(?:role|tabindex|on\w+|contenteditable|data-[-\w]+)\b/i.test(match[0]))locked=stack.length;
         }
@@ -1280,7 +1287,7 @@ function textDifference(base,current){
   const index=changes[0],prior=base.fields[index],field=current.fields[index];
   const location='第 '+(index+1)+' 处 '+prior.path;
   const difference=location+' 正文已变更（原稿与改稿摘要 '+prior.full.slice(0,12)+' → '+field.full.slice(0,12)+'）';
-  if(prior.area?.controls!==1||field.area?.controls!==1||prior.area.id!==field.area.id)
+  if(prior.area?.controls!==1||field.area?.controls!==1||!field.area.named||prior.area.id!==field.area.id)
     return difference+'，缺少同一区域唯一可核对的具名控件';
   if(prior.control&&prior.control!==prior.area.controlId)return difference+'，字段引用与本区控件不匹配';
   if(!Array.isArray(prior.allowed)||!prior.allowed.includes(prior.full))

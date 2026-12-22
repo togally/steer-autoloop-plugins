@@ -784,3 +784,30 @@ test('冻结许可要求输出字段指向本区具名控件',()=>{
     }
   }
 });
+
+for(const channel of ['入口','清单']){
+  const run='<button>Run</button>',stop='<button>Stop</button>';
+  const nested='<button><span>Run</span></button>';
+  const input='<input type="button" value="Stop">';
+  for(const [label,controls,unique] of [
+    ['两个直接文字按钮',run+stop,false],
+    ['第二个按钮内嵌文字',run+'<button><span>Stop</span></button>',false],
+    ['第一个按钮内嵌文字',nested+stop,false],
+    ['两个按钮交换顺序',stop+nested,false],
+    ['追加输入式按钮',run+input,false],
+    ['输入式按钮在前',input+run,false],
+    ['无文字按钮也占一个位置',run+'<button aria-label="Stop"></button>',false],
+    ['只有空按钮','<button></button>',false],
+    ['单按钮',run,true],
+    ['单输入式按钮',input,true],
+    ['单按钮内嵌文字',nested,true],
+    ['单按钮文字分段','<button>R<span>u</span>n</button>',true],
+  ]){
+    test('按控件核对字段归属 '+channel+' '+label,()=>{
+      const page=declareValues('<nav>Home</nav><main><h1>Lab</h1><p>Busy</p>'+controls+'</main>','Busy','Idle');
+      const verify=()=>checkRevision(page,page.replace('>Busy<','>Idle<'),channel);
+      if(unique)verify();
+      else assert.throws(verify,/第 1 处 main\/p.*控件.*设计评审/);
+    });
+  }
+}
