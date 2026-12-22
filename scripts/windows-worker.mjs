@@ -71,6 +71,7 @@ async function prepare(stage,home,check) {
   git('-C',app,'checkout','--quiet','--detach',upstream);
   const {privateDirectory}=await load(app,'host/files.ts');
   privateDirectory(home);
+  privateDirectory(join(home,'steer-node'));
   privateDirectory(stage);
   const {commandLine,findOnPath}=await load(app,'host/command.ts');
   const npm=findOnPath('npm',['.cmd','.exe']);
@@ -100,8 +101,10 @@ async function prepare(stage,home,check) {
   if (!check) {
     mkdirSync(join(homedir(),'steer-work'),{recursive:true});
     const root=workerRoot('~/steer-work',{...runtime,home});
-    execFileSync(...codexCommand(runtime,['login','status']),{env:windowsEnvironment(runtime),stdio:'ignore',
-      timeout:15000,windowsHide:true});
+    try {
+      execFileSync(...codexCommand(runtime,['login','status']),{env:windowsEnvironment(runtime),stdio:'ignore',
+        timeout:15000,windowsHide:true});
+    } catch {throw Error('未确认 Codex 登录。请在当前 Windows 账号下执行 codex login 后重试。');}
     verifyIsolation({...runtime,home},root);
   }
   return dest;
@@ -184,6 +187,9 @@ async function main() {
     const marker=join(home,'steer-node','windows-worker');
     if(existsSync(home) && (!lstatSync(home).isDirectory() || realpathSync.native(home)!==home ||
         (readdirSync(home).length && !existsSync(marker)))) throw Error('请核对专用的 .steer-worker 目录，拒绝接管已有文件或链接');
+    if (existsSync(marker) && (!lstatSync(marker).isFile() || readFileSync(marker,'utf8')!=='1' ||
+        !lstatSync(dirname(marker)).isDirectory() || realpathSync.native(dirname(marker))!==dirname(marker)))
+      throw Error('无法确认节点目录，请检查链接和安装标记');
     if(!existsSync(marker)) {
       if(!check && action!=='setup') throw Error('请先安装 Worker');
       mkdirSync(dirname(marker),{recursive:true});

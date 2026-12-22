@@ -73,6 +73,7 @@ async function selectEngine(engines, provided) {
   const {createInterface} = await import('node:readline/promises');
   let terminal = process.stdin;
   if (!process.stdin.isTTY) {
+    if (process.platform==='win32') throw Error('请在交互式 PowerShell 中选择引擎，或使用 -Engine 指定引擎');
     const {ReadStream} = await import('node:tty');
     try {terminal = new ReadStream(openSync('/dev/tty','r'));}
     catch {throw new Error('在终端选择一台引擎，或使用 --engine 指定引擎');}

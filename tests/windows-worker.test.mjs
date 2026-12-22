@@ -127,3 +127,24 @@ test('Windows 使用独立后台入口，长任务通过本轮文件传递',nati
   assert.equal(JSON.parse(readFileSync(json,'utf8')).prompt,prompt);
   assert.throws(()=>adapter.command({contextFile:join(home,'context.json'),prompt}));
 });
+
+test('Windows 隔离探针必须拒绝未限制的进程，失败后清理测试文件',native,async t=>{
+  const {verifyIsolation}=await import('../steer-engine-management/worker-runtime.mjs');
+  const {readdirSync}=await import('node:fs');
+  const home=temp(t),root=join(home,'work');
+  mkdirSync(root);
+  mkdirSync(join(home,'steer-node'));
+  // 仅对临时目录执行同一段读写探针。未隔离的进程能够读取 canary，探针必须失败。
+  const script=file(home,'test.cjs',[
+    "const args=process.argv.slice(process.argv.indexOf('--')+1);",
+    "const {status}=require('node:child_process').spawnSync(args[0],args.slice(1));",
+    "require('node:fs').writeFileSync('result',String(status));",
+    "process.exitCode=status;"
+  ].join('\n'));
+  assert.throws(()=>verifyIsolation({home,codex:process.execPath,codexScript:script,codexHome:home},root),
+    {code:'ISOLATION_UNAVAILABLE'});
+  assert.equal(readFileSync(join(home,'result'),'utf8'),'2');
+  assert.deepEqual(readdirSync(root),[]);
+  assert.deepEqual(readdirSync(join(home,'steer-node')),[]);
+  assert.ok(!readdirSync(home).some(n=>n.startsWith('.steer-peer-')));
+});

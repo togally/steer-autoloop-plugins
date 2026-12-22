@@ -242,13 +242,13 @@ async function reportSkills(home,snapshot,root) {
   const probe=await request(home,'POST',{kind:'skillProbe'});
   if (!probe.scope || probe.revision!==snapshot.revision || probe.trace!==snapshot.confirmationTraceId) return;
   const rows=inspectSkills(root,probe.scope);
-  const inventory={revision:probe.revision,trace:probe.trace,rows,github:await githubAccount(home)};
+  const inventory={revision:probe.revision,trace:probe.trace,rows,github:windows ? null : await githubAccount(home)};
   await request(home,'POST',{kind:'skillProbe',inventory});
 }
 
 export async function watchRuntimeConfig(home, signal, log) {
   let previous;
-  let providers;
+  let providers=windows ? [] : undefined;
   let lastSkillCheck=0;
   const modelErrors = new Map();
   const {hasMiniMaxRuntime,maintainMiniMaxRuntime,verifyMiniMaxKey} = await import('./minimax-cli.mjs');
@@ -268,7 +268,6 @@ export async function watchRuntimeConfig(home, signal, log) {
         await reportSkills(home,snapshot,root).catch(()=>log('Skill 目录核验暂不可用'));
       }
       previous = undefined;
-      if (windows) providers=[];
       if (!providers) {
         const {createGlmSynchronizer,createModelSynchronizer} = await import('./model-provider.mjs');
         const fetchConfig = payload => request(home,'POST',payload);

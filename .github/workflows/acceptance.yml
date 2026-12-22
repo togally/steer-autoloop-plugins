@@ -40,10 +40,12 @@ jobs:
         with:
           node-version: '24'
       - run: npm.cmd ci --prefix steer-engine-management --omit=dev --ignore-scripts
-      - run: node --test tests/windows-worker.test.mjs tests/worker-enroll.test.mjs tests/worker-reconnect.test.mjs tests/worker-preparation.test.mjs
+      - run: node --test tests/windows-worker.test.mjs tests/worker-enroll.test.mjs tests/worker-reconnect.test.mjs tests/worker-preparation.test.mjs tests/worker-mqtt-loopback.test.mjs
       - name: Install the real Codex CLI and check the pinned Worker without enrolling
         run: |
           npm.cmd install --prefix "$env:RUNNER_TEMP\cli" --ignore-scripts --no-fund --no-audit @openai/codex@0.179.0
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:STEER_CODEX_BIN = "$env:RUNNER_TEMP\cli\node_modules\.bin\codex.cmd"
           node scripts/windows-worker.mjs check
+      - name: Check Codex MXC isolation on supported hosts
+        run: node tests/integration/windows-sandbox.mjs "$env:RUNNER_TEMP\cli\node_modules\@openai\codex\bin\codex.js"

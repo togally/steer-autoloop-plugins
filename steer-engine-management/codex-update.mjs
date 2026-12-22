@@ -32,7 +32,7 @@ function version(bin) {
     {cwd:'/',env:env(),timeout:4000,encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim())?.[1];}catch{}
 }
 export function selectedCodex(runtime) {
-  if (!runtime.codex) return runtime;
+  if (!runtime.codex || process.platform==='win32') return runtime;
   const saved=read(runtime.home);
   if(saved.base!==runtime.codex || !semver.test(saved.version)) return runtime;
   const binary=saved.app ? app : cli(join(tools(runtime.home),saved.version));

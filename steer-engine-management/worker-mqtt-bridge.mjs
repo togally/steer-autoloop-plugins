@@ -78,6 +78,9 @@ export function withDraftNote(summary){
 }
 
 export function preparationFailure(input,error) {
+  // 受管仓库交付依赖 Unix 文件所有者校验和工具链。不能用本机的登录身份代替交付授权。
+  if (process.platform==='win32' && input?.githubDelivery)
+    return {outcome:'cancelled',summary:'此 Windows 节点仅接普通 Codex 工作，请将 GitHub 交付改派给支持该流程的节点。'};
   // 同一事件的仓库版本已冻结，重复领取无法消除冲突。交回平台核对，保留显式重试。
   if(input?.deliveryOnly){
     return {outcome:'cancelled',summary:'交付待核对，仅重试交付已停止。'+(error instanceof DeliveryError?
@@ -145,9 +148,10 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
       .filter(([scope])=>scope.task===command.payload.task).map(([,pending])=>pending));
     return handleCleanup(command);
   };
-  const chatTopics=process.platform!=='win32' && discussionTopics(connection);
+  const windows=process.platform==='win32';
+  const chatTopics=!windows && discussionTopics(connection);
   const discussion=chatTopics && {...chatTopics,handle:discussionHandler({home,signal})};
-  const rpc = requestClient(connection,topics,{signal,cleanup,discussion,log:code=>log('Worker MQTT '+code)});
+  const rpc = requestClient(connection,topics,{signal,cleanup:windows ? undefined : cleanup,discussion,log:code=>log('Worker MQTT '+code)});
   const descriptor = join(home,LOCAL_STATE);
   const incarnation = randomUUID();
   let updated = 0;
@@ -288,6 +292,7 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
         }else poll?.release();
         if(job?.development){
           try{
+            if (windows && job.development.githubDelivery) throw new DeliveryError('此 Windows 节点不支持 GitHub 交付');
             await download(rpc,job,cancel.signal);
             const {engineId,workerKey,clientId}=connection;
             const preparing=AbortSignal.any([signal,cancel.signal]);
