@@ -1,4 +1,4 @@
-import {exercise,routes,probeSkip} from './rd-interactions.mjs';
+import {exercise,routes,probeSkip,observationMs} from './rd-interactions.mjs';
 export const maxHtml=12*1024*1024;
 import {existsSync} from 'node:fs';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -349,8 +349,10 @@ export async function checkBrowser(html,{signal,playwright,path=[],staticView=fa
     if(signal?.aborted)return failure(cancelled);
     if(!opened.browser)return opened;
     const {browser}=opened;
+    // 每步新增六次采样间隔，两种宽度串行执行。
+    const observationBudget=cases?cases.reduce((sum,c)=>sum+c.steps.length,0)*sizes.length*observationMs:0;
     const stop=new Promise(resolve=>{
-      timer=setTimeout(()=>resolve(failure(timeout)),cases?65000:path.length?23000:10000);
+      timer=setTimeout(()=>resolve(failure(timeout)),cases?65000+observationBudget:path.length?23000:10000);
       abort=()=>resolve(failure(cancelled));
       signal?.addEventListener('abort',abort,{once:true});
     });

@@ -854,14 +854,20 @@ export function installPreflight({cwd,name,event,task,repos=[],input,readSet}){
 const digest=value=>createHash('sha256').update(value).digest('hex');
 export function prototypeSet(build,read){
   const body=read(build);
-  const target=body.match(/^target\s*=\s*Path\(['"]\.\.\/([^/'"]+\.html)['"]\)/m);
-  if(!target)return;
+  // 只接受唯一的静态目标。发现构建线索却无法还原时，不能退回新建流程。
+  const targets=[...body.matchAll(/^[ \t]*target\s*=\s*Path\s*\(\s*(['"])\.\.\/([^/'"\r\n]+\.html)\1\s*(?:,\s*)?\)[ \t]*(?:#.*)?$/gm)];
+  const assignments=body.match(/\btarget\s*=(?!=)/g)||[];
+  if(!targets.length&&!/\.html?\b|\btarget\s*\.\s*write_text\b/i.test(body)&&
+      !(assignments.length&&/\bread_text\s*\(/.test(body)))return;
+  if(targets.length!==1||assignments.length!==1)throw Error('无法唯一确认历史入口 '+build);
   const folder=build.split('/').slice(0,-1);
-  const entry=[...folder.slice(0,-1),target[1]].join('/');
-  const reads=[...body.matchAll(/Path\(['"]([^/'"]+\.(?:js|css))['"]\)\.read_text\(([^)]*)\)/g)];
-  if(!reads.length||reads.some(m=>!/^\s*(?:encoding\s*=\s*['"]utf-?8['"]\s*,?\s*)?$/i.test(m[2])))
+  const entry=[...folder.slice(0,-1),targets[0][2]].join('/');
+  const reads=[...body.matchAll(/\bPath\s*\(\s*(['"])([^/'"\r\n]+\.(?:js|css))\1\s*(?:,\s*)?\)\s*\.\s*read_text\s*\(([^)]*)\)/g)];
+  const sources=body.replace(/\btarget\s*\.\s*read_text\s*\(/g,'');
+  if(!reads.length||reads.length!==(sources.match(/\.\s*read_text\s*\(/g)||[]).length||
+      reads.some(m=>!/^\s*(?:encoding\s*=\s*['"]utf-?8['"]\s*,?\s*)?$/i.test(m[3])))
     throw Error('无法确认历史入口的构建资源或读取编码');
-  const assets=reads.map(m=>[...folder,m[1]].join('/'));
+  const assets=reads.map(m=>[...folder,m[2]].join('/'));
   if(![entry,build,...assets].every(permitted)||assets.length>32)throw Error('构建路径或数量异常');
   if(new Set(assets).size!==assets.length)throw Error('构建资源重复');
   const html=read(entry);

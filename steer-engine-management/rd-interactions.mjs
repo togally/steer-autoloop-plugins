@@ -201,6 +201,10 @@ export async function probeSkip(frame,page){
   return {ok:true,skip:href};
 }
 
+const sampleIntervalMs=75;
+const minimumIntervals=6;
+export const observationMs=sampleIntervalMs*minimumIntervals;
+
 export async function exercise(frame,page,steps,layout,trouble,skip){
   const counts={keys:0,tabs:0,enters:0,focus:0,assertions:0,disabled:0,clicks:0,layouts:0,simulated:false};
   const reasons={focus:'焦点没有落到指定控件，或控件被遮挡',click:'未找到唯一且可点击的目标',text:'未看到预期内容',
@@ -217,20 +221,20 @@ export async function exercise(frame,page,steps,layout,trouble,skip){
       const scrolls=await frame.evaluate(layout,modal);
       if(!Number.isInteger(scrolls)||scrolls<0||scrolls>12)
         return fail(prefix+(scrolls===-2?'整页或弹窗横向溢出。':'内容为空、被截断或无法滚动。'));
-      // 避免退场中间帧短暂露出。出现遮挡后连续三次命中才算稳定。
-      let hit=await frame.evaluate(reachable,{skip});
-      if(typeof hit==='string'){
-        let stable=0,obstruction=hit;
-        for(let retry=0;retry<10&&stable<3;retry++){
-          await page.waitForTimeout(75);
-          hit=await frame.evaluate(reachable,{skip});
-          if(hit===true)stable++;
-          else if(typeof hit==='string'){stable=0;obstruction=hit;}
-          else break;
-        }
-        if(stable<3)return fail(prefix+obstruction);
+      // 首帧可见也可能尚未开始退场。至少观察 450 毫秒，末尾须连续三次可见。
+      let stable=0,obstruction;
+      for(let sample=0;sample<=10;sample++){
+        if(sample)await page.waitForTimeout(sampleIntervalMs);
+        const hit=await frame.evaluate(reachable,{skip});
+        if(hit===true){
+          stable++;
+          if(sample>=minimumIntervals&&stable>=3)break;
+        }else if(typeof hit==='string'){
+          stable=0;
+          obstruction=hit;
+        }else return fail(prefix+'标题或控件被遮挡，或页面控件过多。');
       }
-      if(hit!==true)return fail(prefix+'标题或控件被遮挡，或页面控件过多。');
+      if(stable<3)return fail(prefix+obstruction);
       if((step.op==='Tab'||step.op==='Shift+Tab')&&!await frame.evaluate(reachable,true))
         return fail(prefix+'键盘焦点逃逸或被遮挡。');
       counts.layouts++;

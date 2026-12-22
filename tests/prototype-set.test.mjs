@@ -110,3 +110,33 @@ test('预览只有唯一候选时可以点击',async()=>{
     if(count!==1)assert.match(result.summary,new RegExp('第 1 步.*预览.*候选.*'+count));
   }
 });
+
+for(const space of ['', ' ']){
+  test('原入口声明括号内空格数 '+space.length+'，拒绝另交演示页',()=>{
+    const repo={prefix:'docs/a/b',kind:'docs'};
+    const data={'ui/build.py':"target=Path("+space+"'../home.html')\ntarget.write_text(Path('a.js').read_text(encoding='utf-8'))",
+      'ui/a.js':'run()','home.html':'run()'};
+    checks.prototypeGuide(repo,Object.keys(data),n=>data[n]);
+    assert.ok(checks.manifestIssues([{name:'docs/a/b/demo.html'}],'',[repo],false).length);
+    assert.equal(repo.prototypeSet.entry,'home.html');
+  });
+}
+test('疑似历史构建不能按空项目放行，无历史稿仍可新建',()=>{
+  const repo={prefix:'docs/a/b',kind:'docs'};
+  for(const target of ["Path('../'+name+'.html')","Path(output)","Path('../home.html')\ntarget=Path('../other.html')"]){
+    assert.throws(()=>checks.prototypeGuide(repo,['ui/build.py'],()=>'target='+target+"\ntarget.write_text(Path('a.js').read_text())"),/历史入口/);
+  }
+  checks.prototypeGuide(repo,['build.py'],()=>'print(1)');
+  assert.deepEqual(checks.manifestIssues([{name:'docs/a/b/new.html'}],'',[repo],false),[]);
+});
+for(const start of [80,300]){
+  test(start+' 毫秒起持续遮挡仍报告步骤、标题和覆盖物',async()=>{
+    let time=0;
+    const frame={locator:()=>({count:()=>0}),evaluate:fn=>fn.name==='layout'?0:
+      time<start&&(start===80||time>=100)?true:'H1[0] 被 ASIDE[0] 遮挡'};
+    const page={keyboard:{press(){}},waitForTimeout(ms){time+=ms;}};
+    const result=await exercise(frame,page,[{op:'Enter'}],function layout(){},()=>null);
+    assert.equal(result.ok,false,'停止时间 '+time);
+    assert.match(result.summary,/第 1 步.*H1.*ASIDE/);
+  });
+}
