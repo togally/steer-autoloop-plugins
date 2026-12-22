@@ -442,7 +442,15 @@ test('读取页面后向临时流写入文本不构成路径写入',()=>{
   assert.equal(repo.prototypeSet.entry,'guide/index.html');
 });
 
+const temporaryPage = [
+  'from pathlib import Path', 'import tempfile', 'ext="html"',
+  'with tempfile.NamedTemporaryFile(mode="w",dir="..",delete=False) as f:',
+  '    f.write(Path("a.js").read_text())'
+].join('\n');
+
 for(const [kind,source] of [
+  ['临时文件替换变量后缀页面',temporaryPage+'\nPath(f.name).replace("../page."+ext)'],
+  ['临时文件替换固定后缀页面',temporaryPage+'\nPath(f.name).replace("../page.html")'],
   ['调用别名','from shutil import copyfile as print\nprint(source,destination)'],
   ['字节路径','from shutil import copyfile\ncopyfile(b"a.js",b"../page.html")'],
   ['变量扩展名','from shutil import copyfile\next="js"\ncopyfile("a."+ext,"../page.html")'],

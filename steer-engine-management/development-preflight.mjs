@@ -984,26 +984,34 @@ def auxiliary_only():
             return False
         if isinstance(n, ast.arg) and n.arg in trusted:
             return False
-    temporary = any(isinstance(c.func.value, ast.Name) and c.func.value.id == 'tempfile'
-                    for c in calls('NamedTemporaryFile'))
-    snapshot_methods = {
-        'NamedTemporaryFile', 'close', 'write', 'chmod', 'replace', 'unlink', 'stat', 'is_file',
-        'is_symlink', 'rglob', 'relative_to', 'as_posix', 'is_relative_to', 'partition', 'split',
-        'splitlines', 'startswith', 'join', 'count', 'insert', 'get', 'encode', 'sha256', 'hexdigest',
-        'loads', 'dumps', 'ArgumentParser', 'add_argument', 'add_mutually_exclusive_group', 'parse_args'
-    }
-    if temporary:
-        modules = {'argparse', 'hashlib', 'json', 'pathlib', 'tempfile'}
-        if any(n.module not in modules for n in nodes if isinstance(n, ast.ImportFrom)):
-            return False
-        if any(a.name not in modules for n in nodes if isinstance(n, ast.Import) for a in n.names):
-            return False
+    # 仅允许直接在 with 绑定的临时流上写入。流外的文件操作不能由流的存在担保。
+    streams = set()
+    for block in nodes:
+        if not isinstance(block, ast.With) or len(block.items) != 1:
+            continue
+        item = block.items[0]
+        factory = item.context_expr
+        if not (isinstance(factory, ast.Call) and isinstance(factory.func, ast.Attribute)
+                and factory.func.attr == 'NamedTemporaryFile' and isinstance(factory.func.value, ast.Name)
+                and factory.func.value.id == 'tempfile' and isinstance(item.optional_vars, ast.Name)):
+            continue
+        streams.add(factory)
+        for stmt in block.body:
+            call = stmt.value if isinstance(stmt, ast.Expr) else None
+            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and call.func.attr in ('write', 'close') and isinstance(call.func.value, ast.Name)
+                    and call.func.value.id == item.optional_vars.id):
+                streams.add(call)
+            else:
+                return False
+    if not text_replacements():
+        return False
     for n in nodes:
         if not isinstance(n, ast.Call):
             continue
         if isinstance(n.func, ast.Name) and n.func.id in trusted:
             continue
-        if temporary and isinstance(n.func, ast.Attribute) and n.func.attr in snapshot_methods:
+        if n in streams or (isinstance(n.func, ast.Attribute) and n.func.attr == 'replace'):
             continue
         if isinstance(n.func, ast.Attribute) and n.func.attr in ('read_text', 'resolve', 'exists'):
             continue
@@ -1183,6 +1191,20 @@ export function prototypeRole(config){
     ['rd.plan','rd.review'].includes(role)&&config.key===52;
 }
 
+// 离线快照同步器会原子替换已构建的页面。仅认可核对过的模板，唯一参数是上级目录的页面名。
+// 摘要覆盖除目标声明外的全部源码，变更后必须重新核对写入范围。不能用它单独认定入口。
+function snapshotTarget(build,body){
+  const lines=body.split('\n');
+  const prefix='HTML = HERE.parent / "';
+  const index=lines.findIndex(line=>line.startsWith(prefix));
+  if(index<0)return;
+  const page=lines[index].slice(prefix.length,-1);
+  if(!permitted(page)||page.includes('/')||!page.endsWith('.html')||lines[index]!==prefix+page+'"')return;
+  lines[index]='';
+  if(digest(lines.join('\n'))!=='f6b06955afeed00cab81f94c943671b845f270b8636f4974f06aa1a6a108254b')return;
+  return [...build.split('/').slice(0,-2),page].join('/');
+}
+
 export function prototypeGuide(repo,names,read){
   // 只在当前冻结文件清单内解析构建关系。未找到构建时，单页仍是固定入口。
   const builds=names.filter(n=>n.endsWith('.py')&&permitted(n));
@@ -1193,10 +1215,16 @@ export function prototypeGuide(repo,names,read){
     folders.add(name.split('/').slice(0,-1).join('/'));
   }
   let selected;
+  const snapshots=[];
   for(const build of builds){
     const parts=build.split('/');
     const inScope=folders.has(parts.slice(0,-1).join('/'))||folders.has(parts.slice(0,-2).join('/'));
     const body=read(build);
+    const target=snapshotTarget(build,body);
+    if(target){
+      snapshots.push({build,target});
+      continue;
+    }
     const set=prototypeSet(build,n=>{
       if(n===build)return body;
       if(!names.includes(n))throw Error('缺少已检出的原型依赖 '+n);
@@ -1205,6 +1233,11 @@ export function prototypeGuide(repo,names,read){
     if(!set)continue;
     if(selected)throw Error('多个原型入口，请核对目标端和版本');
     selected=set;
+  }
+  for(const {build,target} of snapshots){
+    if(!selected||selected.entry!==target||!build.includes('/')){
+      throw Error('无法唯一确认历史入口，构建读写范围不明 '+build);
+    }
   }
   if(!selected){
     const pages=names.filter(n=>/\.html?$/i.test(n));
