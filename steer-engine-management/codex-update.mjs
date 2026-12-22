@@ -60,7 +60,7 @@ async function fromRegistry(home,current) {
   return cli(target);
 }
 export async function maintainCodex(runtime,root,verify,log,force=false,fetchCli=fromRegistry){
-  if(!runtime.codex) return false;
+  if(!runtime.codex || process.platform==='win32') return false;
   const {home}=runtime, previous=read(home),now=Date.now();
   if(previous.base===runtime.codex && now-previous.checked<(force?60000:86400000)) return false;
   const lock=statePath(home)+'.lock';

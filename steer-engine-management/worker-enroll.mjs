@@ -89,7 +89,7 @@ async function selectEngine(engines, provided) {
   }
 }
 
-async function waitForWorker(home, mqtt, seconds, since = 0) {
+export async function waitForWorker(home, mqtt, seconds, since = 0) {
   const path = join(home,'steer-node','worker-mqtt-loopback.json');
   const deadline = Date.now() + 1000 * seconds;
   do {

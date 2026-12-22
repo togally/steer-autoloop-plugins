@@ -1,5 +1,6 @@
+import {codexCommand,windowsSandboxArgs} from './windows-worker.mjs';
 import {spawn} from 'node:child_process';
-import {lstatSync,readFileSync,realpathSync} from 'node:fs';
+import {lstatSync,readFileSync,realpathSync,unlinkSync} from 'node:fs';
 import {dirname,join,sep} from 'node:path';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
@@ -71,7 +72,8 @@ async function execute(runtime,turn,prompt,canRetry) {
   const env=codexEnvironment(runtime);
   const args=codexArgs(turn,cwd,env);
   console.error('Steer Worker 使用已确认配置修订 '+revision+'，工作目录 '+cwd);
-  const child=spawn(runtime.codex,args,{cwd,env,stdio:['pipe','pipe','inherit']});
+  if (process.platform==='win32') args.unshift(...windowsSandboxArgs(runtime));
+  const child=spawn(...codexCommand(runtime,args),{cwd,env,windowsHide:true,stdio:['pipe','pipe','inherit']});
   const closed=once(child,'close');
   child.stdin.on('error',()=>{});
   child.stdin.end(prompt);
@@ -104,7 +106,16 @@ async function execute(runtime,turn,prompt,canRetry) {
 try {
   const home=realpathSync(process.env.AGENT_AUTOLOOP_HOME);
   const runtime=selectedCodex(launchSettings(home));
-  const turn=JSON.parse(process.argv[2]);
+  let turn;
+  if (process.platform==='win32') {
+    const file=process.argv[2];
+    if (!file.startsWith(join(home,'worker','runs')+sep) || realpathSync(file)!==file ||
+        !/\\steer-turn-[a-f0-9-]{36}\.json$/.test(file) || !lstatSync(file).isFile())
+      throw Error('Worker 本轮参数目录无效');
+    turn=JSON.parse(readFileSync(file,'utf8'));
+    if (dirname(turn.contextFile)!==dirname(file)) throw Error('Worker 上下文不属于本轮');
+    unlinkSync(file);
+  } else turn=JSON.parse(process.argv[2]);
   process.exitCode=await execute(runtime,turn,promptWithContext(home,turn),!!turn.model&&!turn.resume);
 } catch (error) {
   console.error('Steer 阻止启动 Codex：' + error.message);

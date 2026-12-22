@@ -3,6 +3,7 @@ import { accessSync, constants, lstatSync, mkdirSync, realpathSync } from 'node:
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {windowsPath,plainDirectory,portablePath} from './windows-worker.mjs';
 import { observeWorkers } from './workers.mjs';
 
 function contains(root, path) {
@@ -11,6 +12,7 @@ function contains(root, path) {
 }
 
 function candidate(path, roots, userHome) {
+  if (process.platform==='win32' && !windowsPath(path)) return null;
   if (typeof path !== 'string' || path.length > 1024 || /[\x00-\x1f\x7f]/.test(path) ||
       (!isAbsolute(path) && !path.startsWith('~/')) || path.split('/').includes('..')) return null;
   const absolute = path.startsWith('~/') ? resolve(userHome, path.slice(2)) : resolve(path);
@@ -22,6 +24,9 @@ function inspect(path, roots, userHome, create) {
   const target = candidate(path, roots, userHome);
   if (!target) return {result:'DENIED'};
   try {
+    const windows=process.platform==='win32';
+    const canonicalPath=windows ? portablePath(target.absolute,userHome) : target.absolute;
+    if (!canonicalPath || (windows && !plainDirectory(target.root))) return {result:'DENIED'};
     if (realpathSync(target.root) !== target.root || !lstatSync(target.root).isDirectory()) return {result:'DENIED'};
     const parts = relative(target.root, target.absolute).split(sep).filter(Boolean);
     let current = target.root;
@@ -31,13 +36,13 @@ function inspect(path, roots, userHome, create) {
         if (!lstatSync(current).isDirectory()) return {result:'DENIED'};
       } catch (error) {
         if (error.code !== 'ENOENT') throw error;
-        if (!create) return {result:'MISSING', canonicalPath:target.absolute};
+        if (!create) return {result:'MISSING', canonicalPath};
         mkdirSync(current, {mode:0o700});
       }
       if (realpathSync(current) !== current) return {result:'DENIED'};
     }
     accessSync(current, constants.R_OK | constants.W_OK | constants.X_OK);
-    return {result:create ? 'CREATED' : 'AVAILABLE', canonicalPath:target.absolute};
+    return {result:create ? 'CREATED' : 'AVAILABLE', canonicalPath};
   } catch (error) {
     if (!['EACCES','EPERM','ENOENT','ELOOP','ENOTDIR','EEXIST','EROFS'].includes(error.code)) throw error;
     return {result:'DENIED'};

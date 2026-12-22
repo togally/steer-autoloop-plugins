@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import test from 'node:test';
+import {activate,idle} from '../scripts/windows-worker.mjs';
+import {codexCommand,windowsEnvironment,windowsPath,windowsSandboxArgs,portablePath} from '../steer-engine-management/windows-worker.mjs';
+import {workerRoot,ruleDirectory} from '../steer-engine-management/worker-runtime.mjs';
+import {workerDirectoryExecutor} from '../steer-engine-management/directory-operations.mjs';
+import {startService} from '../steer-engine-management/start-service.mjs';
+import {waitForWorker} from '../steer-engine-management/worker-enroll.mjs';
+
+const native={skip:process.platform!=='win32'};
+const temp=t=>{
+  const dir=realpathSync.native(mkdtempSync(join(tmpdir(),'Steer 测试 ')));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  return dir;
+};
+const file=(base,name,text)=>{
+  const full=join(base,name);
+  mkdirSync(join(full,'..'),{recursive:true});
+  writeFileSync(full,text);
+  return full;
+};
+
+test('Windows 本地目录可包含中文和空格，拒绝盘符相对路径、设备、UNC、别名和数据流',()=>{
+  for(const path of ['C:\\Users\\名字\\My Work','~/steer-work/测试 1','D:/user/steer-work/'])
+    assert.equal(windowsPath(path),true,path);
+  for(const path of [null,'C:tmp','D:/','~/','~//etc','~/./x','\\\\share\\data','\\\\?\\C:\\dir',
+    'C:/dir/../a','C:/dir\\..\\a','C:\\Nul.txt','~/test/CON .log','~/aux','~/LPT¹',
+    '~/name:stream','~/dir.','~/dir ','~/dir/*','~//server','/tmp','~/bad\nname'])
+    assert.equal(windowsPath(path),false,String(path));
+  assert.equal(portablePath('C:\\Users\\甲\\steer-work\\测试 1','C:\\Users\\甲'),'~/steer-work/测试 1');
+  for(const path of ['C:\\Users\\甲','D:\\tmp','C:\\Users\\甲2\\dir'])
+    assert.equal(portablePath(path,'C:\\Users\\甲'),null);
+});
+
+test('Windows CLI 直接调用且不继承接入凭据，拒绝降低沙箱权限',()=>{
+  const runtime={codex:'C:\\Tools\\codex.exe',codexHome:'C:\\Users\\a\\.codex'};
+  const env=windowsEnvironment(runtime,{SystemRoot:'C:\\Windows',STEER_WORKER_CODE:'secret',GITHUB_TOKEN:'secret'});
+  assert.ok(env.PATH.includes(';C:\\Tools;'));
+  assert.ok(!JSON.stringify(env).includes('secret'));
+  const args=['exec','a & b','-'];
+  assert.deepEqual(codexCommand(runtime,args),[runtime.codex,args]);
+  const script='C:\\My Tools\\codex.js';
+  assert.deepEqual(codexCommand({...runtime,codexScript:script},args),[process.execPath,[script,...args]]);
+  assert.deepEqual(windowsSandboxArgs(runtime),['-c','windows.sandbox="mxc"']);
+  assert.throws(()=>windowsSandboxArgs({windowsSandbox:'unelevated'}));
+});
+
+test('有未完成任务时禁止升级或停止，在线确认必须来自本次启动',async t=>{
+  const home=temp(t);
+  const entry=file(home,'worker/runs/1-1/entry.json','{}');
+  await assert.rejects(idle(home),/执行中/);
+  rmSync(entry);
+  await idle(home);
+  const mqtt={workerKey:'test-win',engineId:'engine-a'};
+  const now=Date.now()-1000;
+  file(home,'steer-node/worker-mqtt-loopback.json',JSON.stringify({key:mqtt.workerKey,engineId:mqtt.engineId,
+    authenticatedAt:new Date(now).toISOString(),pid:process.pid}));
+  assert.equal(await waitForWorker(home,mqtt,0,now+1),false);
+  assert.equal(await waitForWorker(home,{...mqtt,engineId:'engine-b'},0,now),false);
+  assert.equal(await waitForWorker(home,mqtt,0,now),true);
+});
+
+for(const fail of ['启动','文件不全',null]) test('升级保留身份和任务数据，'+(fail?fail+'失败时还原':'成功后使用新版本'),async t=>{
+  const home=temp(t),stage=join(home,'stage');
+  const files=['app/index','plugins/test','manage.mjs','steer-node/worker-runtime.json'];
+  for (const name of files) {
+    file(home,name,'old');
+    if (name!=='manage.mjs'||fail!=='文件不全') file(stage,name,'new');
+  }
+  const config=file(home,'config.json','identity');
+  const data=file(home,'worker/runs/1-1/output','history');
+  const events=[];
+  const result=activate(home,stage,{running:true,stop:async()=>events.push('stop'),start:async()=>{
+    const version=readFileSync(join(home,'manage.mjs'),'utf8');
+    events.push(version);
+    if(fail==='启动' && version==='new') throw Error('offline');
+  }});
+  if (fail) await assert.rejects(result); else await result;
+  assert.deepEqual(events,fail==='启动'?['stop','new','stop','old']:['stop',fail?'old':'new']);
+  for(const name of files) assert.equal(readFileSync(join(home,name),'utf8'),fail?'old':'new');
+  assert.equal(readFileSync(config,'utf8'),'identity');
+  assert.equal(readFileSync(data,'utf8'),'history');
+});
+
+test('原生 Windows 目录确认与创建、规则映射和 junction 拒绝',native,t=>{
+  const userHome=temp(t),home=join(userHome,'.steer-worker'),root=join(userHome,'steer-work');
+  mkdirSync(root);
+  const runtime={userHome,home,appHome:join(home,'app')};
+  assert.equal(workerRoot('~/steer-work',runtime),root);
+  assert.throws(()=>workerRoot('~/.steer-worker',runtime));
+  const settings={engineEpoch:'e',engineId:'test'};
+  const exec=workerDirectoryExecutor({home,settings,worker:'pc',roots:[root],workerHome:userHome});
+  let id=0;
+  const command=(cwd,op='CHECK',checkOperationId)=>exec({schemaVersion:1,tenant:'steer',...settings,
+    operationId:String(++id),traceId:randomUUID(),createdAt:new Date().toISOString(),
+    expiresAt:new Date(Date.now()+60000).toISOString(),payload:{op,workerKey:'pc',cwd,checkOperationId}});
+  const dir='~/steer-work/中文 项目';
+  assert.equal(command(dir).result,'MISSING');
+  assert.equal(command(dir,'CREATE','1').result,'CREATED');
+  assert.equal(command(dir).canonicalPath,dir);
+  assert.equal(ruleDirectory(root,'~/steer-work/.steer-worker-root/中文 项目',userHome),join(root,'中文 项目'));
+  symlinkSync(home,join(root,'link'),'junction');
+  assert.equal(command('~/steer-work/link').result,'DENIED');
+  assert.throws(()=>ruleDirectory(root,'~/steer-work/link',userHome));
+  assert.equal(command('~/steer-work/..\\secret').result,'DENIED');
+});
+
+test('Windows 使用独立后台入口，长任务通过本轮文件传递',native,async t=>{
+  const home=temp(t);
+  const old=process.env.AGENT_AUTOLOOP_HOME;
+  t.after(()=>{if(old) process.env.AGENT_AUTOLOOP_HOME=old;else delete process.env.AGENT_AUTOLOOP_HOME;});
+  process.env.AGENT_AUTOLOOP_HOME=home;
+  file(home,'app/host/service.ts','export function installService(){ return "started"; }');
+  assert.equal(await startService(home),'started');
+  file(home,'app/plugins/codex/agent.ts','export default {};');
+  file(home,'steer-node/worker-runtime.json',JSON.stringify({appHome:join(home,'app')}));
+  const contextFile=file(home,'worker/runs/1-1/context.json','{}');
+  const adapter=(await import('../steer-engine-management/runtime-codex-agent.ts')).default;
+  const prompt='长消息'.repeat(33000);
+  const [node,runner,json]=adapter.command({contextFile,prompt});
+  assert.equal(node,process.execPath);
+  assert.equal(runner,join(home,'plugins/steer-engine-management/run-worker-codex.mjs'));
+  assert.equal(JSON.parse(readFileSync(json,'utf8')).prompt,prompt);
+  assert.throws(()=>adapter.command({contextFile:join(home,'context.json'),prompt}));
+});

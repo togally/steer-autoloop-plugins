@@ -145,7 +145,7 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
       .filter(([scope])=>scope.task===command.payload.task).map(([,pending])=>pending));
     return handleCleanup(command);
   };
-  const chatTopics=discussionTopics(connection);
+  const chatTopics=process.platform!=='win32' && discussionTopics(connection);
   const discussion=chatTopics && {...chatTopics,handle:discussionHandler({home,signal})};
   const rpc = requestClient(connection,topics,{signal,cleanup,discussion,log:code=>log('Worker MQTT '+code)});
   const descriptor = join(home,LOCAL_STATE);

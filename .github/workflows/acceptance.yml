@@ -29,3 +29,21 @@ jobs:
       - run: node tests/integration/rule-release.mjs "$PWD/upstream"
       - run: node tests/integration/builtin-binding.mjs "$PWD/upstream"
       - run: node tests/integration/mail-reply.mjs "$PWD/upstream"
+  windows-worker:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm.cmd ci --prefix steer-engine-management --omit=dev --ignore-scripts
+      - run: node --test tests/windows-worker.test.mjs tests/worker-enroll.test.mjs tests/worker-reconnect.test.mjs tests/worker-preparation.test.mjs
+      - name: Install the real Codex CLI and check the pinned Worker without enrolling
+        run: |
+          npm.cmd install --prefix "$env:RUNNER_TEMP\cli" --ignore-scripts --no-fund --no-audit @openai/codex@0.179.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:STEER_CODEX_BIN = "$env:RUNNER_TEMP\cli\node_modules\.bin\codex.cmd"
+          node scripts/windows-worker.mjs check
