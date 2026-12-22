@@ -23,7 +23,11 @@ test('原型补查通过实际 shell 交付双宽对照，不将截图当作正�
     const html='<!doctype html><p>新版</p><button onclick="this.textContent=123">查看</button>';
     await writeFile(join(cwd,old),'<!doctype html><p>上一版</p>');
     await writeFile(join(cwd,name),html);
+    const started=performance.now();
     scope.verification=await prepareChecks(scope,{rule:{prompt:''}});
+    const elapsed=performance.now()-started;
+    t.diagnostic('浏览器准备耗时 '+Math.round(elapsed)+' ms');
+    assert.ok(elapsed<20000,'浏览器准备超过 20 秒');
     const run=async(...args)=>(await promisify(execFile)('/bin/sh',['.steer-verify.sh',...args],{cwd,timeout:25000})).stdout;
     const before=JSON.parse((await run(old,'--capture','before')).split('\n')[1]);
     const path=['--steps','click:查看','text:123'];

@@ -212,7 +212,7 @@ export async function probeSkip(frame,page){
 }
 
 const sampleIntervalMs=75;
-const minimumIntervals=10;
+const obstructionIntervals=10;
 const maximumIntervals=30;
 export const observationMs=sampleIntervalMs*maximumIntervals;
 
@@ -259,7 +259,8 @@ export async function exercise(frame,page,steps,layout,trouble,skip){
         }
         if(hit===true){
           stable++;
-          if(sample>=minimumIntervals&&stable>=3)break;
+          // 静态页连续三次命中即可。发生过遮挡时保留观察窗口，防止短暂露出后再次被挡。
+          if(stable>=3&&(!obstruction||sample>=obstructionIntervals))break;
         }else if(typeof hit==='string'){
           stable=0;
           obstruction=hit;

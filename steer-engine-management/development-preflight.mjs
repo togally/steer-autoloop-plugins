@@ -967,6 +967,49 @@ def path_suffixes():
             tails[n] = (tails.get(n.left, '') + tails[n.right])[-5:]
     return set(tails.values())
 
+def auxiliary_only():
+    # 目录内未识别的调用默认交给上层按项目范围拒绝，不能靠文件名后缀证明无关。
+    # 保留纯计算和既有的文本快照同步工具，临时流本身不表示有入口构建。
+    pure = {'print', 'len', 'str', 'dict', 'sorted', 'any', 'ValueError', 'SystemExit', 'Path'}
+    functions = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+    trusted = pure | functions
+    for n in nodes:
+        if isinstance(n, ast.alias):
+            bound = n.asname or n.name.split('.')[0]
+            if bound == '*' or (bound in trusted and (bound != 'Path' or n.name != 'Path')):
+                return False
+        if isinstance(n, ast.ImportFrom) and n.module != 'pathlib' and any(a.name == 'Path' for a in n.names):
+            return False
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in trusted:
+            return False
+        if isinstance(n, ast.arg) and n.arg in trusted:
+            return False
+    temporary = any(isinstance(c.func.value, ast.Name) and c.func.value.id == 'tempfile'
+                    for c in calls('NamedTemporaryFile'))
+    snapshot_methods = {
+        'NamedTemporaryFile', 'close', 'write', 'chmod', 'replace', 'unlink', 'stat', 'is_file',
+        'is_symlink', 'rglob', 'relative_to', 'as_posix', 'is_relative_to', 'partition', 'split',
+        'splitlines', 'startswith', 'join', 'count', 'insert', 'get', 'encode', 'sha256', 'hexdigest',
+        'loads', 'dumps', 'ArgumentParser', 'add_argument', 'add_mutually_exclusive_group', 'parse_args'
+    }
+    if temporary:
+        modules = {'argparse', 'hashlib', 'json', 'pathlib', 'tempfile'}
+        if any(n.module not in modules for n in nodes if isinstance(n, ast.ImportFrom)):
+            return False
+        if any(a.name not in modules for n in nodes if isinstance(n, ast.Import) for a in n.names):
+            return False
+    for n in nodes:
+        if not isinstance(n, ast.Call):
+            continue
+        if isinstance(n.func, ast.Name) and n.func.id in trusted:
+            continue
+        if temporary and isinstance(n.func, ast.Attribute) and n.func.attr in snapshot_methods:
+            continue
+        if isinstance(n.func, ast.Attribute) and n.func.attr in ('read_text', 'resolve', 'exists'):
+            continue
+        return False
+    return True
+
 def inspect():
     # 同时引用页面和资源的脚本可能通过任意函数构建。未知调用不能证明它是静态页。
     paths = path_suffixes()
@@ -979,8 +1022,13 @@ def inspect():
     outputs = [n for n in attrs if n.attr in ('write_text', 'write_bytes')]
     opens = any(isinstance(n, ast.Name) and n.id == 'open' for n in nodes) or any(
         n.attr == 'open' for n in attrs)
-    if not candidate and not inputs and not opens:
-        return None
+    if not candidate and not inputs and not opens and outputs:
+        return 'unresolved'
+    if not candidate and not outputs and not opens:
+        if not auxiliary_only():
+            return 'unresolved'
+        if not inputs:
+            return None
     reads = calls('read_text')
     writes = calls('write_text')
     unsupported = opens or len(inputs) != len(reads) or len(outputs) != len(writes)

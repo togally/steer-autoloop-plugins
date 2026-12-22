@@ -443,6 +443,10 @@ test('读取页面后向临时流写入文本不构成路径写入',()=>{
 });
 
 for(const [kind,source] of [
+  ['调用别名','from shutil import copyfile as print\nprint(source,destination)'],
+  ['字节路径','from shutil import copyfile\ncopyfile(b"a.js",b"../page.html")'],
+  ['变量扩展名','from shutil import copyfile\next="js"\ncopyfile("a."+ext,"../page.html")'],
+  ['运行时路径','from helper import render\nrender(source, destination)'],
   ['复制文件','from shutil import copyfile\ncopyfile("a.js","../page.html")'],
   ['文件流读入','from pathlib import Path\nfrom io import FileIO\n'+
     'Path("../page.html").write_bytes(FileIO("a.js","r").read())'],
@@ -462,3 +466,21 @@ for(const [kind,source] of [
     });
   }
 }
+
+test('双宽各十二步静态检查保留三次采样，累计等待少于六秒',async()=>{
+  let elapsed=0,hits=0,keys=0;
+  const frame={locator:()=>({count:()=>0}),evaluate:fn=>{
+    if(fn.name==='layout')return 0;
+    if(fn.name==='moving')return false;
+    hits++;
+    return true;
+  }};
+  const page={keyboard:{press(){keys++;}},waitForTimeout(ms){elapsed+=ms;}};
+  for(const width of [1280,375]){
+    const result=await exercise(frame,page,Array(12).fill({op:'Enter'}),function layout(){},()=>null);
+    assert.ok(result.ok,width+' '+result.summary);
+  }
+  assert.equal(keys,24);
+  assert.ok(hits>=72);
+  assert.ok(elapsed<6000,'累计等待 '+elapsed+' ms');
+});
