@@ -876,3 +876,27 @@ for(const channel of ['入口','清单']){
     });
   }
 }
+
+for(const channel of ['入口','清单']){
+  for(const [control,named] of [
+    ['<a href="/help">&nbsp;</a>',false],
+    ['<button>&#160;</button>',false],
+    ['<button><span>&#xA0;</span></button>',false],
+    ['<input type="button" value="&nbsp;">',false],
+    ['<button>\u00a0</button>',false],
+    ['<button>&Tab;&NewLine;&#x200B;&#32</button>',false],
+    ['<button>&nbsp<span>&ZeroWidthSpace;</span></button>',false],
+    ['<button>检查</button>',true],
+    ['<button>&nbsp;<span>&#x68C0;&#26597;</span></button>',true],
+    ['<input type="button" value="检查&nbsp;">',true],
+    ['<a href="/help">说明</a>',true],
+  ]){
+    test('控件有效文字 '+channel+' '+control,()=>{
+      const original=declareValues('<nav>首页</nav><main><h1>设备</h1><p>忙碌</p>'+control+'</main>','忙碌','空闲');
+      checkRevision(original,original,channel);
+      const verify=()=>checkRevision(original,original.replace('>忙碌<','>空闲<'),channel);
+      if(named)verify();
+      else assert.throws(verify,/第 1 处 main\/p.*摘要 2e260a37cbd6 → dae661d17c2d.*控件.*设计评审/);
+    });
+  }
+}

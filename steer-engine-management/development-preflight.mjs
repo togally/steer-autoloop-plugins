@@ -1210,6 +1210,17 @@ function staticLink(open){
   if(url&&['http:','https:'].includes(url.protocol))return {id:attrs.get('id')};
 }
 
+// 只用能确认的可见文字证明操作名称。数字引用按码点还原一次，
+// 未解析的命名引用不作证据，避免把实体拼写当成页面文字。
+function hasControlText(raw){
+  const text=raw.replace(/&(?:#(?:[xX]([\da-fA-F]+)|(\d+))|[a-zA-Z][a-zA-Z0-9]*);?/g,(_,hex,decimal)=>{
+    if(!hex&&!decimal)return '';
+    const point=Number.parseInt(hex||decimal,hex?16:10);
+    return point<=0x10ffff?String.fromCodePoint(point):'';
+  });
+  return /[\p{L}\p{N}\p{P}\p{S}]/u.test(text.replace(/\p{Default_Ignorable_Code_Point}/gu,''));
+}
+
 // 无构建程序时只接受可静态核对的局部正文编辑。保留标签、属性、脚本、导航和操作全文。
 // 仅保存摘要，旧记录缺少证据或结构超出支持范围时仍可原样交回。
 function staticShell(html){
@@ -1229,7 +1240,7 @@ function staticShell(html){
     // 固定首个标题或正文，其余可编辑段按出现顺序逐段核对。
     const heading=stack.includes('main')&&/^h[1-6]$/.test(stack.at(-1))&&
       !stack.some(t=>['nav','a','button','footer'].includes(t));
-    if(activeControl&&text.trim())activeControl.area.named=true;
+    if(activeControl&&hasControlText(text))activeControl.area.named=true;
     const group=stack.includes('nav')?'导航':heading?'标题':stack.some(t=>['button','a','label','select'].includes(t))?'控件':'';
     if(group&&text.trim())identities[group]=digest((identities[group]||'')+text);
     if(area.anchored&&editable&&text.trim()){
@@ -1284,7 +1295,8 @@ function staticShell(html){
             if(id)area.controlId=digest(id);
           }else if(tag==='input'){
             // 仅明确带文字的简单输入式按钮可单独作为依据。
-            area.named=/^<input\s+type="(?:button|submit|reset)"\s+value="[^"]*[^"\s][^"]*"\s*\/?>$/i.test(match[0]);
+            const input=/^<input\s+type="(?:button|submit|reset)"\s+value="([^"]*)"\s*\/?>$/i.exec(match[0]);
+            area.named=!!input&&hasControlText(input[1]);
           }
         }
         if(!/^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/.test(tag)){
