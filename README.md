@@ -2,6 +2,8 @@
 
 本仓库维护 Autoloop 引擎和 Worker 与 Steer 之间的通信适配器，以及两个角色共用的安装入口。安装、接入、升级和验收步骤见[节点操作指南](节点操作指南.md)。
 
+Windows 电脑请使用 [PowerShell 接入独立 Codex Worker](Windows-Worker.md)，可以先运行安装检查，无需接入码。
+
 在 Mac 或 Ubuntu 的终端执行，按提示选择引擎或 Worker。
 
 ```sh

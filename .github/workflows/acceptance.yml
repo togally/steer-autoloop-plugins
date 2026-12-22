@@ -49,3 +49,8 @@ jobs:
           node scripts/windows-worker.mjs check
       - name: Check Codex MXC isolation on supported hosts
         run: node tests/integration/windows-sandbox.mjs "$env:RUNNER_TEMP\cli\node_modules\@openai\codex\bin\codex.js"
+      - name: Test the public Windows PowerShell entry without a registration code
+        shell: powershell
+        run: |
+          $env:STEER_CODEX_BIN = "$env:RUNNER_TEMP\cli\node_modules\.bin\codex.cmd"
+          .\install.ps1 -Check
