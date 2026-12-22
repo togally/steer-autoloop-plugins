@@ -213,11 +213,13 @@ export const observationMs=sampleIntervalMs*maximumIntervals;
 
 // 在页面内查询，包含延迟启动的过渡。循环装饰动画没有退场终点。
 function moving(obstruction){
-  const related=[...document.querySelectorAll('h1,h2,h3,dialog:modal')];
+  // 只追踪最近一次命中失败的控件、覆盖物及其祖先，避免无关区域的动画阻塞检查。
+  const related=[];
   for(const [,tag,index] of (obstruction||'').matchAll(/([A-Z0-9]+)\[(\d+)\]/g)){
     const node=document.getElementsByTagName(tag)[Number(index)];
     if(node)related.push(node);
   }
+  if(!related.length)return false;
   return document.getAnimations().some(animation=>{
     const target=animation.effect?.target;
     return (animation.pending||animation.playState==='running')&&target&&

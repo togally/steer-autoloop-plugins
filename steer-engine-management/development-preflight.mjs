@@ -887,6 +887,16 @@ def inspect():
     if any(isinstance(n, ast.Name) and n.id == name and n is not targets[0]
            and not isinstance(n.ctx, ast.Load) for n in nodes):
         return False
+    # 仅认模块顶层直接写入。函数参数、闭包和类内同名对象不能证明指向该路径。
+    if not any(isinstance(stmt, ast.Expr) and stmt.value is writes[0] for stmt in tree.body):
+        return False
+    for node in nodes:
+        if isinstance(node, ast.alias) and (node.asname or node.name.split('.')[0]) in (name, '*'):
+            return False
+        if getattr(node, 'name', None) == name:
+            return False
+        if getattr(node, 'rest', None) == name:
+            return False
     dest = writes[0].func.value
     if not isinstance(dest, ast.Name) or dest.id != name or writes[0].lineno <= binding.lineno:
         return False

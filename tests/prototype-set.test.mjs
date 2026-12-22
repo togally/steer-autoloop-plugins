@@ -194,12 +194,47 @@ for(const mode of ['output','rebind','static']){
     assert.ok(checks.manifestIssues([{name:'docs/a/b/temp/demo.html'}],'',[repo],false).length);
   });
 }
-for(const playState of ['paused','running'])for(const blocked of [true,false]){
-  test('页脚动画不影响标题 '+playState+' '+blocked,async()=>{
+for(const [outer,actual] of [['old','new'],['new','old']]){
+  test('函数参数遮蔽外层入口时停止交付 '+outer,()=>{
+    const repo={prefix:'docs/a/b',kind:'docs'};
+    const data={'ui/a.js':'run()','old.html':'run()','new.html':'run()',
+      'ui/compose.py':[
+        'from pathlib import Path',"output=Path('../"+outer+".html')",
+        'def build(output):',"    output.write_text(Path('a.js').read_text())",
+        "build(Path('../"+actual+".html'))"
+      ].join('\n')};
+    assert.throws(()=>checks.prototypeGuide(repo,Object.keys(data),n=>data[n]),/无法唯一确认历史入口/);
+    assert.equal(repo.prototypeSet,undefined);
+  });
+}
+
+test('抽屉内遮挡物已移开时仍等待抽屉退场并复查',async()=>{
+  let time=0;
+  const cover={},drawer={contains:node=>node===cover};
+  const document={
+    getElementsByTagName:tag=>tag==='ASIDE'?[cover]:[],
+    getAnimations:()=>time<1100?[{playState:'running',effect:{
+      target:drawer,getComputedTiming:()=>({endTime:1100})
+    }}]:[]
+  };
+  const frame={locator:()=>({count:()=>0}),evaluate:(fn,arg)=>{
+    if(fn.name==='layout')return 0;
+    if(fn.name==='moving')return Function('document','arg','return ('+fn+')(arg)')(document,arg);
+    return time<100?'H1[0] 被 ASIDE[0] 遮挡':true;
+  }};
+  const page={keyboard:{press(){}},waitForTimeout(ms){time+=ms;}};
+  const result=await exercise(frame,page,[{op:'Enter'}],function layout(){},()=>null);
+  assert.ok(result.ok&&time>=1250,'停止时间 '+time);
+});
+
+for(const subtitle of [false,true])for(const playState of ['paused','running'])for(const blocked of [true,false]){
+  test('页脚动画不影响标题 '+subtitle+' '+playState+' '+blocked,async()=>{
     let time=0;
-    const footer={tagName:'FOOTER',contains:()=>false};
+    const title={},secondary={},drawer={};
+    const footer={tagName:'FOOTER',contains:node=>subtitle&&node===secondary};
     const document={getAnimations:()=>[{playState,effect:{target:footer,getComputedTiming:()=>({endTime:5000})}}],
-      getElementsByTagName:()=>[],querySelectorAll:()=>[]};
+      getElementsByTagName:tag=>({H1:[title],ASIDE:[drawer]})[tag]||[],
+      querySelectorAll:()=>subtitle?[title,secondary]:[title]};
     const frame={locator:()=>({count:()=>0}),evaluate:(fn,arg)=>{
       if(fn.name==='layout')return 0;
       if(fn.name==='moving')return Function('document','arg','return ('+fn+')(arg)')(document,arg);
