@@ -95,7 +95,11 @@ async function select(scope){
     // 评审即使只交报告，也要实测服务端指定的上游原型。只认同一交接事件的只读副本。
     const event=i.previous?.[0]?.event;
     const input=scope.readSet?.index.find(row=>!row.draft&&row.event===event);
-    const file=input?.files.find(f=>/\.html$/i.test(f.name));
+    const fixed=scope.repos.filter(r=>r.prototypeSet).map(r=>r.prefix+'/'+r.prototypeSet.entry);
+    const html=input?.files.filter(f=>/\.html$/i.test(f.name))||[];
+    if(fixed.length&&(html.length!==1||!fixed.includes(html[0].name)))
+      throw new DeliveryError('评审交接缺少唯一的冻结原型入口');
+    const file=html[0];
     const copy=file&&scope.readSet.files.find(f=>f.sha256===file.sha256&&f.local.endsWith('/'+event+'/'+file.name));
     const review=copy&&{name:relative(scope.cwd,copy.local),sha256:file.sha256};
     return {kind:'browser',staticView:true,review};
@@ -171,19 +175,25 @@ async function preflight(browser,drivers,worker,request){
   return ready;
 }
 
+export function lazyJava(plan,repos){
+  return plan.kind==='java'&&!plan.verify&&!plan.codeReview&&repos.some(r=>r.kind==='code'&&!plan.repos.includes(r));
+}
+
 export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
   const plan=await select(scope);
   if(!plan)return;
   const browser=plan.kind==='browser';
   // 可选工具只在调用时占用隔离数据库。驱动每次执行都会检查离线依赖和连接。
-  if(!plan.verify||plan.required){
+  // 混合仓开发按最终改件强制 Java 实测，避免未改服务时因预探测失败而无法接单。
+  if(lazyJava(plan,scope.repos))plan.lazy=true;
+  else if(!plan.verify||plan.required){
     const ready=await preflight(browser,drivers,signal,scope.adviserSignal);
     if(!browser&&ready?.code==='BUSY')plan.deferred=true;
     else if(!ready?.ok)throw new EnvironmentUnavailable('环境检查未通过。'+message(ready)+' 本轮未启动 AI。');
   }
   const session=new AbortController();
   const lifetime=AbortSignal.any([session.signal,AbortSignal.timeout(taskLife),...(signal?[signal]:[])]);
-  const token='.steer-verify-'+randomBytes(8).toString('hex');
+  const requestPrefix='.steer-verify-'+randomBytes(8).toString('hex');
   if(!browser&&!plan.verify){
     for(const repo of plan.repos){
       const developer=scope.draftWorker&&[8,13].includes(scope.input.config.key)&&
@@ -214,7 +224,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     plan.repos.map(r=>'sh .steer-verify.sh "'+r.prefix+'"').join('、')+
     '。使用 JDK 21、离线 Maven 和临时 PostgreSQL。只测本轮检出原件（含已合并的内容），不得修改源码或测试。'+
     '逐个等待结果。未执行或失败不得写通过，离线测试不能替代真实联调、真机或实盘。':
-    (plan.deferred?'独立 PostgreSQL 正忙，尚未预检。先核对代码，实际测试时自动排队。':'JDK 21、离线 Maven 和独立 PostgreSQL 已就绪。')+
+    (plan.lazy?'混合仓按实际 Java 改件启动隔离测试，尚未预检。':plan.deferred?'独立 PostgreSQL 正忙，尚未预检。先核对代码，实际测试时自动排队。':'JDK 21、离线 Maven 和独立 PostgreSQL 已就绪。')+
     '在工作区执行 '+plan.repos.map(r=>'sh .steer-verify.sh "'+r.prefix+'"').join(' 或 ')+
     '，只传实际仓库相对目录。验收器忙时会自动排队，等待结束仍占用不扣次数。等待脚本给出结果，勿重复启动。'+
     '交付变更前每个改动的 Java 仓库都需通过，修改后请再测。'+
@@ -231,7 +241,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     '仅当节点已实测最终版本并返回失败时，才写“实测未通过”和具体错误。'+
     '这类实测结果由 Steer 按草稿处理，勿用原生“没跑成”或 later 另约重复执行。需要本人决定时仍用 needs_input。'+
     (browser?coverage:'仅可在原有范围内修正代码和用例，迁移编号冲突先查明基线，不得改写已有迁移或动真实数据库。');
-  await writeFile(join(scope.cwd,'.steer-verify.sh'),requestTool(token,browser,scope.repairAgent,guide),{flag:'wx',mode:0o400});
+  await writeFile(join(scope.cwd,'.steer-verify.sh'),requestTool(requestPrefix,browser,scope.repairAgent,guide),{flag:'wx',mode:0o400});
   const evidence=new Map(),attempts=new Map(),failures=new Map();
   const originalOnly=plan.verify||plan.codeReview;
   let count=0,inFlight=false,last;
@@ -338,7 +348,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     return result;
   }
   // 不向沙箱开放网络或宿主文件句柄。请求和结果只能位于这轮工作区的固定根目录。
-  const request=join(scope.cwd,token+'.ask');
+  const request=join(scope.cwd,requestPrefix+'.ask');
   async function handle(){
     if(inFlight||lifetime.aborted)return;
     inFlight=true;
@@ -353,7 +363,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
         const shot=captures?await captures.run(name,path):fail('仅本轮原型设计岗位可用截图工具。');
         if(lifetime.aborted)return;
         const reply=shot.ok?'已截图 '+shot.summary+'\n'+JSON.stringify(shot.files):'未截图 '+message(shot);
-        await writeFile(join(scope.cwd,token+'.'+id+'.out'),reply+'\n',{flag:'wx',mode:0o400});
+        await writeFile(join(scope.cwd,requestPrefix+'.'+id+'.out'),reply+'\n',{flag:'wx',mode:0o400});
         return;
       }
       evidence.delete(name);
@@ -363,7 +373,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
       if(lifetime.aborted)return;
       const update=plan.verify&&last.ok?await fieldUpdate(scope,lifetime):'';
       if(lifetime.aborted)return;
-      await writeFile(join(scope.cwd,token+'.'+id+'.out'),(last.ok?'通过 ':last.code==='BUSY'?'未执行 ':'未通过 ')+message(last)+'\n'+update,
+      await writeFile(join(scope.cwd,requestPrefix+'.'+id+'.out'),(last.ok?'通过 ':last.code==='BUSY'?'未执行 ':'未通过 ')+message(last)+'\n'+update,
         {flag:'wx',mode:0o400});
     }catch{/* 不信任沙箱回传的文件，输出失败不放宽交付检查。 */}
     finally{inFlight=false;}

@@ -4,7 +4,7 @@ import {checkParallel,serialPublish} from './rd-migrations.mjs';
 import {stageRenumber} from './rd-renumber.mjs';
 import {swiftCache,NetworkFailure,pushWithReadback} from './delivery-recovery.mjs';
 import {hasGuidance} from './development-guidance.mjs';
-import {captureName,captureStep,documentationAsset,documentationFile,documentationText,frontendRecheckAllowed} from './development-preflight.mjs';
+import {checkSets,captureName,captureStep,documentationAsset,documentationFile,documentationText,frontendRecheckAllowed} from './development-preflight.mjs';
 import {githubEnvironment,githubAccount,sshOptions} from './github-account.mjs';
 // 仅可信 Worker 进程访问 GitHub。执行器只看到检出的文件，Git 元数据和凭据不在工作区内。
 import {writeFileSync} from 'node:fs';
@@ -415,12 +415,13 @@ export function instructions(scope) {
 // 只使用前面已核验、归档的字节。先为所有仓库制备提交，再逐个推送，不会把执行器私自暂存的内容带入。
 export async function planPush(scope,files,{verifiedOnly=false}={}) {
   const results = [];
+  checkSets(scope.repos,files,scope.cwd);
   if (files.some(f=>!scope.repos.some(r=>f.name.startsWith(r.prefix+'/')) &&
       !/^[^/]+[.](?:md|txt|json)$/.test(f.name)&&!(captureStep(scope.input)&&captureName(f.name)))) throw new DeliveryError('请按对应仓库目录交付业务文件');
   for (const r of scope.repos) {
     for (const file of files.filter(f => f.name.startsWith(r.prefix+'/'))) {
       const name = file.name.slice(r.prefix.length+1);
-      if (r.kind==='docs' && !documentationAsset(name,scope.input.documentationDelivery===1)
+      if (r.kind==='docs' && !documentationAsset(name,scope.input.documentationDelivery===1,r.prototypeSet)
           || r.kind==='code' && /\.(md|docx)$/i.test(name) && scope.repos.some(repo=>repo.kind==='docs')) {
         throw new DeliveryError(r.path+' · 代码和文档交付目录不匹配');
       }
@@ -653,8 +654,8 @@ async function stageSource(scope,row,{source,directory},root) {
         'refs/heads/*:refs/heads/*','refs/tags/*:refs/tags/*');
     }
     // 在任何外发之前检查全部分支和标签，疑似密钥、私有配置需人工处理。
-    const secret='(BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[a-zA-Z0-9]{20,}|AKIA[A-Z0-9]{16}|(password|secret|api[_-]?key)[[:space:]]*[:=][[:space:]]*[^ $<{]{8,})';
-    if (await git(r,'log','--all','-i','-G'+secret,'--format=%H','-1') ||
+    const historyPattern='(BEGIN [A-Z ]*PRIVATE[ ]KEY|gh[pousr]_[a-zA-Z0-9]{20,}|AKIA[A-Z0-9]{16}|(password|secret|api[_-]?key)[[:space:]]*[:=][[:space:]]*[^ $<{]{8,})';
+    if (await git(r,'log','--all','-i','-G'+historyPattern,'--format=%H','-1') ||
         await git(r,'log','--all','--format=%H','-1','--',':(glob)**/.env',':(glob)**/*.pem',':(glob)**/id_rsa')) {
       throw new DeliveryError(row.path+' · 历史可能含敏感数据，停止迁移');
     }

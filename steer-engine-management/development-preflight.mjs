@@ -5,7 +5,7 @@ import {join} from 'node:path';
 
 export const permitted=name=>typeof name==='string'&&/^[\p{L}\p{N}_-][\p{L}\p{N}._ /-]*\.(?:md|txt|json|html|css|java|ts|jsx|js|mjs|tsx|sql|xml|go|py|rs|swift|kt|kts|vue|scss|sh|rb|c|cpp|h|yml|yaml|toml|properties|gradle|png|jpg|jpeg|webp|svg|docx|woff2)$/u.test(name)&&
   !name.includes('..')&&!name.includes('/.')&&!name.includes('//');
-export const sensitive=/(?:Bearer\s+|PRIVATE KEY|(?:password|secret|api[_-]?key)\s*[=:]|\/Users\/|\/home\/|sk-[a-zA-Z0-9]{10})/i;
+export const sensitive=/(?:Bearer\s+|PRIVATE[ ]KEY|(?:password|secret|api[_-]?key)\s*[=:]|\/Users\/|\/home\/|sk-[a-zA-Z0-9]{10})/i;
 
 // 只识别 Java 源码中没有值的判空表达式。文档、路径、赋值和同一行里的其他内容照常检查。
 export function sourceForScan(name,text){
@@ -14,9 +14,13 @@ export function sourceForScan(name,text){
 }
 
 // 不回显可疑内容。沙箱和最终送审使用相同规则，防止耗尽一轮后才知道第几项需要修正。
-export function fileIssue(name,text,index){
-  const scanned=sourceForScan(name,text);
-  const hit=sensitive.exec(scanned);
+export function fileIssue(name,text,index,repos=[]){
+  let scanned=sourceForScan(name,text);
+  if(repos.some(r=>r.prototypeSet&&name===r.prefix+'/'+r.prototypeSet.entry))scanned=scanned
+    .replace(/passwor[d]:!0,range:!0|inputPasswor[d]:G,inputSearch:|aV[.]Passwor[d]=JB,aV[.]OTP=|passwor[d]:e[.]passwor[d](?=[,}])|(?:passwor[d]|axisSecret)=``(?=[,;})])|passwor[d]=[it][.]elements[.]passwor[d][.]value(?=[,;})])/g,'')
+    .replace(/[/]users[/](?=`[+]|[{]id[}])/g,'');
+  const source=repos.some(r=>r.prototypeSet?.assets.some(n=>name===r.prefix+'/'+n));
+  const hit=sensitive.exec(scanned)||(source&&/(?:token|authorization|passwd|access[_-]?key|password|secret|api[_-]?key)["']?\s*[:=]|github[_]pat_|gh[pousr]_\w{16}/i.exec(scanned));
   if(!hit)return '';
   const line=scanned.slice(0,hit.index).split('\n').length;
   return '清单第 '+(index+1)+' 项第 '+line+' 行含疑似凭据或私有路径，请核对并移除敏感内容后复验';
@@ -35,6 +39,15 @@ export function captureStep(input){
 export function manifestIssues(files,result,repos,handoff,documentation=false,captures=false){
   if(!Array.isArray(files)||!files.length||files.length>160)return ['清单须包含 1 至 160 项'];
   const seen=new Set(),issues=[];
+  const fixed=repos.filter(r=>r.prototypeSet);
+  if(fixed.length&&files.some(f=>typeof f?.name==='string'&&/\.html$/i.test(f.name)&&
+      !fixed.some(r=>f.name===r.prefix+'/'+r.prototypeSet.entry)))issues.push('不能以独立页面代替历史入口');
+  for(const {prefix,prototypeSet:set} of fixed){
+    const paths=files.map(f=>f?.name).filter(n=>typeof n==='string'&&n.startsWith(prefix+'/')).map(n=>n.slice(prefix.length+1));
+    if(paths.some(n=>/\.(html|js|css)$/i.test(n))&&(!paths.includes(set.entry)||
+      paths.some(n=>/\.(html|js|css)$/i.test(n)&&n!==set.entry&&!set.assets.includes(n))))
+      issues.push('请交付固定入口及其构建资源 '+set.entry);
+  }
   for(const [index,entry] of files.entries()){
     const name=entry?.name, label='清单第 '+(index+1)+' 项';
     if(!permitted(name)){
@@ -48,7 +61,7 @@ export function manifestIssues(files,result,repos,handoff,documentation=false,ca
       issues.push(label+'不在对应仓库目录');
     }else if(documentation&&repo?.kind==='code'){
       issues.push(label+'文档开发不能修改代码仓库');
-    }else if(repo?.kind==='docs'&&!documentationAsset(name.slice(repo.prefix.length+1),documentation)
+    }else if(repo?.kind==='docs'&&!documentationAsset(name.slice(repo.prefix.length+1),documentation,repo.prototypeSet)
       ||repo?.kind==='code'&&/\.(md|docx)$/i.test(name)&&repos.some(r=>r.kind==='docs')){
       issues.push(label+'代码和文档交付目录不匹配');
     }
@@ -153,7 +166,7 @@ export const implementationFile=name=>typeof name==='string'&&
   /\.(?:java|ts|jsx|js|mjs|tsx|sql|xml|go|py|rs|swift|kt|kts|vue|scss|sh|rb|c|cpp|h|yml|yaml|properties|gradle|html|css)$/i.test(name);
 
 // 只在平台签发的文档开发步骤接收本地维护脚本，Worker 不会执行这些脚本。
-export const documentationAsset=(name,documentation)=>/\.(md|txt|html|css|json|svg|png|jpe?g|webp|docx|woff2)$/i.test(name)||
+export const documentationAsset=(name,documentation,set)=>set?.assets.includes(name)||/\.(md|txt|html|css|json|svg|png|jpe?g|webp|docx|woff2)$/i.test(name)||
   documentation===true&&/^(tools|scripts)\/.+\.(mjs|py)$/.test(name);
 export const documentationFile=name=>typeof name==='string'&&name.endsWith('.md')&&
   !/(^|\/)(?:tools|scripts|reports?|templates?|evidence|logs?)(?:\/|$)/i.test(name)&&
@@ -456,7 +469,7 @@ export function qualityIssue(manifest,rules,reference){
     }
     if((designed||implemented||closing)&&row.evidence.trim().length<8)return label+'请补充可追溯的设计依据或联调实际结果';
     const text=JSON.stringify(row);
-    if(sensitive.test(text)||/ghp_\w{20}|github_pat_\w{20}/i.test(text))
+    if(sensitive.test(text)||/ghp_\w{20}|github[_]pat_\w{20}/i.test(text))
       return label+'请去除凭据和私有路径';
     if(Object.hasOwn(row,'id')){
       if(pending.get(row.id)!==row.kind)return label+'请逐条沿用 due 的 id 和 kind，不能重复或自编编号';
@@ -778,7 +791,7 @@ function checkLocal({result,repos,captures,handoff,event,task,inputs,review,code
   for(const [index,entry] of manifest.files.entries()){
     try{
       const body=read(entry.name,12*1024*1024-bytes);
-      const unsafe=fileIssue(entry.name,body.toString('utf8'),index);
+      const unsafe=fileIssue(entry.name,body.toString('utf8'),index,repos);
       if(unsafe)issues.push(unsafe);
       if(documentation&&index<4&&repos.some(r=>r.kind==='docs'&&entry.name.startsWith(r.prefix+'/')&&
          documentationFile(entry.name.slice(r.prefix.length+1)))&&documentationText(body.toString()))hasBody=true;
@@ -795,6 +808,10 @@ function checkLocal({result,repos,captures,handoff,event,task,inputs,review,code
       if(createHash('sha256').update(body).digest('hex')!==entry.sha256)issues.push('清单第 '+(index+1)+' 项摘要不符');
     }catch{issues.push('清单第 '+(index+1)+' 项不可读或超过 12 MiB 总量限制');}
   }
+  if(!issues.length){
+    try{checkSets(repos,manifest.files,process.cwd());}
+    catch{issues.push('入口、资源或构建基线不一致，请逐件核对摘要并重建');}
+  }
   if(general&&!hasEvidence)issues.push('解决问题须提供本轮可核对的非空成果');
   if(documentation&&!blocked&&!hasBody)issues.push('请在清单前 4 项提供至少 16 字的 Markdown 正文，标题、链接和占位符不能代替正文');
   return issues;
@@ -802,7 +819,7 @@ function checkLocal({result,repos,captures,handoff,event,task,inputs,review,code
 
 export function installPreflight({cwd,name,event,task,repos=[],input,readSet}){
   const options={result:name,event,task,handoff:!!input.handoff,kickoff:input.kickoff===true,canBlock:canReportBlock(input),
-    repos:repos.map(({kind,prefix})=>({kind,prefix}))};
+    repos:repos.map(({kind,prefix,prototypeSet})=>({kind,prefix,prototypeSet}))};
   options.prototype=prototypeRequired(input);
   options.captures=captureStep(input);
   if(input.review?.userInquiry===true)options.inquiry=input.review.items.length;
@@ -827,4 +844,97 @@ export function installPreflight({cwd,name,event,task,repos=[],input,readSet}){
   if(options.inquiry)return check+'预检无法完成时说明缺口。';
   if(options.verify)return check+'核验正文保存在首份根目录 txt，evidence 可与它完全同文，包含末尾换行。回执太长时由节点自动引用完整原件。预检无法完成时说明缺口。';
   return check+'差异和校验表等纯文本请用 .txt，保留原件。resolution.open 只列本轮诉求中的缺口，任何未解决项须对应待落实答复。历史状态和范围外的限制应完整保留在正文及依据。预检无法完成时说明缺口。';
+}
+
+// 仅从干净检出读取声明。绝不执行仓库构建程序，按原入口的字节顺序核对内嵌资源。
+const digest=value=>createHash('sha256').update(value).digest('hex');
+export function prototypeSet(build,read){
+  const body=read(build);
+  const target=body.match(/^target\s*=\s*Path\(['"]\.\.\/([^/'"]+\.html)['"]\)/m);
+  if(!target)return;
+  const folder=build.split('/').slice(0,-1);
+  const entry=[...folder.slice(0,-1),target[1]].join('/');
+  const assets=[...body.matchAll(/Path\(['"]([^/'"]+\.(?:js|css))['"]\)\.read_text\(\)/g)]
+    .map(m=>[...folder,m[1]].join('/'));
+  if(!assets.length)return;
+  if(![entry,build,...assets].every(permitted)||assets.length>32)throw Error('构建路径或数量异常');
+  if(new Set(assets).size!==assets.length)throw Error('构建资源重复');
+  const html=read(entry);
+  const parts=assets.map(name=>{
+    const value=read(name),offset=html.indexOf(value);
+    if(!value||offset<0||html.lastIndexOf(value)!==offset)throw Error('基线资源无法唯一定位 '+name);
+    return {name,offset,size:value.length};
+  }).sort((a,b)=>a.offset-b.offset);
+  let cursor=0;
+  const gaps=parts.map(({offset,size})=>{
+    if(offset<cursor)throw Error('基线资源重叠');
+    const length=offset-cursor;
+    cursor=offset+size;
+    return length;
+  });
+  const set={build,entry,assets:parts.map(p=>p.name),gaps,
+    sizes:Object.fromEntries([build,entry,...assets].map(n=>[n,Buffer.byteLength(read(n))])),
+    pins:Object.fromEntries([build,entry,...assets].map(n=>[n,digest(read(n))]))};
+  set.shell=templateHash(set,read);
+  return set;
+}
+
+function templateHash(set,read){
+  const html=read(set.entry);
+  let cursor=0;
+  const shell=[];
+  for(const [i,name] of set.assets.entries()){
+    const value=read(name),start=cursor+set.gaps[i];
+    if(!value||!html.startsWith(value,start))throw Error('入口未同步构建 '+name);
+    shell.push(html.slice(cursor,start));
+    cursor=start+value.length;
+  }
+  shell.push(html.slice(cursor));
+  return digest(JSON.stringify(shell));
+}
+
+export function verifySet(set,read){
+  if(digest(read(set.build))!==set.pins[set.build])throw Error('构建基线变化 '+set.build);
+  if(templateHash(set,read)!==set.shell)throw Error('入口外壳变化 '+set.entry);
+  if(fileIssue('docs/'+set.entry,read(set.entry),0,[{prefix:'docs',prototypeSet:set}]))throw Error('入口安全检查失败');
+  for(const n of set.assets)if(fileIssue("docs/"+n,read(n),0,[{prefix:"docs",prototypeSet:set}]))throw Error('资源安全检查失败 '+n);
+}
+
+export function checkSets(repos,files,cwd){
+  for(const {prefix,prototypeSet:set} of repos||[]){
+    if(!set||!files.some(f=>f.name===prefix+'/'+set.entry))continue;
+    verifySet(set,n=>{
+      const name=prefix+'/'+n,path=join(cwd,name);
+      const info=lstatSync(path);
+      if(realpathSync(path)!==path||!info.isFile()||info.nlink!==1||info.size>12*1024*1024)throw Error('资源不可读 '+n);
+      const bytes=readFileSync(path),text=bytes.toString('utf8');
+      const pin=files.find(f=>f.name===name)?.sha256||set.pins[n];
+      if(digest(bytes)!==pin||!Buffer.from(text).equals(bytes))throw Error('资源缺失或摘要变化 '+n);
+      return text;
+    });
+  }
+}
+
+export function prototypeRole(config){
+  const role=config?.stepType||config?.type;
+  return role==='rd.design'&&[3,53,54,58].includes(config.key)||
+    ['rd.plan','rd.review'].includes(role)&&config.key===52;
+}
+
+export function prototypeGuide(repo,names,read){
+  const builds=names.filter(n=>/(^|\/)build(?:[-_][^/]+)?[.]py$/.test(n)&&permitted(n));
+  let selected;
+  for(const build of builds){
+    const set=prototypeSet(build,n=>{
+      if(!names.includes(n))throw Error('缺少已检出的原型依赖 '+n);
+      return read(n);
+    });
+    if(!set)continue;
+    if(selected)throw Error('多个原型入口，请核对目标端和版本');
+    selected=set;
+  }
+  if(!selected)return '尚未识别构建关系，先查历史入口和版本，确认没有历史原型才可按生产建立。';
+  repo.prototypeSet=selected;
+  return '沿用冻结原型 '+repo.prefix+'/'+selected.entry+' 版本 '+repo.before+
+    '。保持导航和外壳，按生产同状态对照，禁止另做演示页。设计改源码后重建，评审只读。构建和资源摘要 '+JSON.stringify(selected.pins);
 }

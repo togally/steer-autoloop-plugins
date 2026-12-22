@@ -3,9 +3,9 @@ import {createCipheriv,createDecipheriv,createHash,randomBytes} from 'node:crypt
 import {constants as fs} from 'node:fs';
 import {lstat,mkdir,open,realpath} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
-import {captureInputs as captureRound} from './branch-rounds.mjs';
+import {captureInputs as captureRound,kickoffUnchanged} from './branch-rounds.mjs';
 import {changedFiles,DeliveryError,git,validate} from './development-github.mjs';
-import {permitted,sourceForScan} from './development-preflight.mjs';
+import {permitted,sourceForScan,verifySet} from './development-preflight.mjs';
 
 const state=Symbol('local work draft');
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -107,22 +107,47 @@ export async function captureInputs(scope){
   delete scope[state];
   if(!scope.input.workDraft)return;
   try{
-    const token=binding(scope);
+    const bindingHash=binding(scope);
     await checkCheckout(scope,true);
     await storage(scope.home,true);
-    scope[state]={token,cwd:scope.cwd,event:scope.event,attempt:scope.input.attempt,source:scope.input.workDraft.resumeFrom,
+    scope[state]={bindingHash,cwd:scope.cwd,event:scope.event,attempt:scope.input.attempt,source:scope.input.workDraft.resumeFrom,
       supplement:JSON.stringify(scope.input.workDraft.supplement)};
   }catch{/* 不符合边界的轮次禁止自动接续。 */}
 }
 
 const blockedPath=/(?:^|\/)(?:node_modules|dist|target|build|out|coverage|vendor|generated|cache|caches|__pycache__|DerivedData|Pods|tmp|temp|reports?|logs?)(?:\/|$)|(?:^|\/)(?:credentials?|secrets?|private|id_rsa|id_ed25519|application[.-]|config[.-]|steer-(?:progress|result|kickoff))|(?:secret|password|token|auth[-_]?key|api[-_]?key|credential|kubeconfig|keystore|\.min\.)/i;
-const sensitive=/(?:Bearer\s+|Basic\s+[\w+/=]{12}|PRIVATE KEY|(?:password|passwd|secret|token|api[_-]?key|authorization|access[_-]?key|密码|密钥|令牌|口令)["']?\s*[=:：]|\/Users\/|\/home\/|sk-[\w-]{10}|gh[pousr]_[a-z0-9]{16}|github_pat_|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-|:\/\/[^\s/:]+:[^\s/]+@|eyJ[\w-]+\.eyJ[\w-]+\.)/i;
+const sensitive=/(?:Bearer\s+|Basic\s+[\w+/=]{12}|PRIVATE[ ]KEY|(?:password|passwd|secret|token|api[_-]?key|authorization|access[_-]?key|密码|密钥|令牌|口令)["']?\s*[=:：]|\/Users\/|\/home\/|sk-[\w-]{10}|gh[pousr]_[a-z0-9]{16}|github[_]pat_|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-|:\/\/[^\s/:]+:[^\s/]+@|eyJ[\w-]+\.eyJ[\w-]+\.)/i;
+function entryFor(scope,name){
+  return scope.repos.find(r=>r.prototypeSet&&name===r.prefix+'/'+r.prototypeSet.entry);
+}
+
+// 草稿只保存改件。其余文件必须仍与冻结版本逐字相同，入口必须能由同一组源码重建。
+async function validateBundles(scope,changes,restoring=false){
+  for(const {prefix,prototypeSet:set} of scope.repos){
+    if(!set)continue;
+    const texts=new Map();
+    for(const [relative,pin] of Object.entries(set.pins)){
+      const name=prefix+'/'+relative;
+      const base=await regular(join(scope.cwd,name),maxBytes);
+      if((restoring||!changes.has(name))&&sha(base)!==pin)invalid();
+      const bytes=changes.get(name)||base;
+      const text=bytes.toString('utf8');
+      if(!Buffer.from(text).equals(bytes)||text.includes('\0'))invalid();
+      texts.set(relative,text);
+    }
+    verifySet(set,n=>texts.get(n));
+  }
+}
+
 function eligible(scope,name){
   if(!permitted(name)||name.length>450)return false;
   const r=scope.repos.find(r=>name.startsWith(r.prefix+'/'));
   if(!r)return false;
   const file=name.slice(r.prefix.length+1);
   if(blockedPath.test(file)||!permitted(file))return false;
+  if(!r.prototypeSet&&scope.repos.some(repo=>repo.prototypeSet)&&/\.html$/i.test(file))return false;
+  if(r.prototypeSet&&/\.(html|js|css)$/i.test(file))
+    return file===r.prototypeSet.entry||r.prototypeSet.assets.includes(file);
   if(scope.input.documentationDelivery===1)return r.kind==='docs'&&
     (/\.(?:md|txt|json)$/.test(file)||/^(?:scripts|tools)\/.*\.(?:mjs|py)$/.test(file));
   if([3,53,54,58].includes(scope.input.config.key))
@@ -151,33 +176,41 @@ function prepared(home,scope){
   const s=scope[state];
   if(!s||scope.home!==home||scope.event!==s.event||scope.input.attempt!==s.attempt||
       scope.input.workDraft.resumeFrom!==s.source||JSON.stringify(scope.input.workDraft.supplement)!==s.supplement||
-      scope.cwd!==s.cwd||binding(scope)!==s.token)invalid();
+      scope.cwd!==s.cwd||binding(scope)!==s.bindingHash)invalid();
   return s;
 }
 
-export async function saveWorkDraft(home,scope,preparing){
+export async function saveWorkDraft(home,scope,preparing,prestart=false){
   if(!scope?.input?.workDraft)return skipped('');
   try{
-    const {token,event,attempt}=prepared(home,scope);
+    const {bindingHash,event,attempt}=prepared(home,scope);
     await checkCheckout(scope,false);
     const names=[...new Set(await changedFiles(scope))].sort();
     const files=[];
+    const bundles=scope.repos.some(r=>r.prototypeSet);
     let total=0;
     for(const name of names){
       if(files.length>=maxCount||total>=maxBytes)break;
       if(!eligible(scope,name))continue;
       try{
-        const bytes=await regular(join(scope.cwd,name),Math.min(maxFile,maxBytes-total));
-        if(!safeText(bytes,name)||scope.originalFiles?.get(name)===sha(bytes))continue;
+        const bytes=await regular(join(scope.cwd,name),Math.min(entryFor(scope,name)?maxBytes:maxFile,maxBytes-total));
+        if((!entryFor(scope,name)&&!safeText(bytes,name))||scope.originalFiles?.get(name)===sha(bytes))continue;
         files.push([name,bytes.toString('base64')]);
         total+=bytes.length;
       }catch{/* 已删除的文件、链接或超限文件只留在原工作区，不生成删除指令。 */}
     }
-    if(!files.length)return skipped('没有可接续的源码或原型草稿。');
+    if(bundles){
+      if(files.length!==names.length)return skipped('整套草稿未保存，存在越界、超限或不安全的改件，保留本轮现场。');
+      try{await validateBundles(scope,new Map(files.map(([n,b])=>[n,Buffer.from(b,'base64')])));}
+      catch{return skipped('整套草稿未保存，入口、源码或冻结依赖不一致，请核对构建结果。');}
+    }
+    if(prestart&&(names.length||!scope.firstClaim||scope.input.workDraft.resumeFrom||
+      !await kickoffUnchanged(scope)))return skipped('启动前写入状态无法核实，请保留现场。');
+    if(!files.length&&!prestart)return skipped('没有可接续的源码或原型草稿。');
     const {dir,key}=await storage(home);
     const nonce=randomBytes(12);
     const cipher=createCipheriv('aes-256-gcm',key,nonce);
-    cipher.setAAD(aad(token,event,attempt));
+    cipher.setAAD(aad(bindingHash,event,attempt));
     // 失败路径仅随已验证的同一份 HTML 草稿加密。路径不完整或包含敏感数据时只存文件，不发自动修复信号。
     const paths=[];
     for(const [name,entries] of scope.requiredPaths||[]){
@@ -187,12 +220,13 @@ export async function saveWorkDraft(home,scope,preparing){
     const complete=paths.length<=12&&raw.length<=32768&&safeText(raw)&&
       paths.every(p=>files.some(([name])=>name===p.name));
     const omitted=names.length-files.length;
-    const draft=omitted||paths.length&&complete?{files,omitted,...(paths.length&&complete?{paths}:{})}:files;
+    const draft=prestart?{prestart:true,files:[]}:omitted||paths.length&&complete?{files,omitted,...(paths.length&&complete?{paths}:{})}:files;
     const body=Buffer.concat([cipher.update(JSON.stringify(draft)),cipher.final()]);
     preparing?.throwIfAborted();
     const handle=await open(pathFor(dir,event),'wx',0o600);
     try{await handle.writeFile(Buffer.concat([nonce,cipher.getAuthTag(),body]));}finally{await handle.close();}
     // 只有确实写入同一草稿的变更，才可作为后续自动返工的依据。摘要不进入任务回执。
+    if(prestart)return {saved:true,count:0,summary:"已核实执行器启动前仓库无写入。"};
     if(scope.repairAgent&&complete&&files.length===names.length)scope.savedFiles=new Map(files.map(([name,b64])=>[name,sha(Buffer.from(b64,'base64'))]));
     return {saved:true,count:files.length,omitted,summary:'本机已保留 '+files.length+' 个未完成文件，未推送。'};
   }catch{return skipped('本轮草稿未保存，请核对原工作区。');}
@@ -207,7 +241,7 @@ async function preflight(scope,files){
     seen.add(name);
     const bytes=Buffer.from(data,'base64');
     total+=bytes.length;
-    if(total>maxBytes||!safeText(bytes,name))invalid();
+    if(total>maxBytes||(!entryFor(scope,name)&&!safeText(bytes,name)))invalid();
     const path=join(scope.cwd,name);
     const info=await lstat(path).catch(e=>{if(e.code!=='ENOENT')throw e;});
     const original=scope.originalFiles?.get(name);
@@ -215,7 +249,7 @@ async function preflight(scope,files){
     const relative=name.slice(r.prefix.length+1);
     if(info){
       // 大仓库或无关联的符号链接可能阻止整轮回收快照。仅在 Git 能逐字节核对原文件时接续。
-      const current=await regular(path,maxFile);
+      const current=await regular(path,entryFor(scope,name)?maxBytes:maxFile);
       if(scope.originalFiles){
         if(!original||sha(current)!==original)invalid();
       }else{
@@ -255,10 +289,10 @@ async function apply(scope,{path,name,bytes,info}){
 
 // 只能由服务端已核验的补充操作指定来源。沿用原意见前缀验证旧草稿，之后保存时绑定全部新意见。
 // 允许紧邻的空轮没有生成文件，不能搜索磁盘、猜测事件号或忽略版本校验。
-function draftOrigin(scope,source,attempt,token){
+function draftOrigin(scope,source,attempt,bindingHash){
   const {workDraft,config,userDecisions,codeDelivery,repair,returnToReview}=scope.input;
   const prior=workDraft.supplement;
-  if(prior===undefined)return {id:source,round:attempt-1,token};
+  if(prior===undefined)return {id:source,round:attempt-1,bindingHash};
   if(!prior||codeDelivery!==1||(config.stepType||config.type)!=='rd.develop'||repair||returnToReview!=null||
       !eventId(prior.event)||!Number.isSafeInteger(prior.attempt)||prior.attempt<1||
       !(prior.attempt===attempt-1&&prior.event===source||
@@ -266,7 +300,39 @@ function draftOrigin(scope,source,attempt,token){
       !Number.isSafeInteger(prior.priorCount)||prior.priorCount<0||!Array.isArray(userDecisions)||
       prior.priorCount!==userDecisions.length-1||!userDecisions.every(note=>typeof note==='string'&&note.trim()))invalid();
   const previous=prior.priorCount?userDecisions.slice(0,prior.priorCount):undefined;
-  return {id:prior.event,round:prior.attempt,token:binding(scope,previous===undefined?null:previous)};
+  return {id:prior.event,round:prior.attempt,bindingHash:binding(scope,previous===undefined?null:previous)};
+}
+
+// 旧版漏件只由同一步、同来源的节点只读交接补齐，不能采信报告正文或任意工作区路径。
+async function completeLegacy(scope,source,files,omitted){
+  const groups=scope.readSet?.index.filter(g=>g.draft&&g.event===source&&g.step===scope.input.step);
+  if(groups?.length!==1||!Array.isArray(files)||!files.length||files.length+omitted>maxCount)return false;
+  const original=new Map(files);
+  const seen=new Set();
+  if(original.size!==files.length)return false;
+  const missing=[];
+  let total=0;
+  for(const {name,sha256} of groups[0].files){
+    if(name==='steer-progress.md')continue;
+    if(seen.has(name))return false;
+    seen.add(name);
+    const repo=scope.repos.find(r=>r.prototypeSet&&name.startsWith(r.prefix+'/'));
+    if(!repo||!eligible(scope,name))return false;
+    const relative=name.slice(repo.prefix.length+1),set=repo.prototypeSet;
+    if(relative!==set.entry&&!set.assets.includes(relative))return false;
+    const copy=scope.readSet.files.filter(f=>f.local.endsWith('/'+source+'/'+name)&&f.sha256===sha256);
+    if(copy.length!==1)return false;
+    const bytes=await regular(copy[0].local,maxBytes-total);
+    total+=bytes.length;
+    if(sha(bytes)!==sha256)return false;
+    if(original.has(name)){
+      if(original.get(name)!==bytes.toString('base64'))return false;
+      original.delete(name);
+    }else if(sha256!==set.pins[relative])missing.push([name,bytes.toString('base64')]);
+  }
+  if(original.size||missing.length!==omitted)return false;
+  files.push(...missing);
+  return true;
 }
 
 export async function restoreWorkDraft(home,scope){
@@ -274,28 +340,37 @@ export async function restoreWorkDraft(home,scope){
   if(source===undefined)return skipped('');
   let plan,paths,omitted;
   try{
-    const {token,event,attempt}=prepared(home,scope);
+    const {bindingHash,event,attempt}=prepared(home,scope);
     if(!eventId(source)||BigInt(source)>=BigInt(event)||attempt<2||
       scope.input.handoff?.resumeFrom&&scope.input.handoff.resumeFrom!==source)invalid();
     const {dir,key}=await storage(home);
-    const origin=draftOrigin(scope,source,attempt,token);
+    const origin=draftOrigin(scope,source,attempt,bindingHash);
     const bytes=await regular(pathFor(dir,origin.id),6*maxFile,true);
     const cipher=createDecipheriv('aes-256-gcm',key,bytes.subarray(0,12));
     cipher.setAuthTag(bytes.subarray(12,28));
-    cipher.setAAD(aad(origin.token,origin.id,origin.round));
+    cipher.setAAD(aad(origin.bindingHash,origin.id,origin.round));
     const draft=JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)),cipher.final()]));
     const files=Array.isArray(draft)?draft:draft.files;
     paths=draft.paths;
     omitted=draft.omitted??0;
     if(!Number.isSafeInteger(omitted)||omitted<0)invalid();
+    if(omitted&&scope.repos.some(r=>r.prototypeSet)){
+      if(!await completeLegacy(scope,source,files,omitted))
+        return skipped('旧版草稿缺件，缺少同事件可信原件与摘要，已隔离，未写入。');
+      omitted=0;
+    }
     await checkCheckout(scope,true);
+    if(draft.prestart===true&&files.length===0&&!omitted)return {...skipped('上一轮启动前停止，已核实当轮无仓库写入，本轮沿用相同冻结版本。'),prestart:true};
     plan=await preflight(scope,files);
+    await validateBundles(scope,new Map(plan.map(f=>[f.name,f.bytes])),true);
     if(paths&&(!scope.repairAgent||!Array.isArray(paths)||paths.length>12||!paths.every(p=>
       Array.isArray(p.path)&&p.path.length<=107&&p.path.every(arg=>typeof arg==='string')&&
       plan.some(f=>f.name===p.name&&f.name.endsWith('.html')))))invalid();
   }catch{return result();}
   try{
     for(const entry of plan)await apply(scope,entry);
+    for(const entry of plan)if(!(await regular(entry.path,maxBytes)).equals(entry.bytes))invalid();
+    await validateBundles(scope,new Map(plan.map(f=>[f.name,f.bytes])));
   }catch{
     throw new DeliveryError('草稿接续时工作区变化，已停止本轮，未推送。');
   }

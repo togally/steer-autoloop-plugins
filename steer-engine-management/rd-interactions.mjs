@@ -53,7 +53,9 @@ export function routes(args){
 
 // 内容检查使用浏览器的命中测试。整页纵向滚动及局部表格滚动均允许，不能有覆盖层挡住目标。
 // 每次核对后还原滚动位置，不调用 focus 来伪造键盘焦点。
-function reachable(focus){
+function reachable(input){
+  const focus=input===true;
+  const describe=el=>el?el.tagName+'['+[...document.getElementsByTagName(el.tagName)].indexOf(el)+']':'视口外';
   if(self.origin!=='null')return false;
   const root=document.querySelector('dialog:modal')||document.body;
   const nodes=focus?[document.activeElement]:[...root.querySelectorAll('h1,h2,h3,button,a[href],input,select,textarea,summary,[tabindex="0"]')];
@@ -73,15 +75,21 @@ function reachable(focus){
         if((el.scrollHeight>el.clientHeight||el.scrollWidth>el.clientWidth)&&!saved.has(el))saved.set(el,[el.scrollLeft,el.scrollTop]);
         if(getComputedStyle(el).opacity==='0')return false;
       }
+      const rect=node.getBoundingClientRect();
+      if(!focus&&input?.skip&&node.matches('a[href]')&&node.getAttribute('href')===input.skip&&
+        document.activeElement!==node&&rect.width===1&&rect.height===1&&
+        [...document.links].filter(a=>a.getAttribute('href')===input.skip).length===1)continue;
+      let cover;
       if(!focus)node.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
       const visible=[...node.getClientRects()].some(rect=>{
         const x=(Math.max(0,rect.left)+Math.min(innerWidth,rect.right))/2;
         const y=(Math.max(0,rect.top)+Math.min(innerHeight,rect.bottom))/2;
         if(!(rect.width&&rect.height&&x>=0&&x<innerWidth&&y>=0&&y<innerHeight))return false;
         const hit=document.elementFromPoint(x,y);
+        cover=hit;
         return hit&&node.contains(hit);
       });
-      if(!visible)return false;
+      if(!visible)return focus?false:describe(node)+' 被 '+describe(cover)+' 遮挡';
     }
     return true;
   }finally{
@@ -153,7 +161,36 @@ async function perform(frame,page,step,counts){
   return true;
 }
 
-export async function exercise(frame,page,steps,layout,trouble){
+// 在独立页面上真实按键，不能改变待验路径的初始焦点。
+export async function probeSkip(frame,page){
+  const href=await frame.evaluate(()=>{
+    const candidates=[...document.links].filter(a=>{
+      const r=a.getBoundingClientRect();
+      return r.width===1&&r.height===1&&a.getAttribute('href')?.startsWith('#')&&
+        document.getElementById(a.getAttribute('href').slice(1));
+    });
+    return candidates.length===1?candidates[0].getAttribute('href'):null;
+  });
+  if(!href)return {ok:true};
+  // 同一控件必须在退场动画结束后可见、可达，不能用程序替代真实键盘。
+  await page.keyboard.press('Tab');
+  await page.waitForTimeout(80);
+  const focused=await frame.evaluate(id=>{
+    const link=document.activeElement,r=link.getBoundingClientRect();
+    return link.matches('a[href]')&&link.getAttribute('href')===id&&r.width>1&&r.height>1;
+  },href);
+  if(!focused||!await frame.evaluate(reachable,true))return fail('跳转链接按 Tab 后未获得可见焦点。');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(90);
+  const landed=await frame.evaluate(id=>{
+    const target=document.getElementById(id.slice(1));
+    return target&&document.activeElement===target;
+  },href);
+  if(!landed||!await frame.evaluate(reachable,true))return fail('跳转链接按 Enter 后未聚焦到目标。');
+  return {ok:true,skip:href};
+}
+
+export async function exercise(frame,page,steps,layout,trouble,skip){
   const counts={keys:0,tabs:0,enters:0,focus:0,assertions:0,disabled:0,clicks:0,layouts:0,simulated:false};
   const reasons={focus:'焦点没有落到指定控件，或控件被遮挡',click:'未找到唯一且可点击的目标',text:'未看到预期内容',
     absent:'仍显示预期隐藏的内容',enabled:'目标尚不可用',disabled:'目标没有禁用',fill:'未找到可输入的字段',select:'未找到下拉框或选项'};
@@ -169,7 +206,14 @@ export async function exercise(frame,page,steps,layout,trouble){
       const scrolls=await frame.evaluate(layout,modal);
       if(!Number.isInteger(scrolls)||scrolls<0||scrolls>12)
         return fail(prefix+(scrolls===-2?'整页或弹窗横向溢出。':'内容为空、被截断或无法滚动。'));
-      if(!await frame.evaluate(reachable,false))return fail(prefix+'标题或控件被遮挡，或页面控件过多。');
+      let hit=await frame.evaluate(reachable,{skip});
+      for(let retry=0;typeof hit==='string'&&retry<8;retry++){
+        await page.waitForTimeout(75);
+        hit=await frame.evaluate(reachable,{skip});
+      }
+      if(hit!==true)return fail(prefix+(typeof hit==='string'?hit:'标题或控件被遮挡，或页面控件过多。'));
+      if((step.op==='Tab'||step.op==='Shift+Tab')&&!await frame.evaluate(reachable,true))
+        return fail(prefix+'键盘焦点逃逸或被遮挡。');
       counts.layouts++;
     }catch{
       return fail(prefix+(reasons[step.op]||'无法执行指定操作')+'。');

@@ -1,4 +1,4 @@
-import {exercise,routes} from './rd-interactions.mjs';
+import {exercise,routes,probeSkip} from './rd-interactions.mjs';
 export const maxHtml=12*1024*1024;
 import {existsSync} from 'node:fs';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -284,8 +284,18 @@ async function inspect(browser,html,width,height,path,route,disabled=false,captu
     }
     const interactive=await frame.locator('a[href],button,input:not([type="hidden"]),select,textarea,summary,'+
       '[tabindex="0"],[role="tab"],[role="button"]').filter({visible:true}).count()>0;
+    if(route?.probe){
+      const proof=await probeSkip(frame,page);
+      return await trouble()||proof;
+    }
     if(route){
-      const result=await exercise(frame,page,route.steps,layout,trouble);
+      const tiny=await frame.evaluate(()=>[...document.links].some(link=>{
+        const r=link.getBoundingClientRect();
+        return r.width===1&&r.height===1;
+      }));
+      const proof=tiny?await inspect(browser,html,width,height,[],{hash:route.hash,probe:true}):{ok:true};
+      if(!proof.ok)return proof;
+      const result=await exercise(frame,page,route.steps,layout,trouble,proof.skip);
       if(!result.ok)return result;
       if(captures&&(issue=await captureView(page,width,height,captures)))return issue;
       return await trouble()||{...result,width,height,scrolls,interactive,dialogs:0,triggers:0,focusReturns:0};

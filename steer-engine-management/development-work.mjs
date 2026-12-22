@@ -15,7 +15,7 @@ import {referenceGuide} from './rd-reference.mjs';
 import {javaTestGuide,prepareChecks,validateChecks,markRepair,EnvironmentUnavailable} from './rd-checks.mjs';
 import {captureInputs,restoreWorkDraft,saveWorkDraft} from './rd-draft.mjs';
 import {sealRound,kickoffUnchanged} from './branch-rounds.mjs';
-import {captureName,captureStep,receiptSafetyIssue,receiptIssue,verifyText,textReference,tooLarge,permitted,sensitive,fileIssue,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
+import {captureName,captureStep,receiptSafetyIssue,receiptIssue,verifyText,textReference,tooLarge,permitted,sensitive,fileIssue,prototypeGuide,prototypeRole,checkSets,manifestIssues,installPreflight,deliveryOutcome,kickoffIssue,canReportBlock,qualityRules,
   checkpointKind,checkpointIssue,
   explicitBlock,missingSummary,prototypeRequired,htmlRequired,inquiryIssue,frontendRecheckAllowed,implementationIssue,implementationFile,restartChoices,alignmentFileIssue} from './development-preflight.mjs';
 import {prepareHandoff,confirmHandoff,checkpoint,localDraft} from './development-handoff.mjs';
@@ -265,6 +265,7 @@ function snapshot(scope,summary,verify,payload){
   if(scope.repos){
     const documentation=scope.input.documentationDelivery===1;
     const issues=manifestIssues(manifest.files,scope.name,scope.repos,!!scope.input.handoff,documentation,captureStep(scope.input));
+    if(!issues.length)checkSets(scope.repos,manifest.files,scope.cwd);
     if(issues.length)throw new DeliveryError(issues.slice(0,4).join('，')+'。请按交付规则修订并复核引用，未推送');
     if(scope.input.codeDelivery===1&&!(canReportBlock(scope.input)&&explicitBlock(manifest))){
       const issue=implementationIssue(manifest,scope.repos,Number.isInteger(scope.input.returnToReview),documentation,
@@ -286,7 +287,7 @@ function snapshot(scope,summary,verify,payload){
     if(issue)throw new DeliveryError(issue);
     if(entry.name.endsWith('.docx') && !validWord(bytes))throw new DeliveryError('Word 文档验证失败，请核对文档内容及 Worker Python 3 环境');
     size+=bytes.length;
-    const unsafe=fileIssue(entry.name,bytes.toString('utf8'),names.size-1);
+    const unsafe=fileIssue(entry.name,bytes.toString('utf8'),names.size-1,scope.repos);
     if(size>12*1024*1024||hash(bytes)!==entry.sha256||unsafe){
       if(scope.repos)throw new DeliveryError((unsafe||'清单第 '+names.size+' 项'+(size>12*1024*1024?'累计超过 12 MiB':'摘要不符'))+'，未推送');
       return;
@@ -425,6 +426,13 @@ export async function prepareGithub(scope,job) {
     if (hash(file(join(local,'SKILL.md'),521000))!==scope.skillHash) throw new SkillUnavailable('Skill 入口已变化');
     job.rule.prompt+='\n本轮只从以下入口加载指定 Skill 和所需子文档，不要将其列入交付：'+join(local,'SKILL.md');
   }
+  if(prototypeRole(scope.input.config)&&!scope.inquiry){
+    for(const repo of scope.repos||[]){
+      if(repo.kind!=='docs')continue;
+      const names=(await git(repo,'ls-files','-z')).split('\0');
+      job.rule.prompt+='\n'+prototypeGuide(repo,names,n=>file(join(repo.dir,n),12*1024*1024));
+    }
+  }
   if (scope.repos||scope.input.kickoff) job.rule.prompt+='\n'+instructions(scope)+'\n'+installPreflight(scope);
   if(scope.input.retryStep===true&&!scope.input.authorizedAction&&!scope.input.analysis&&!scope.input.kickoff){
     job.rule.prompt+='\n本轮重试当前步骤，feedback 是上次意见的背景。沿用已确认范围和明确的修改意见，'+
@@ -456,6 +464,12 @@ export async function prepareGithub(scope,job) {
         if((await restoreWorkDraft(scope.home,scope)).restored&&(await saveWorkDraft(scope.home,scope,preparing)).saved)
           error.message+=' 已保留本轮草稿。';
       }
+      if(error instanceof EnvironmentUnavailable&&scope.firstClaim&&scope.input.workDraft&&!scope.input.workDraft.resumeFrom){
+        preparing.throwIfAborted();
+        await captureInputs(scope);
+        const proof=await saveWorkDraft(scope.home,scope,preparing,true);
+        if(proof.saved)error.message+=' '+proof.summary;
+      }
       throw error;
     }
   }
@@ -468,6 +482,7 @@ export async function prepareGithub(scope,job) {
       if(scope.input.captureRecheck&&(scope.input.captureRecheck!==scope.input.workDraft?.resumeFrom||
           !captureStep(scope.input)||!recovery.restored||scope.verification?.plan.kind!=='browser'))
         throw new EnvironmentUnavailable('截图补查未能恢复原草稿或原型工具，已保留原任务，本轮未启动 AI。');
+      if(recovery.prestart)job.rule.prompt=job.rule.prompt.replace('本轮无可传输草稿，核对远端与已验收清单，无法确认上次写入时停止并申请核对。','');
       if(recovery.summary)job.rule.prompt+='\n'+recovery.summary;
       scope.restored=!!recovery.restored;
       await prepareRepair(scope,job);

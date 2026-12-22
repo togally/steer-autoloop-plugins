@@ -1,4 +1,4 @@
-import {resolutionIssue,canReportBlock,explicitBlock,missingSummary} from './development-preflight.mjs';
+import {checkSets,fileIssue,manifestIssues,resolutionIssue,canReportBlock,explicitBlock,missingSummary} from './development-preflight.mjs';
 // 仅通过平台签发的同任务清单读取历史，禁止按模型给出的路径或运行编号查找。
 import {renameSync,readFileSync,writeFileSync,realpathSync,lstatSync,mkdtempSync,mkdirSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
@@ -41,19 +41,36 @@ function safeBytes(path,limit){
 // 旧工作区只作取证，永不覆盖新检出的分支。跨节点仅交接允许交付的文本改动。
 export async function checkpoint(scope,permitted,sensitive){
   const names=['steer-progress.md',...await changedFiles(scope).catch(()=>[])];
-  let remaining=512*1024;
+  const grouped=scope.repos?.some(r=>r.prototypeSet);
+  if(grouped){
+    // 把未改的依赖一起装入只读包。任何遗漏均不得交回部分原型。
+    for(const {prefix,prototypeSet:set} of scope.repos){
+      if(!set||!names.some(n=>n.startsWith(prefix+'/')))continue;
+      for(const path of [set.entry,...set.assets]){
+        const full=prefix+'/'+path;
+        if(!names.includes(full))names.push(full);
+      }
+    }
+    if(names.length>80)return null;
+  }
+  let remaining=grouped?4*1024*1024:512*1024;
   const files=[];
   for(const name of names.slice(0,80)){
     if(!permitted(name)||/(?:^|\/)(?:credentials?|secrets?|application[-.]|config\.|id_rsa)|\.(?:png|jpe?g|webp|docx|woff2|properties|ya?ml)$/i.test(name))continue;
     try{
       const bytes=safeBytes(join(scope.cwd,name),remaining);
       const content=bytes.toString('utf8');
-      if(!bytes.length||!Buffer.from(content).equals(bytes)||content.includes('\0')||sensitive.test(content))continue;
+      if(!bytes.length||!Buffer.from(content).equals(bytes)||content.includes('\0')||(grouped?fileIssue(name,content,0,scope.repos):sensitive.test(content)))continue;
       files.push({name,content,sha256:digest(bytes)});
       remaining-=bytes.length;
     }catch{/* 删除、过大或不安全的文件留在原工作区。 */}
   }
   if(!files.length)return null;
+  if(grouped){
+    const changed=files.filter(f=>f.name!=='steer-progress.md');
+    if(changed.length!==names.length-1||manifestIssues(changed,'',scope.repos,false).length)return null;
+    try{checkSets(scope.repos,changed,scope.cwd);}catch{return null;}
+  }
   const bundle=pack(files);
   if(scope.doc&&eventId.test(scope.event)){
     const data={task:scope.task,step:scope.input.step,event:scope.event,bundle};
@@ -67,7 +84,7 @@ export function localDraft(doc,input){
   const event=input.handoff?.resumeFrom;
   if(!eventId.test(event)||input.previous.some(r=>r.event===event))return;
   let data;
-  try{data=JSON.parse(safeBytes(join(doc,'draft-'+event+'.json'),2*1024*1024))}
+  try{data=JSON.parse(safeBytes(join(doc,'draft-'+event+'.json'),16*1024*1024))}
   catch(e){if(e.code==='ENOENT')return;throw e;}
   if(data.task!==input.task||data.event!==event||data.step!==input.step)throw new DeliveryError('草稿归属不符');
   input.previous.push({event,step:input.step,draft:true,archive:true,
