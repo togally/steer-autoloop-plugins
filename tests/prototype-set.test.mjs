@@ -448,9 +448,28 @@ const temporaryPage = [
   '    f.write(Path("a.js").read_text())'
 ].join('\n');
 
-for(const [kind,source] of [
+const pageReplacements = [
   ['临时文件替换变量后缀页面',temporaryPage+'\nPath(f.name).replace("../page."+ext)'],
   ['临时文件替换固定后缀页面',temporaryPage+'\nPath(f.name).replace("../page.html")'],
+];
+
+for(const build of ['ui/compose (1).py','ui/.compose.py']){
+  for(const [kind,source] of pageReplacements){
+    for(const extra of [false,true]){
+      test('交付范围外的构建候选 '+build+' '+kind+(extra?' 双页':' 单页'),()=>{
+        const repo={prefix:'docs/a/b',kind:'docs'};
+        const files={'page.html':'run()','ui/a.js':'run()',[build]:source};
+        if(extra)files['other.html']='other';
+        assert.throws(()=>checks.prototypeGuide(repo,Object.keys(files),n=>files[n]),
+          {message:'无法唯一确认历史入口，构建读写范围不明 '+build});
+        assert.equal(repo.prototypeSet,undefined);
+      });
+    }
+  }
+}
+
+for(const [kind,source] of [
+  ...pageReplacements,
   ['调用别名','from shutil import copyfile as print\nprint(source,destination)'],
   ['字节路径','from shutil import copyfile\ncopyfile(b"a.js",b"../page.html")'],
   ['变量扩展名','from shutil import copyfile\next="js"\ncopyfile("a."+ext,"../page.html")'],

@@ -1207,7 +1207,7 @@ function snapshotTarget(build,body){
 
 export function prototypeGuide(repo,names,read){
   // 只在当前冻结文件清单内解析构建关系。未找到构建时，单页仍是固定入口。
-  const builds=names.filter(n=>n.endsWith('.py')&&permitted(n));
+  const builds=names.filter(n=>/\.py$/i.test(n));
   // 按支持的目录关系识别候选，避免把其他目录的配置读写工具当作原型构建。
   const folders=new Set();
   for(const name of names){
@@ -1219,6 +1219,11 @@ export function prototypeGuide(repo,names,read){
   for(const build of builds){
     const parts=build.split('/');
     const inScope=folders.has(parts.slice(0,-1).join('/'))||folders.has(parts.slice(0,-2).join('/'));
+    // 先按目录识别候选。无法安全读取的候选不能被当作没有构建的静态页。
+    if(!permitted(build)){
+      if(inScope)throw Error('无法唯一确认历史入口，构建读写范围不明 '+build);
+      continue;
+    }
     const body=read(build);
     const target=snapshotTarget(build,body);
     if(target){
