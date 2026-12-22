@@ -378,18 +378,22 @@ for(const [reason,source] of [
 for(const [first,last] of [['old','new'],['new','old']]){
   for(const pages of [1,2]){
     for(const mode of ['不移动','直接移动','别名移动']){
-      test(`拼接扩展名时停止生成清单：${pages}页 ${first} ${mode}`,()=>{
-        const repo={prefix:'docs/a/b',kind:'docs'};
-        const data={'ui/a.js':'run()',[first+'.html']:'run()',
-          'ui/compose.py':['from pathlib import Path',`output=Path("../${first}."+"html")`,
-            'output.write_text(Path("a."+"js").read_text())',
-            mode==='别名移动'?'dest=output':'',
-            mode==='不移动'?'':`${mode==='别名移动'?'dest':'output'}.replace("../${last}."+"html")`
-          ].join('\n')};
-        if(pages===2)data[last+'.html']='run()';
-        assert.throws(()=>checks.prototypeGuide(repo,Object.keys(data),n=>data[n]),/无法唯一确认历史入口.*ui\/compose\.py/);
-        assert.equal(repo.prototypeSet,undefined);
-      });
+      for(const [read,write,convert] of [
+        ['text','text',''],['text','bytes','.encode()'],['bytes','text','.decode()'],['bytes','bytes','']
+      ]){
+        test(`拼接扩展名时停止生成清单 ${read}到${write}：${pages}页 ${first} ${mode}`,()=>{
+          const repo={prefix:'docs/a/b',kind:'docs'};
+          const data={'ui/a.js':'run()',[first+'.html']:'run()',
+            'ui/compose.py':['from pathlib import Path',`output=Path("../${first}."+"html")`,
+              `output.write_${write}(Path("a."+"js").read_${read}()${convert})`,
+              mode==='别名移动'?'dest=output':'',
+              mode==='不移动'?'':`${mode==='别名移动'?'dest':'output'}.replace("../${last}."+"html")`
+            ].join('\n')};
+          if(pages===2)data[last+'.html']='run()';
+          assert.throws(()=>checks.prototypeGuide(repo,Object.keys(data),n=>data[n]),/无法唯一确认历史入口，构建读写范围不明 ui\/compose\.py/);
+          assert.equal(repo.prototypeSet,undefined);
+        });
+      }
     }
   }
 }
@@ -403,4 +407,37 @@ test('同一脚本缓存不跨项目复用目录判断',()=>{
   assert.throws(()=>guide({'ui/job.py':helper,'old.html':'run()'}),/构建读写范围不明/);
   assert.throws(()=>guide({'ui/job.py':script,'old.html':'run()'}),/构建读写范围不明/);
   assert.throws(()=>guide({'ui/job.py':script,'ui/a.js':'run()'}),/构建读写范围不明/);
+});
+
+test('发布工具在原型目录外按字节读写，不影响静态入口',()=>{
+  const repo={prefix:'docs/a/b',kind:'docs'};
+  const files={'guide/index.html':'page','release/compose.py':[
+    'def package(source, output):','    body=source.read_bytes()',
+    '    (output / "a.js").write_bytes(body)','    (output / "index.html").write_text(body.decode())'
+  ].join('\n')};
+  checks.prototypeGuide(repo,Object.keys(files),n=>files[n]);
+  assert.equal(repo.prototypeSet.entry,'guide/index.html');
+});
+
+for(const source of [
+  'read=src.read_bytes\nwrite=dest.write_bytes\nwrite(read())',
+  'with open(src,"rb") as f, open(dest,"wb") as out:\n    out.write(f.read())',
+  'dest.write_bytes(src.read_bytes())'
+]){
+  test('原型目录内拒绝无法静态核实的读写 '+source.split('\n')[0],()=>{
+    const repo={prefix:'docs/a/b',kind:'docs'};
+    const files={'guide/index.html':'page','guide/ui/job.py':source};
+    assert.throws(()=>checks.prototypeGuide(repo,Object.keys(files),n=>files[n]),/构建读写范围不明 guide\/ui\/job\.py/);
+    assert.equal(repo.prototypeSet,undefined);
+  });
+}
+
+test('读取页面后向临时流写入文本不构成路径写入',()=>{
+  const files={'guide/index.html':'page','guide/ui/sync.py':[
+    'from pathlib import Path','root=Path(".")','data=(root / "index.html").read_text()',
+    'with tempfile.NamedTemporaryFile(mode="w") as writer:','    writer.write(data)'
+  ].join('\n')};
+  const repo={prefix:'docs/a/b',kind:'docs'};
+  checks.prototypeGuide(repo,Object.keys(files),n=>files[n]);
+  assert.equal(repo.prototypeSet.entry,'guide/index.html');
 });

@@ -958,16 +958,22 @@ def static_build(origin):
             return False
     return True
 def inspect():
+    # 先判定读写范围，再决定能否用文本构建规则验证。保留绑定到变量的方法引用。
+    attrs = [n for n in nodes if isinstance(n, ast.Attribute)]
+    inputs = [n for n in attrs if n.attr in ('read_text', 'read_bytes')]
+    outputs = [n for n in attrs if n.attr in ('write_text', 'write_bytes')]
+    opens = any(isinstance(n, ast.Name) and n.id == 'open' for n in nodes) or any(
+        n.attr == 'open' for n in attrs)
+    if not inputs and not opens:
+        return None
     reads = calls('read_text')
     writes = calls('write_text')
-    if not reads:
-        return None
-    # 扩展名可能由表达式生成。读写并存时不能仅凭缺少后缀就认定是静态页。
-    if not any(literal(n).lower().endswith(('.css','.js','.html')) for n in nodes):
-        if not writes:
+    unsupported = opens or len(inputs) != len(reads) or len(outputs) != len(writes)
+    if unsupported or not any(literal(n).lower().endswith(('.css','.js','.html')) for n in nodes):
+        if not outputs and not opens:
             return None
-        # 路径可先赋给变量再读写，缺少配套文件时也要阻止回退。
-        receivers = [call.func.value for call in reads + writes]
+        # 明确使用路径的候选即使缺件也不能回退。其余工具由调用方按冻结目录区分。
+        receivers = [n.value for n in inputs + outputs]
         receivers.extend(n.value for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign)))
         if any(isinstance(src, ast.Call) and isinstance(src.func, ast.Name)
                and src.func.id == 'Path' for src in receivers):
@@ -1035,7 +1041,6 @@ print(json.dumps(inspect()))
 const buildCache=new Map();
 export function prototypeSet(build,read,inScope=true){
   const body=read(build);
-  if(!body.includes('read_text'))return;
   const key=digest(body);
   if(!buildCache.has(key)){
     const parsed=spawnSync('python3',['-I','-S','-B','-c',inspectBuild],{input:body,encoding:'utf8',timeout:10000});
