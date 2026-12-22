@@ -539,7 +539,7 @@ for(const [scenario,page] of [
 }
 
 test('无构建程序的订单入口允许局部状态文案变化，证据不足只允许原稿',()=>{
-  checks.verifySet(singlePage().prototypeSet,()=>orderPage.replace('等待付款','已付款'));
+  checkBoth(orderPage,'等待付款','已付款');
   const set=singlePage('<main>订单</main>').prototypeSet;
   checks.verifySet(set,()=>'<main>订单</main>');
   assert.throws(()=>checks.verifySet(set,()=>'<main>天气</main>'),/历史入口/);
@@ -569,7 +569,7 @@ test('无构建程序时重新计算交付摘要也不能把天气页当作订�
     checks.checkSets([repo],[{name,sha256}],cwd);
   }
   assert.throws(()=>submit(weatherPage),/历史入口/);
-  submit(orderPage.replace('等待付款','已付款'));
+  checkBoth(orderPage,'等待付款','已付款','清单');
 });
 
 for(const tag of ['p','span','li','td','small']){
@@ -580,7 +580,7 @@ for(const tag of ['p','span','li','td','small']){
     const page='<nav>首页</nav><main>'+body+'<button onclick="location.reload()">刷新</button></main>';
     const set=singlePage(page).prototypeSet;
     checks.verifySet(set,()=>page);
-    checks.verifySet(set,()=>page.replace('等待付款','已付款'));
+    checkBoth(page,'等待付款','已付款');
     assert.throws(()=>checks.verifySet(set,()=>page.replace('订单列表','天气预报').replace('等待付款','晴')),/历史入口/);
   });
 }
@@ -603,7 +603,7 @@ for(const prefix of ['<h1>首页</h1>','<h1>概览</h1>','<span>今日</span>'])
           checks.checkSets([repo],[{name,sha256}],cwd);
         }
         submit(page);
-        submit(page.replace('等待付款','已付款'));
+        checkBoth(page,'等待付款','已付款',channel);
         assert.throws(()=>submit(page.replace('订单列表','天气预报').replace('等待付款','晴')),/历史入口/);
       });
       for(const [original,replacement,allowed] of [
@@ -627,7 +627,7 @@ for(const prefix of ['<h1>首页</h1>','<h1>概览</h1>','<span>今日</span>'])
             checks.checkSets([repo],[{name,sha256}],cwd);
           }
           submit(page);
-          if(allowed)submit(page.replace(original,allowed));
+          if(allowed)checkBoth(page,original,allowed,channel);
           assert.throws(()=>submit(page.replace(original,replacement)),/历史入口/);
         });
       }
@@ -639,8 +639,8 @@ test('只有通用标题时单段正文也需保留可比对的文字',()=>{
   const page='<nav>首页</nav><main><h1>概览</h1><p>等待付款</p><button>刷新</button></main>';
   const set=singlePage(page).prototypeSet;
   assert.throws(()=>checks.verifySet(set,()=>page.replace('等待付款','天气预报')),/历史入口/);
-  checks.verifySet(set,()=>page.replace('等待付款','已付款'));
-  checks.verifySet(set,()=>page.replace('等待付款','等待确认'));
+  checkBoth(page,'等待付款','已付款');
+  checkBoth(page,'等待付款','等待确认');
 });
 
 test('旧记录只有首尾摘要时只接受原稿',()=>{
@@ -659,7 +659,7 @@ for(const [title,action,before,after] of [
     const html='<nav>Home</nav><main><h1>'+title+'</h1><p>'+before+'</p><button>'+action+'</button></main>';
     const set=singlePage(html).prototypeSet;
     const edited=html.replace(before,after);
-    checks.verifySet(set,()=>edited);
+    checkBoth(html,before,after);
     for(const changed of [edited.replace(title,'Other'),edited.replace(action,'Other')]){
       assert.throws(()=>checks.verifySet(set,()=>changed),/历史入口.*设计评审/);
     }
@@ -675,7 +675,7 @@ test('不同区域不能借用上一节的标题和控件，保留具体差异',
 test('原稿明确标明的输出值可以变化，控件身份仍须保留',()=>{
   const html='<nav>Home</nav><main><h1>Lab</h1><output for="run">Busy</output><button id="run">Run</button></main>';
   const set=singlePage(html).prototypeSet;
-  checks.verifySet(set,()=>html.replace('Busy','Idle'));
+  checkBoth(html,'Busy','Idle');
   assert.throws(()=>checks.verifySet(set,()=>html.replace('Run','Stop')),/控件.*设计评审/);
 });
 
@@ -697,11 +697,15 @@ test('多词英文标题下的自由段落不能整体替换，原稿输出字�
   const set=singlePage(page).prototypeSet;
   assert.throws(()=>checks.verifySet(set,()=>page.replace('Order processing','Weather forecast')),/main\/p.*设计评审/);
   const output=page.replace('<p>','<output>').replace('</p>','</output>');
-  checks.verifySet(singlePage(output).prototypeSet,()=>output.replace('Order processing','Order completed'));
+  checkBoth(output,'Order processing','Order completed');
   assert.throws(()=>checks.verifySet(set,()=>output),/历史入口.*设计评审/);
 });
 
 for(const [title,before,after,action,allow=false] of [
+  ['业务中心','查看订单','查看天气','刷新'],
+  ['业务中心','待确认','已降雨','刷新'],
+  ['订单办理','待确认','已降雨','刷新'],
+  ['System Overview','Queued','In London','Refresh'],
   ['业务中心','订单管理','天气预报','刷新'],
   ['系统管理','订单处理','明日天气晴。','刷新'],
   ['工作中心','订单处理','天气预报','刷新'],
@@ -715,17 +719,11 @@ for(const [title,before,after,action,allow=false] of [
   for(const channel of ['入口','清单']){
     test(['单段复验',channel,title,before,after].join(' '),()=>{
       const page='<nav>Home</nav><main><h1>'+title+'</h1><p>'+before+'</p><button>'+action+'</button></main>';
-      const repo=singlePage(page),html=page.replace(before,after);
-      function submit(){
-        if(channel==='入口')return checks.verifySet(repo.prototypeSet,()=>html);
-        const name=repo.prefix+'/'+repo.prototypeSet.entry;
-        const cwd=realpathSync(mkdtempSync(join(tmpdir(),'single-page-')));
-        mkdirSync(join(cwd,repo.prefix,'ui'),{recursive:true});
-        writeFileSync(join(cwd,name),html);
-        checks.checkSets([repo],[{name,sha256:createHash('sha256').update(html).digest('hex')}],cwd);
+      assert.throws(()=>checkRevision(page,page.replace(before,after),channel),/第 1 处 main\/p.*设计评审/);
+      if(allow){
+        const declared=declareValues(page,before,after);
+        checkRevision(declared,declared.replace('>'+before+'<','>'+after+'<'),channel);
       }
-      if(allow)submit();
-      else assert.throws(submit,/第 1 处 main\/p.*设计评审/);
     });
   }
 }
@@ -736,4 +734,53 @@ test('单段复验不能借用其他容器的操作或旧版宽松标记',()=>{
   set.shell.fields[0].value=true;
   assert.throws(()=>checks.verifySet(set,()=>html.replace('待确认','已通过')),/main\/p.*设计评审/);
   assert.throws(()=>checks.verifySet(set,()=>html.replace('待确认','天气预报')),/main\/p.*设计评审/);
+});
+
+// 同一份冻结原稿分别经过入口校验和重新计算摘要的清单校验。
+function declareValues(page,before,...targets){
+  return page.replace('>'+before+'<'," data-steer-values='"+JSON.stringify([before,...targets])+"'>"+before+'<');
+}
+
+function checkBoth(page,before,after,channel='入口'){
+  const edit=html=>html.replace('>'+before+'<','>'+after+'<');
+  assert.throws(()=>checkRevision(page,edit(page),channel),/设计评审/);
+  const declared=declareValues(page,before,after);
+  checkRevision(declared,edit(declared),channel);
+}
+
+function checkRevision(page,edited,channel){
+  const repo=singlePage(page);
+  if(channel==='入口')return checks.verifySet(repo.prototypeSet,()=>edited);
+  const name=repo.prefix+'/'+repo.prototypeSet.entry;
+  const cwd=realpathSync(mkdtempSync(join(tmpdir(),'single-page-')));
+  mkdirSync(join(cwd,repo.prefix,'ui'),{recursive:true});
+  writeFileSync(join(cwd,name),edited);
+  checks.checkSets([repo],[{name,sha256:createHash('sha256').update(edited).digest('hex')}],cwd);
+}
+
+for(const channel of ['入口','清单']){
+  test('冻结许可不能跨字段、扩大范围或由改稿自证 '+channel,()=>{
+    const raw='<nav>Home</nav><main><h1>Lab</h1><p>Busy</p><p>Cold</p><button>Run</button></main>';
+    const page=declareValues(declareValues(raw,'Busy','Idle'),'Cold','Warm');
+    const edit=(html,value)=>html.replace('>Busy<','>'+value+'<');
+    checkRevision(page,edit(page,'Idle'),channel);
+    for(const value of ['Warm','Unknown','Idle!']){
+      assert.throws(()=>checkRevision(page,edit(page,value),channel),/第 1 处 main\/p.*设计评审/);
+    }
+    assert.throws(()=>checkRevision(raw,edit(page,'Idle'),channel),/设计评审/);
+    assert.throws(()=>checkRevision(page,edit(page.replace('"Idle"','"New"'),'New'),channel),/设计评审/);
+    for(const change of ['Home','Lab','Run']){
+      assert.throws(()=>checkRevision(page,edit(page,'Idle').replace(change,'Other'),channel),/设计评审/);
+    }
+  });
+}
+
+test('冻结许可要求输出字段指向本区具名控件',()=>{
+  const page=declareValues('<nav>Home</nav><main><h1>Lab</h1><output for="run">Busy</output>'+
+    '<button id="run">Run</button></main>','Busy','Idle');
+  for(const channel of ['入口','清单']){
+    for(const invalid of [page.replace('for="run"','for="other"'),page.replace('</main>','<button>Stop</button></main>')]){
+      assert.throws(()=>checkRevision(invalid,invalid.replace('>Busy<','>Idle<'),channel),/控件.*设计评审/);
+    }
+  }
 });
