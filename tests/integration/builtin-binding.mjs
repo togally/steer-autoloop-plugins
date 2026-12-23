@@ -64,11 +64,11 @@ try {
   const event={...request(1),type:'PLUGIN_EVENT',operationId:'42',traceId:'42',
     payload:{pluginKey:key,type:'rd.plan',subject:'demo/42',summary:'本机验证'}};
   const emit=()=>submitBusinessEvent(home,settings,event,send,new AbortController().signal);
+  // 新版不再通过原生事件派发研发工作。旧的授权和配置只能保留作历史核验。
+  const before=messages.length;
   await emit();
-  assert.equal(messages.at(-1).type,'PLUGIN_EVENT_ACCEPTED');
-  const accepted=messages.at(-1).payload.nativeEvent;
   await emit();
-  assert.equal(messages.at(-1).payload.nativeEvent,accepted);
+  assert.equal(messages.length,before);
   await bind(request(5,false));
   const count=messages.length;
   await emit();

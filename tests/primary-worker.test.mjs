@@ -14,7 +14,7 @@ const catalog={revision:'r1',roles:['lead','qa','review','writer'].map(name=>({
 function fixture(t){
   const home=realpathSync.native(mkdtempSync(join(tmpdir(),'primary-')));
   const connection={workerKey:'sample',engineId:'911'};
-  const signal=new AbortController(),spaces=[],preparations=preparationGate(home);
+  const signal=new AbortController(),prompts=[],spaces=[],preparations=preparationGate(home);
   const handler=primaryHandler({home,connection,signal:signal.signal,preparations,open:async({partition})=>{
     let pass=0;
     const worker=new PrimaryWorker({home:join(home,partition),production:true,notify(){},readCatalog:async()=>({roles:[]}),
@@ -24,6 +24,7 @@ function fixture(t){
       },
       verifyProject:async()=>({status:'pass',summary:'已验证'}),
       invoke:async({prompt,onThread,threadId=randomUUID(),cwd})=>{
+        prompts.push(prompt);
         onThread(threadId);
         assert.match(prompt,/岗位提示词/);
         assert.match(prompt,/保留目录/);
@@ -58,7 +59,7 @@ function fixture(t){
     assert.doesNotMatch(frames.at(-1).text,/岗位提示词|保留目录/);
     return JSON.parse(frames.at(-1).text);
   }
-  return {send,spaces,home,async finish(id){await spaces[0].active.get(id)?.done;return send('status',{taskId:id});}};
+  return {send,spaces,home,prompts,async finish(id){await spaces[0].active.get(id)?.done;return send('status',{taskId:id});}};
 }
 test('主任务按用户隔离，重复派单、原单驳回、只读文件分页和按版本审核',async t=>{
   const {send,spaces,finish,home}=fixture(t),taskId=randomUUID(),start={catalog,text:'整理读书笔记'};
@@ -96,4 +97,44 @@ test('旧聊天、过期、缺目录、升级锁与未知指令都不能启动�
   mkdirSync(join(home,'steer-node','upgrade.lock'));
   assert.equal((await send('start',{catalog,text:'任务'})).ok,false);
   assert.equal(spaces[0].tasks.size,0);
+});
+test('整单按项目和事项隔离，首轮资料传到协作会话，重发和驳回沿用原上下文',async t=>{
+  const {send,spaces,finish,prompts}=fixture(t),taskId=randomUUID();
+  const assignment={projectId:randomUUID(),projectName:'笔记',issueId:randomUUID(),preferences:[{text:'每行保留原始页码'}]};
+  const start={catalog,text:'整理读书笔记',assignment};
+  assert.equal((await send('start',start,taskId)).task.projectId,assignment.projectId);
+  const result=await finish(taskId);
+  assert.equal(result.task.status,'review');
+  assert.equal(result.task.issueId,assignment.issueId);
+  assert.equal((await send('list')).tasks[0].projectName,'笔记');
+  assert.ok(prompts.filter(p=>p.includes('每行保留原始页码')).length>=2);
+  assert.ok((await send('start',{...start,assignment:{...assignment,preferences:[]}},taskId)).ok);
+  assert.equal((await send('start',{...start,assignment:{...assignment,issueId:randomUUID()}},taskId)).ok,false);
+  assert.equal((await send('start',{...start,assignment:{issueId:assignment.issueId}})).ok,false);
+  assert.equal((await send('message',{taskId,text:'改名',assignment})).ok,false);
+  assert.ok((await send('reject',{taskId,version:1,text:'重新排序'})).ok);
+  assert.equal((await finish(taskId)).task.version,2);
+  assert.deepEqual(spaces[0].tasks.get(taskId).assignment,assignment);
+  const other=randomUUID();
+  assert.ok((await send('start',{...start,assignment:{...assignment,projectId:randomUUID()}},other)).ok);
+  await finish(other);
+  const [one,two]=spaces[0].tasks.values();
+  assert.notDeepEqual(one.threads,two.threads);
+  assert.equal((await send('list')).tasks.length,2);
+});
+test('升级后重放旧的研发消息不会创建岗位事件，普通插件仍按授权走原通道',async()=>{
+  const {submitBusinessEvent}=await import('../steer-engine-management/business-bindings.mjs');
+  const {developmentSource}=await import('../steer-engine-management/builtin-source.mjs');
+  const settings={engineId:'1',engineEpoch:'abc'},signal=new AbortController().signal;
+  const event={...settings,schemaVersion:1,operationId:'121',traceId:'121',tenant:'steer',
+    createdAt:new Date().toISOString(),expiresAt:new Date(Date.now()+30000).toISOString()};
+  const path=join(tmpdir(),randomUUID()),ordinary='steer-ext-42';
+  const deliver=(type,payload)=>submitBusinessEvent(path,settings,{...event,type,payload},()=>assert.fail(),signal);
+  for(const type of ['PLUGIN_EVENT','DEVELOPMENT_EVENT']){
+    await deliver(type,{pluginKey:developmentSource,type:'rd.role.product'});
+    await deliver(type,{pluginKey:ordinary,development:{task:'1'}});
+  }
+  await deliver('DEVELOPMENT_EVENT',{pluginKey:ordinary});
+  // 空目录没有授权文件，普通插件必须继续核验绑定。
+  await assert.rejects(deliver('PLUGIN_EVENT',{pluginKey:ordinary}),{code:'ENOENT'});
 });

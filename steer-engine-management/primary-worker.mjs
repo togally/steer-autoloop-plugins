@@ -62,7 +62,8 @@ async function openWorker({home,connection,partition}){
   }};
 }
 
-const summary=({id,title,status,version,phase,updatedAt})=>({id,title,status,version,phase,updatedAt});
+const summary=({id,title,status,version,phase,updatedAt,projectId,projectName,issueId})=>
+  ({id,title,status,version,phase,updatedAt,projectId,projectName,issueId});
 const length=o=>JSON.stringify(o).length;
 function details(t,offset){
   const task={...summary(t),messages:[],files:[],error:t.error,summary:t.verification?.summary,visual:t.visual};
@@ -108,10 +109,11 @@ async function command(state,body,id,expires,signal){
     check(nonblank(name,1024));
     return chunk(preview(worker.cwd(existing),existing.files,name),offset);
   }
+  check(start||body.assignment===undefined);
   if(start)worker.catalog=catalog(body.catalog);
   if(start||action==='resume'||action==='reject'||action==='message'&&existing.status==='waiting')await beforeRun();
   signal.throwIfAborted();
-  await worker.handle({id,action:'task.'+action,taskId,version,text,expires,...(start?{scope:'formal'}:{})});
+  await worker.handle({id,action:'task.'+action,taskId,version,text,expires,...(start?{scope:'formal',assignment:body.assignment}:{})});
   return details(worker.snapshot().tasks.find(t=>t.id===target),offset);
 }
 

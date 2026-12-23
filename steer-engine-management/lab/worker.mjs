@@ -38,6 +38,7 @@ function taskState(t){
 function view(t,partial){
   const {id,title,status,phase,version,createdAt,updatedAt,error}=t;
   return {id,automated:!!t.messages[0]?.automated,title:clean(title),status,phase,version,createdAt,updatedAt,error,partial:clean(partial),
+    projectId:t.assignment?.projectId,issueId:t.assignment?.issueId,projectName:t.assignment?.projectName,
     revision:t.catalog.revision,source:t.catalog.source,
     ...taskState(t),
     messages:t.messages.slice(-32).map(m=>({...m,text:clean(m.text)})),
@@ -156,7 +157,7 @@ export class PrimaryWorker {
     }));
   }
   // 收据和任务状态一起落盘，重放不重复执行。由 MQTT 接收队列串行调用。
-  async handle({id,action,taskId,text,version,name,expires,automated=false,scope='trial'}){
+  async handle({id,action,taskId,text,version,name,expires,automated=false,scope='trial',assignment}){
     if(this.storageError)throw Error('本地存储异常，请检查可用空间');
     const now=Date.now();
     if(!uuid(id)||!Number.isSafeInteger(expires)||expires<now||expires>now+120000)throw Error('指令已过期');
@@ -171,7 +172,17 @@ export class PrimaryWorker {
     let t=this.tasks.get(target);
     if(this.production&&(start?scope:t?.scope)!=='formal')throw Error('找不到正式任务');
     if(!scopes.includes(scope)||!start&&scope!=='trial')throw Error('请核对接单方式');
-    const key=hash(JSON.stringify([action,target,text,version,automated,...(scope==='trial'?[]:[scope])]));
+    // 项目和事项标识参与去重。同一指令重发时沿用首次接单的资料和手册，避免偏好更新覆盖在途任务。
+    if(assignment!==undefined){
+      if(!this.production||!start||scope!=='formal'||!assignment||typeof assignment!=='object'||
+        Array.isArray(assignment)||JSON.stringify(assignment).length>65536||
+        (assignment.projectId===undefined?(assignment.issueId!==undefined||assignment.projectName!==undefined):
+          (!uuid(assignment.projectId)||typeof assignment.projectName!=='string'||!assignment.projectName.trim()||
+           assignment.projectName.length>256||(assignment.issueId!==undefined&&!uuid(assignment.issueId)))))
+        throw Error('项目资料无效，请重新选择');
+    }
+    const key=hash(JSON.stringify([action,target,text,version,automated,...(scope==='trial'?[]:[scope]),
+      ...(assignment?.projectId?[assignment.projectId,assignment.issueId]:[])]));
     const ack={ok:true,taskId:target};
     if(t?.requests[id]){
       if(t.requests[id].key!==key)throw Error('重复指令内容不一致');
@@ -183,7 +194,7 @@ export class PrimaryWorker {
       if(matches.length>1)throw Error('主岗位绑定不唯一');
       const lead=matches[0]?.name??this.catalog.roles.find(r=>r.name==='项目经理'&&r.promptKey!=='steer-mail-role')?.name;
       if(!lead)throw Error('没有项目经理岗位');
-      t={id,lead,scope,protocol:2,title:text.trim().split('\n')[0].slice(0,70),createdAt:time(),catalog:this.catalog,
+      t={id,lead,scope,...(assignment?{assignment:structuredClone(assignment)}:{}),protocol:2,title:text.trim().split('\n')[0].slice(0,70),createdAt:time(),catalog:this.catalog,
         messages:[],threads:{},agents:[],files:[],pending:[],version:0,requests:{},inputSeq:0,checks:0};
       dir(join(this.root,id));this.cwd(t);this.tasks.set(id,t);
     }
