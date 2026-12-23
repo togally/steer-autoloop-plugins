@@ -5,6 +5,7 @@ import {existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmS
 import {tmpdir} from 'node:os';
 import {basename,dirname,join,resolve} from 'node:path';
 import {parseArgs} from 'node:util';
+import {aclEnvironment} from '../private-path.mjs';
 import {loadCatalog} from './nacos.mjs';
 
 const lab=import.meta.dirname,windows=process.platform==='win32';
@@ -48,17 +49,20 @@ function sources(target){
   for(const file of seen)execFileSync(process.execPath,['--check',join(target,file)],{stdio:'ignore'});
 }
 
-function dependencies(target){
+function dependencies(target,ciBuild){
   const lock=JSON.parse(read(join(target,'package-lock.json')));
   for(const [name,pkg] of Object.entries(lock.packages)){
     if(!name)continue;
     assert(/^https:\/\/registry\.npmjs\.org\//.test(pkg.resolved)&&pkg.integrity?.startsWith('sha512-')&&
       !pkg.os&&!pkg.cpu&&!pkg.hasInstallScript&&!pkg.link,'依赖必须为锁定的跨平台纯 JS 包');
   }
-  const options=['ci','--offline','--ignore-scripts','--no-audit','--no-fund','--omit=dev','--no-bin-links'];
+  const options=['ci',ciBuild?'--prefer-offline':'--offline','--ignore-scripts','--no-audit','--no-fund','--omit=dev','--no-bin-links'];
   const cli=join(dirname(process.execPath),'node_modules','npm','bin','npm-cli.js');
+  const stdio=ciBuild?'inherit':'ignore';
   try{
-    if(windows)execFileSync(process.execPath,[cli,...options],{cwd:target,stdio:'ignore'});
+    if(windows&&existsSync(cli))execFileSync(process.execPath,[cli,...options],{cwd:target,stdio});
+    else if(windows)execFileSync(join(process.env.SystemRoot,'System32','cmd.exe'),
+      ['/d','/c','npm.cmd',...options],{cwd:target,stdio});
     else execFileSync('npm',options,{cwd:target,stdio:'ignore'});
   }catch{throw Error('离线依赖不足，请先在 Lab 目录执行 npm ci --omit=dev --ignore-scripts，再打包。');}
 }
@@ -113,8 +117,8 @@ async function main(){
   try{
     sources(target);
     if(a.snapshot||a.cache)await catalog(target,a);
-    dependencies(target);
-    const env={STEER_LAB_HOME:join(temp,'local user'),PATH:process.env.PATH,...(windows?{SystemRoot:process.env.SystemRoot}: {})};
+    dependencies(target,process.env.GITHUB_ACTIONS==='true'&&!a.snapshot&&!a.cache);
+    const env={STEER_LAB_HOME:join(temp,'local user'),PATH:process.env.PATH,...(windows?aclEnvironment(process.env.SystemRoot): {})};
     execFileSync(process.execPath,[join(target,'start-windows.mjs'),'--check'],{cwd:stage,env,stdio:'inherit'});
     if(!out){console.log('临时目录已通过检查，未生成可交付包。');return;}
     if(windows)execFileSync(join(process.env.SystemRoot,'System32','tar.exe'),['-a','-cf',zip,'.'],{cwd:stage});
