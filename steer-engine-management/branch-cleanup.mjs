@@ -1,15 +1,12 @@
 // 只接受引擎下发的结构化操作。任务正文、工作目录和模型输出不能指定删除目标。
-import {execFile} from 'node:child_process';
-import {promisify} from 'node:util';
 import {join} from 'node:path';
 import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
-import {githubAccount,githubEnvironment} from './github-account.mjs';
-import {git,remote,validate} from './development-github.mjs';
+import {githubAccount,gh} from './github-account.mjs';
+import {checkedPins,git,remote,validate} from './development-github.mjs';
 import {reclaimRounds} from './branch-rounds.mjs';
 import {executeProposal,isProposal,validateProposal} from './branch-proposal.mjs';
 export {executeProposal};
 
-const run=promisify(execFile);
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const sha=/^[a-f0-9]{40}$/;
 const expired=command=>Date.parse(command.expiresAt)<=Date.now();
@@ -17,7 +14,7 @@ const expired=command=>Date.parse(command.expiresAt)<=Date.now();
 async function query(path,filter,fields=[]){
   const args=['api','--hostname','github.com',path,'-X','GET','--jq',filter];
   for(const field of fields)args.push('-f',field);
-  const {stdout}=await run('gh',args,{env:githubEnvironment(),cwd:process.env.HOME,timeout:15000,maxBuffer:131072});
+  const {stdout}=await gh(args,{timeout:15000,maxBuffer:131072});
   return JSON.parse(stdout);
 }
 
@@ -71,7 +68,7 @@ function validatePlan(command){
 
 export async function executeCleanup(home,command,active=()=>false){
   const p=validatePlan(command);
-  const pins=JSON.parse(await readFile(join(home,'steer-node','branch-pins',p.task+'.json'),'utf8'));
+  const pins=checkedPins(home,p.task);
   const login=await githubAccount(home);
   if(!login||login.method!=='gh'||login.login!==p.login||pins.length!==p.repositories.length||
      p.repositories.some((r,i)=>pins[i].prefix!==r.kind+'/'+r.path || pins[i].branch!==r.branch)){

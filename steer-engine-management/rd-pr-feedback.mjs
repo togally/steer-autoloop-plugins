@@ -1,15 +1,12 @@
 // 只读平台已绑定的 PR。评论作为不受信任的资料交接，不从正文解析链接、命令或凭据。
-import {execFile} from 'node:child_process';
-import {promisify} from 'node:util';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {githubEnvironment} from './github-account.mjs';
+import {gh} from './github-account.mjs';
 import {DeliveryError,git,validate} from './development-github.mjs';
 import {verifyProposalHead} from './proposal-conflict.mjs';
 import {verifyMergedFollowup} from './merged-followup.mjs';
 
-const run=promisify(execFile);
 const hash=v=>typeof v==='string'&&/^[a-f0-9]{40}$/.test(v);
 const check=ok=>{if(!ok)throw Error();};
 const author='author { login } body url createdAt lastEditedAt isMinimized';
@@ -35,7 +32,7 @@ async function page(repo,item,keys,cursor,signal){
   const args=['api','--hostname','github.com','graphql','-f','query='+query,'-f','owner='+owner,
     '-f','name='+name,'-F','number='+item.number];
   if(cursor)args.push('-f','cursor='+cursor);
-  const {stdout}=await run('gh',args,{env:githubEnvironment(),cwd:process.env.HOME,timeout:15000,maxBuffer:524288,signal});
+  const {stdout}=await gh(args,{timeout:15000,maxBuffer:524288,signal});
   const {data,errors}=JSON.parse(stdout);
   const pr=data?.repository?.pullRequest,fullName=repo.path.toLowerCase();
   check(!errors?.length&&(!repo.login||data.viewer?.login===repo.login)&&

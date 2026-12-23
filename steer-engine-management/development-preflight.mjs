@@ -4,8 +4,10 @@ import {lstatSync,readFileSync,realpathSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 
 export const permitted=name=>typeof name==='string'&&/^[\p{L}\p{N}_-][\p{L}\p{N}._ /-]*\.(?:md|txt|json|html|css|java|ts|jsx|js|mjs|tsx|sql|xml|go|py|rs|swift|kt|kts|vue|scss|sh|rb|c|cpp|h|yml|yaml|toml|properties|gradle|png|jpg|jpeg|webp|svg|docx|woff2)$/u.test(name)&&
-  !name.includes('..')&&!name.includes('/.')&&!name.includes('//');
-export const sensitive=/(?:Bearer\s+|PRIVATE KEY|(?:password|secret|api[_-]?key)\s*[=:]|\/Users\/|\/home\/|sk-[a-zA-Z0-9]{10})/i;
+  !name.includes('..')&&!name.includes('/.')&&!name.includes('//')&&
+  (process.platform!=='win32'||name.split('/').every(part=>!/[. ]$/.test(part)&&
+    !/^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(part)));
+export const sensitive=/(?:Bearer\s+|PRIVATE KEY|(?:password|secret|api[_-]?key)\s*[=:]|\/Users\/|\/home\/|\b[a-z]:[\\/]+Users[\\/]|sk-[a-zA-Z0-9]{10})/i;
 
 // 只识别 Java 源码中没有值的判空表达式。文档、路径、赋值和同一行里的其他内容照常检查。
 export function sourceForScan(name,text){

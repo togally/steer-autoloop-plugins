@@ -1,7 +1,7 @@
 // 只回收成功交付并经平台确认的临时轮次。清理指令不携带任何本机路径。
 import {captureBuild,cleanBuild} from './rd-build-cache.mjs';
 import {createHash,randomUUID} from 'node:crypto';
-import {basename,dirname,join} from 'node:path';
+import {basename,dirname,join,posix} from 'node:path';
 import {lstat,readFile,readdir,realpath,rename,rm,writeFile,mkdir} from 'node:fs/promises';
 
 const hash=data=>createHash('sha256').update(data).digest('hex');
@@ -12,8 +12,9 @@ async function inventory(root){
   async function visit(dir,depth){
     if(depth>64)throw Error();
     for(const name of (await readdir(join(root,dir))).sort()){
-      const path=join(dir,name),full=join(root,path),stat=await lstat(full);
-      if(--entries<0||stat.isSymbolicLink()||name==='.git')throw Error();
+      // 目录访问用本机路径，交付、草稿与清理摘要统一按 Git 相对路径索引。
+      const path=posix.join(dir,name),full=join(root,path),stat=await lstat(full);
+      if(--entries<0||stat.isSymbolicLink()||name.toLowerCase()==='.git'||process.platform==='win32'&&await realpath(full)!==full)throw Error();
       if(stat.isDirectory())await visit(path,depth+1);
       else{
         if(!stat.isFile()||stat.nlink!==1||stat.size>64*1024*1024||(remaining-=stat.size)<0)throw Error();

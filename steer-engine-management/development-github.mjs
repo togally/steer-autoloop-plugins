@@ -5,7 +5,9 @@ import {stageRenumber} from './rd-renumber.mjs';
 import {swiftCache,NetworkFailure,pushWithReadback} from './delivery-recovery.mjs';
 import {hasGuidance} from './development-guidance.mjs';
 import {captureName,captureStep,documentationAsset,documentationFile,documentationText,frontendRecheckAllowed} from './development-preflight.mjs';
-import {githubEnvironment,githubAccount,sshOptions} from './github-account.mjs';
+import {gh,githubAccount,gitCommand} from './github-account.mjs';
+import {trustedPath} from './private-path.mjs';
+import {windowsPath} from './windows-worker.mjs';
 // 仅可信 Worker 进程访问 GitHub。执行器只看到检出的文件，Git 元数据和凭据不在工作区内。
 import {writeFileSync} from 'node:fs';
 import {execFile} from 'node:child_process';
@@ -15,6 +17,7 @@ import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 
 const exec = promisify(execFile);
+const windows = process.platform==='win32';
 const oid = /^[0-9a-f]{40}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const repo = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9_.-]{1,100}$/;
@@ -28,6 +31,30 @@ export class BranchConflictError extends DeliveryError {
   }
 }
 
+// Git 路径一律为斜杠。禁止设备、短路径、数据流、分隔符别名和 Windows 保留目录。
+export function windowsGitPath(name){
+  return typeof name==='string'&&!/[\\\uFFFD]/.test(name)&&!name.endsWith('/')&&windowsPath('~/'+name)&&
+    !name.split('/').some(part=>/^\.git$|~[0-9]+(?:\.|$)/i.test(part));
+}
+
+// NTFS 默认不区分大小写。落盘前连同目录一起核对，防止覆盖同名文件、模拟链接或越过仓库边界。
+export function checkWindowsIndex(index){
+  const entries=new Map();
+  for(const record of index.split('\0')){
+    if(!record)continue;
+    const match=/^100(?:644|755) [0-9a-f]{40} 0\t(.+)$/.exec(record);
+    if(!match||!windowsGitPath(match[1]))throw new DeliveryError('Windows 不能安全检出此路径、链接或子模块');
+    const parts=match[1].split('/');
+    let full='';
+    for(const [i,part] of parts.entries()){
+      full+=part+(i===parts.length-1?'':'/');
+      const key=full.replace(/\/$/,'').toUpperCase();
+      if(entries.has(key)&&entries.get(key)!==full)throw new DeliveryError('Windows 检出存在同名路径冲突');
+      entries.set(key,full);
+    }
+  }
+}
+
 export function validate(rows) {
   if (!Array.isArray(rows) || !rows.length || rows.length > 32) throw new DeliveryError('请核对 GitHub 仓库清单');
   const seen = new Set();
@@ -35,7 +62,8 @@ export function validate(rows) {
     const key = String(r?.kind + '/' + r?.path).toLowerCase();
     if (!['code','docs'].includes(r?.kind) || typeof r.path !== 'string' || !repo.test(r.path)
         || /\/(?:\.|\.\.)$/.test(r.path) || typeof r.branch !== 'string' || !branch.test(r.branch)
-        || /\.\.|\/\.|\/\/|[./]$|\.lock(?:\/|$)/.test(r.branch) || seen.has(key)) {
+        || /\.\.|\/\.|\/\/|[./]$|\.lock(?:\/|$)/.test(r.branch) || seen.has(key)
+        || windows&&(!windowsGitPath(r.path)||!windowsGitPath(r.branch))) {
       throw new DeliveryError('GitHub 仓库、用途或基准分支无效');
     }
     seen.add(key);
@@ -51,9 +79,10 @@ export function validContinuations(task,branchTask,repositories,items){
 }
 
 export function checkedPins(home,branchTask){
+  if(!uuid.test(branchTask))throw new DeliveryError('任务分支编号无效');
   const path=join(home,'steer-node','branch-pins',branchTask+'.json');
   const file=lstatSync(path);
-  if(!file.isFile()||file.size>65536||file.uid!==process.getuid()||(file.mode&0o022)||
+  if(!file.isFile()||file.size>65536||!trustedPath(path,file,0o022)||
       file.nlink!==1||realpathSync(path)!==path)throw new DeliveryError('任务分支基准不可信');
   const pins=JSON.parse(readFileSync(path,'utf8'));
   if(!Array.isArray(pins))throw new DeliveryError('任务分支基准无效');
@@ -75,18 +104,15 @@ export function checkPriorPins(scope,items){
 
 // 不读取业务目录的 Git 配置，不接受替换 URL、子模块、hooks 或交互式密码。
 export async function git(r, ...args) {
-  const env = {...githubEnvironment(), GIT_TERMINAL_PROMPT:'0',
-    GIT_CONFIG_NOSYSTEM:'1', GIT_CONFIG_GLOBAL:'/dev/null', GIT_ALLOW_PROTOCOL:r.localSource?'file':r.method==='ssh'?'ssh':'https',
-    GIT_SSH_COMMAND:['ssh',...sshOptions].join(' '),
-    GIT_LITERAL_PATHSPECS:['check-ignore','log'].includes(args[0])?'0':'1', GIT_DIR:r.meta, GIT_WORK_TREE:r.dir, LC_ALL:'C'};
-  if (r.commitDate) {
-    env.GIT_AUTHOR_DATE = env.GIT_COMMITTER_DATE = r.commitDate;
-  }
+  if(windows&&args[0]==='checkout-index')checkWindowsIndex(await git(r,'ls-files','--stage','-z'));
   try {
-    const {stdout} = await exec('git', ['-c','core.hooksPath=/dev/null','-c','credential.helper=',
-      '-c','credential.helper=!gh auth git-credential','-c','http.followRedirects=false',
-      '-c','user.name=Steer Worker','-c','user.email=steer-worker@users.noreply.github.com',...args],
-      {cwd:r.meta, env, timeout:90000, maxBuffer:args[0]==='cat-file'&&args[1]==='blob'?12*1024*1024:1048576});
+    const command=gitCommand(['-c','user.name=Steer Worker','-c','user.email=steer-worker@users.noreply.github.com',...args],r);
+    const env={...command.env,GIT_DIR:r.meta,GIT_WORK_TREE:r.dir,
+      GIT_LITERAL_PATHSPECS:['check-ignore','log'].includes(args[0])?'0':'1'};
+    if (r.commitDate) env.GIT_AUTHOR_DATE = env.GIT_COMMITTER_DATE = r.commitDate;
+    const large=args[0]==='cat-file'&&args[1]==='blob'||args[0]==='ls-files'&&args[1]==='--stage';
+    const {stdout} = await exec(command.program,command.args,
+      {cwd:r.meta,env,windowsHide:true,timeout:90000,maxBuffer:large?12*1024*1024:1048576});
     return stdout.trimEnd();
   } catch (error) {
     if(args[0]==='merge-tree'&&args[1]==='--write-tree'&&args[2]==='--no-messages'&&args[3]==='-z'&&
@@ -152,7 +178,7 @@ export async function checkout(scope) {
   if (!policy && !input.migration && scope.home) {
     const file=join(scope.home,'steer-node','branch-pins',scope.task+'.json');
     if (existsSync(file)) {
-      const pins=JSON.parse(readFileSync(file,'utf8'));
+      const pins=checkedPins(scope.home,scope.task);
       const heads=JSON.parse(input.previous?.find(item=>item.output)?.output||'{}').github;
       if (!Array.isArray(heads) || heads.length!==pins.length || heads.some((pair,i)=>pair[1]!==pins[i].head)) {
         throw new DeliveryError('旧事件与任务固定版本不一致，请重新派发');
@@ -188,11 +214,12 @@ export async function checkout(scope) {
     const dir=join(scope.home,'steer-node','branch-pins');
     mkdirSync(dir,{recursive:true,mode:0o700});
     pinFile=join(dir,branchTask+'.json');
-    if (existsSync(pinFile)) saved=revision?checkedPins(scope.home,branchTask):JSON.parse(readFileSync(pinFile,'utf8'));
+    if (windows&&!trustedPath(dir,lstatSync(dir),0o022))throw new DeliveryError('Windows 分支目录权限不符合要求');
+    if (existsSync(pinFile)) saved=checkedPins(scope.home,branchTask);
     if (!saved&&continuations)checkPriorPins(scope,continuations);
   }
   const account=await githubAccount(scope.home);
-  if (!account) throw new DeliveryError('请在接单 Worker 上配置 GitHub 账号或 SSH 密钥');
+  if (!account) throw new DeliveryError(windows?'请在接单 Worker 绑定 GitHub CLI 并核对登录身份':'请在接单 Worker 上配置 GitHub 账号或 SSH 密钥');
   scope.githubLogin=account.login;
   const root = mkdtempSync(join(scope.cwd, 'round-'));
   scope.cwd = join(root,'workspace');
@@ -420,6 +447,7 @@ export async function planPush(scope,files,{verifiedOnly=false}={}) {
   for (const r of scope.repos) {
     for (const file of files.filter(f => f.name.startsWith(r.prefix+'/'))) {
       const name = file.name.slice(r.prefix.length+1);
+      if(windows&&!windowsGitPath(name))throw new DeliveryError('Windows 交付路径无效');
       if (r.kind==='docs' && !documentationAsset(name,scope.input.documentationDelivery===1)
           || r.kind==='code' && /\.(md|docx)$/i.test(name) && scope.repos.some(repo=>repo.kind==='docs')) {
         throw new DeliveryError(r.path+' · 代码和文档交付目录不匹配');
@@ -448,6 +476,7 @@ export async function planPush(scope,files,{verifiedOnly=false}={}) {
       }
       scope.excludedCaches=(scope.excludedCaches||0)+other.length;
     }
+    if(windows)checkWindowsIndex(await git(r,'ls-files','--stage','-z'));
     const tree=await git(r,'write-tree');
     if(!canDeliverTree(r,tree))throw new DeliveryError('合并树与本轮 Java 实测不一致，未推送');
     // 独立验收针对的是检出树，包括主线合并结果。任何仓库多出修改都需重新实测。
@@ -561,8 +590,8 @@ export async function submitDraft(r,task,checkActive,branchTask=task) {
      !oid.test(r.after)||!oid.test(r.base)||r.before!==r.after||r.after===r.base||typeof checkActive!=='function')
     throw new DeliveryError('请核对任务分支和授权版本');
   const head=r.ref.slice('refs/heads/'.length);
-  const opts={env:githubEnvironment(),cwd:process.env.HOME,timeout:30000,maxBuffer:16384};
-  const api=async args=>(await exec('gh',['api','--hostname','github.com','repos/'+r.path+'/pulls',...args],opts)).stdout.trim();
+  const opts={timeout:30000,maxBuffer:16384};
+  const api=async args=>(await gh(['api','--hostname','github.com','repos/'+r.path+'/pulls',...args],opts)).stdout.trim();
   const list=async()=>{
     const rows=await api(['-X','GET','-f','state=all','-f','head='+r.path.split('/')[0]+':'+head,
       '--jq','.[] | [.number,.state,.draft,.head.sha,.base.sha,.head.ref,.base.ref,.head.repo.full_name,.base.repo.full_name] | @tsv']);
@@ -590,10 +619,10 @@ export async function submitDraft(r,task,checkActive,branchTask=task) {
 }
 
 async function privateTarget(scope, row, create) {
-  const options={env:githubEnvironment(),cwd:process.env.HOME,timeout:30000,maxBuffer:8192};
+  const options={timeout:30000,maxBuffer:8192};
   try {
-    if (create) await exec('gh',['repo','create',row.path,'--private'],options);
-    const {stdout}=await exec('gh',['api','--hostname','github.com','repos/'+row.path,
+    if (create) await gh(['repo','create',row.path,'--private'],options);
+    const {stdout}=await gh(['api','--hostname','github.com','repos/'+row.path,
       '--jq','[.full_name,.private,.permissions.push,.archived] | @tsv'],options);
     const [name,hidden,write,archived]=stdout.trim().split('\t');
     if (name?.toLowerCase()!==row.path.toLowerCase() || hidden!=='true' || write!=='true' || archived!=='false') {
@@ -625,7 +654,8 @@ async function stageSource(scope,row,{source,directory},root) {
     let from;
     if (source.startsWith('local:')) {
       const relative=source.slice(6);
-      if (!/^(?:[.]|[a-zA-Z0-9_-][a-zA-Z0-9_./-]*)$/.test(relative) || /\.\.|\/\./.test(relative)) {
+      if (windows&&relative!=='.'&&!windowsGitPath(relative) ||
+          !/^(?:[.]|[a-zA-Z0-9_-][a-zA-Z0-9_./-]*)$/.test(relative) || /\.\.|\/\./.test(relative)) {
         throw new DeliveryError('本地源目录无效');
       }
       from=join(scope.baseDir,relative);

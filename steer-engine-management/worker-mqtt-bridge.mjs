@@ -4,6 +4,7 @@ import {confirmed} from './branch-rounds.mjs';
 import {preparationGate} from './worker-preparation.mjs';
 import {EnvironmentUnavailable} from './rd-checks.mjs';
 import {saveWorkDraft} from './rd-draft.mjs';
+import {primaryHandler} from './primary-worker.mjs';
 import {discussionTopics,discussionHandler} from './live-discussion.mjs';
 import {cleanupHandler} from './branch-cleanup.mjs';
 import {exhausted} from './development-handoff.mjs';
@@ -149,8 +150,11 @@ export async function startWorkerMqttBridge({home,config,signal,log}) {
     return handleCleanup(command);
   };
   const windows=process.platform==='win32';
-  const chatTopics=!windows && discussionTopics(connection);
-  const discussion=chatTopics && {...chatTopics,handle:discussionHandler({home,signal})};
+  const chatTopics=discussionTopics(connection);
+  const live=discussionHandler({home,signal});
+  const primary=primaryHandler({home,connection,signal,preparations});
+  const discussion=chatTopics && {...chatTopics,handle:(message,send)=>
+    message?.type==='RD_PRIMARY'?primary(message,send):live(message,send)};
   const rpc = requestClient(connection,topics,{signal,cleanup:windows ? undefined : cleanup,discussion,log:code=>log('Worker MQTT '+code)});
   const descriptor = join(home,LOCAL_STATE);
   const incarnation = randomUUID();

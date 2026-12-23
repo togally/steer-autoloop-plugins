@@ -24,6 +24,7 @@ jobs:
           path: upstream
           persist-credentials: false
       - run: npm ci --prefix steer-engine-management --omit=dev
+      - run: npm ci --prefix steer-engine-management/lab --omit=dev --ignore-scripts --no-audit --no-fund
       - run: node --test tests/*.test.mjs
       - run: node tests/integration/unassigned-worker.mjs "$PWD/upstream"
       - run: node tests/integration/rule-release.mjs "$PWD/upstream"
@@ -40,7 +41,18 @@ jobs:
         with:
           node-version: '24'
       - run: npm.cmd ci --prefix steer-engine-management --omit=dev --ignore-scripts
-      - run: node --test tests/windows-worker.test.mjs tests/worker-enroll.test.mjs tests/worker-reconnect.test.mjs tests/worker-preparation.test.mjs tests/worker-mqtt-loopback.test.mjs
+      - run: npm.cmd ci --prefix steer-engine-management/lab --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: Test isolated Worker Lab and Windows adapters without real accounts
+        run: node --test tests/lab-chain.test.mjs tests/lab-broker.test.mjs tests/lab-codex.test.mjs tests/lab-web.test.mjs tests/lab-verify.test.mjs tests/lab-browser-cycle.test.mjs tests/lab-browser-check.test.mjs tests/lab-scenarios.test.mjs tests/lab-delivery-v2.test.mjs tests/lab-nacos.test.mjs tests/lab-nacos-frozen.test.mjs tests/windows-live.test.mjs tests/windows-github.test.mjs
+      - name: Check the standalone Lab package and private runtime directory
+        run: |
+          node steer-engine-management/lab/pack-windows.mjs --out "$env:RUNNER_TEMP\lab.zip"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dest = Join-Path $env:RUNNER_TEMP "Steer Lab"
+          Expand-Archive -LiteralPath "$env:RUNNER_TEMP\lab.zip" -DestinationPath $dest
+          $env:STEER_LAB_HOME = Join-Path $env:RUNNER_TEMP "Steer Lab User"
+          & "$dest\Start.cmd" --check
+      - run: node --test tests/primary-worker.test.mjs tests/windows-worker.test.mjs tests/worker-enroll.test.mjs tests/worker-reconnect.test.mjs tests/worker-preparation.test.mjs tests/worker-mqtt-loopback.test.mjs
       - name: Install the real Codex CLI and check the pinned Worker without enrolling
         run: |
           npm.cmd install --prefix "$env:RUNNER_TEMP\cli" --ignore-scripts --no-fund --no-audit @openai/codex@0.179.0

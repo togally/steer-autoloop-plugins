@@ -1,0 +1,14 @@
+{
+  "name": "steer-worker-lab",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "aedes": "2.1.0",
+    "mqtt": "5.16.1",
+    "playwright-core": "1.65.2"
+  }
+}
