@@ -54,10 +54,12 @@ function stopWindows(child,env) {
 // 普通派工探针要求目录可写。讨论必须另验同一 CLI、同一权限配置下只读且不能访问节点或其他会话。
 export async function verifyWindowsLiveIsolation(runtime,root,cwd,codexHome,signal) {
   if(!windows || ![root,cwd,codexHome,join(runtime.home,'steer-node')].every(plainDirectory)) throw unavailable();
-  const {env}=windowsLiveLaunch(runtime,root,cwd,codexHome);
   const outside=mkdtempSync(join(runtime.home,'steer-node','.chat-check-'));
-  let inside,peer;
+  let inside,peer,profile;
   try{
+    // 系统 PowerShell 会在用户目录生成 AppData，限于探针自己的临时目录并一起回收。
+    profile=mkdtempSync(join(root,'.probe-profile-'));
+    const {env}=windowsLiveLaunch(runtime,profile,cwd,codexHome);
     inside=mkdtempSync(join(cwd,'.check-'));
     peer=mkdtempSync(join(root,'.peer-'));
     const nonce=randomUUID(), file=join(inside,'visible');
@@ -105,7 +107,7 @@ export async function verifyWindowsLiveIsolation(runtime,root,cwd,codexHome,sign
         [outside,peer].some(d=>readFileSync(join(d,'private'),'utf8')!=='hidden'||readdirSync(d).length!==1))
       throw unavailable();
   }finally{
-    for(const dir of [inside,peer,outside]) if(dir) rmSync(dir,{recursive:true,force:true,maxRetries:2});
+    for(const dir of [inside,peer,outside,profile]) if(dir) rmSync(dir,{recursive:true,force:true,maxRetries:2});
   }
 }
 
