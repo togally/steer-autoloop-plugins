@@ -4,22 +4,25 @@ import {constants} from 'node:fs';
 import {link,lstat,open,realpath,unlink} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {checkBrowser,maxHtml} from './rd-browser.mjs';
+import {nodeRequest,toolCommand} from './rd-request.mjs';
 import {routes,usage} from './rd-interactions.mjs';
 import {verificationStep} from './rd-frontend.mjs';
 import {fieldUpdate,fieldInstructions} from './rd-field-proof.mjs';
 
-const page='.steer-ui.html',tool='.steer-ui.sh',maxRequest=65536,maxRuns=16;
+const page='.steer-ui.html',maxRequest=65536,maxRuns=16;
 const invalid='请核对工作区根的 .steer-ui.html，须为非空、无链接的 UTF-8 单文件，最多 12 MiB。';
 const help='用法 sh .steer-ui.sh --steps Tab "focus:查看" Enter "text:详情"\n'+
   usage.split('\n').slice(1,8).join('\n');
 
 // 与正式检查分开。调用者只能给出按键和断言，不能传文件、脚本、URL、浏览器参数或执行器。
-function requestScript(token,field){
+function requestScript(token,field,node){
+  const description=help+(field?'\n--field 单独复读本版独立实测回执，不执行浏览器操作。':'');
+  if(node)return nodeRequest({token,help:description,seconds:90,ui:true,field});
   return `#!/bin/sh
 set -eu
 if [ "$#" = 1 ] && [ "$1" = --help ]; then
 cat <<'STEER_HELP'
-${help}${field?'\n--field 单独复读本版独立实测回执，不执行浏览器操作。':''}
+${description}
 STEER_HELP
 exit 0
 fi
@@ -136,7 +139,7 @@ async function inspect(cwd,args,signal){
 }
 
 // 准备或使用辅助工具失败都不影响接单及正式检查。任何时候都不执行仓库中的工具或构建脚本。
-export async function prepareUi(scope,job,{signal}={}){
+export async function prepareUi(scope,job,{signal,node=process.platform==='win32'}={}){
   let root;
   try{
     if(signal?.aborted||!allowed(scope,job))return;
@@ -145,6 +148,7 @@ export async function prepareUi(scope,job,{signal}={}){
     if((backendRework(scope.input)||codeInspection(scope.input))&&!await hasWebProject(scope))return;
   }catch{return;}
   const {cwd}=scope;
+  const tool=node?'.steer-ui.mjs':'.steer-ui.sh',command=toolCommand('ui',node);
   const token='.steer-ui-'+randomBytes(12).toString('hex');
   const request=join(cwd,token+'.ask');
   const session=new AbortController();
@@ -217,11 +221,11 @@ export async function prepareUi(scope,job,{signal}={}){
     return closing;
   }
   try{
-    await create(join(cwd,tool),requestScript(token,field));
+    await create(join(cwd,tool),requestScript(token,field,node));
     if(signal?.aborted){await close();return;}
     job.rule.prompt+='\n可选离线界面自测。仅在沙箱副本内从实际组件、合成数据和模拟宿主打包，内联全部 JS、CSS 和图标，'+
       '生成工作区根 .steer-ui.html（最多 12 MiB）。不访问网络、账号、存储或本机服务。不要启动浏览器。'+
-      '在根目录执行 sh .steer-ui.sh --help，再串行运行 sh .steer-ui.sh --steps Tab "focus:查看" Enter "text:详情"（替换为实际操作）。'+
+      '在根目录执行 '+command+' --help，再串行运行 '+command+' --steps Tab "focus:查看" Enter "text:详情"（替换为实际操作）。'+
       '由节点隔离浏览器检查 1280×800 和 375×667，每轮最多 '+maxRuns+' 次。先核实构建成功，再合并路径自测，至少留两次给最终版。耗时和渲染次数须用页面内的明确断言核对，工具只返回断言结果。仅作离线排错，不能证明源码一致、真实联调或替代正式检查。不要交付该文件和工具。';
     if(backendRework(scope.input))job.rule.prompt+='\n后端复审涉及界面时，只读使用本轮前端组件，临时回放文件放在工作区根，不改前端仓库。'+
       '用隔离测试核对服务序列化结果，再离线回放。若只能使用相同字段和值的合成样本，须分别注明两段证据和差异，不得声称直连服务。';

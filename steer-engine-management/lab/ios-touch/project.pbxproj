@@ -1,0 +1,15 @@
+// !$*UTF8*$!
+{ archiveVersion = 1; classes = {}; objectVersion = 56; objects = {
+B00000000000000000000001 = {isa=PBXProject; buildConfigurationList=B00000000000000000000002; compatibilityVersion="Xcode 14.0"; developmentRegion=en; mainGroup=B00000000000000000000003; productRefGroup=B00000000000000000000004; projectDirPath=""; projectRoot=""; targets=(B00000000000000000000005,); };
+B00000000000000000000002 = {isa=XCConfigurationList; buildConfigurations=(B00000000000000000000006,); defaultConfigurationName=Debug; };
+B00000000000000000000003 = {isa=PBXGroup; children=(B00000000000000000000007,B00000000000000000000004,); sourceTree="<group>"; };
+B00000000000000000000004 = {isa=PBXGroup; children=(B00000000000000000000008,); name=Products; sourceTree="<group>"; };
+B00000000000000000000005 = {isa=PBXNativeTarget; buildConfigurationList=B00000000000000000000009; buildPhases=(B00000000000000000000010,); buildRules=(); dependencies=(); name=Touch; productName=Touch; productReference=B00000000000000000000008; productType="com.apple.product-type.bundle.ui-testing"; };
+B00000000000000000000006 = {isa=XCBuildConfiguration; buildSettings={SDKROOT=iphoneos;}; name=Debug;};
+B00000000000000000000007 = {isa=PBXFileReference; lastKnownFileType=sourcecode.swift; path=Touch.swift; sourceTree="<group>";};
+B00000000000000000000008 = {isa=PBXFileReference; explicitFileType=wrapper.cfbundle; path=Touch.xctest; sourceTree=BUILT_PRODUCTS_DIR;};
+B00000000000000000000009 = {isa=XCConfigurationList; buildConfigurations=(B00000000000000000000011,); defaultConfigurationName=Debug;};
+B00000000000000000000010 = {isa=PBXSourcesBuildPhase; buildActionMask=2147483647; files=(B00000000000000000000012,); runOnlyForDeploymentPostprocessing=0;};
+B00000000000000000000011 = {isa=XCBuildConfiguration; buildSettings={SDKROOT = iphoneos; SWIFT_VERSION = 5.0; IPHONEOS_DEPLOYMENT_TARGET = 17.0; PRODUCT_NAME = Touch; PRODUCT_BUNDLE_IDENTIFIER = local.test.steerlab.touch; GENERATE_INFOPLIST_FILE = YES; TARGETED_DEVICE_FAMILY = 1; CODE_SIGNING_ALLOWED = NO; SWIFT_OPTIMIZATION_LEVEL = "-Onone";}; name=Debug;};
+B00000000000000000000012 = {isa=PBXBuildFile; fileRef=B00000000000000000000007;};
+}; rootObject=B00000000000000000000001;}

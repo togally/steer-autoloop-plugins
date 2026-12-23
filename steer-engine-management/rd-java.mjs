@@ -16,7 +16,7 @@ const tools=join(HOME,'.agent-autoloop','steer-node','rd-tools');
 const cache=join(tools,'m2','repository');
 const maven=join(tools,'apache-maven-3.9.12');
 const images=['postgres:18','maven:3.9-eclipse-temurin-21'];
-const trustedCli=['/usr/local/bin/docker','/opt/homebrew/bin/docker','/usr/bin/docker'].find(path=>existsSync(path));
+const trustedCli=process.platform!=='win32'&&['/usr/local/bin/docker','/opt/homebrew/bin/docker','/usr/bin/docker'].find(path=>existsSync(path));
 const common=['--pull=never','--rm','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges',
   '--log-driver=none','--ulimit','nofile=1024:1024','--entrypoint','/usr/bin/timeout'];
 const MiB=1024*1024;
@@ -341,6 +341,9 @@ export function sourceDigest(files){
 }
 
 async function check(dir,signal,probe,migrationRepo){
+  // 原生 Windows 暂无本检查要求的可信 Linux 容器入口。不可回落到宿主 Maven 或业务数据库。
+  if(process.platform==='win32')return signal?.aborted?cancelled:failure('ISOLATION_UNAVAILABLE',
+    '当前 Windows 节点未接入隔离 Java 验收环境，尚未执行。请将该项交给具备离线 Maven 和临时 PostgreSQL 的隔离节点。');
   if(running) return busy;
   if(signal!=null&&!(signal instanceof AbortSignal)) return invalid;
   const lifetime=probe?35:javaCheckSeconds;

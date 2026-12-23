@@ -4,7 +4,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
-import {githubEnvironment,sshOptions} from './github-account.mjs';
+import {gh,gitCommand} from './github-account.mjs';
 import {validate} from './development-github.mjs';
 
 const run=promisify(execFile);
@@ -41,9 +41,9 @@ function targets({input,repos,githubLogin}){
 // 同一次只读查询核对 Worker 身份、目标仓库、合并提交和 develop 当前引用，不采集标题、正文或评论。
 async function merged(repo,number,login,signal){
   const [owner,name]=repo.path.split('/');
-  const {stdout}=await run('gh',['api','--hostname','github.com','graphql','-f','query='+query,
+  const {stdout}=await gh(['api','--hostname','github.com','graphql','-f','query='+query,
     '-f','owner='+owner,'-f','name='+name,'-F','number='+number],{
-    env:githubEnvironment(),cwd:process.env.HOME,signal,timeout:8000,maxBuffer:16384});
+    signal,timeout:8000,maxBuffer:16384});
   const {data,errors}=JSON.parse(stdout),repository=data?.repository,pr=repository?.pullRequest;
   const latest=repository?.ref?.target?.oid,merge=pr?.mergeCommit?.oid;
   if(errors?.length||data?.viewer?.login!==login||repository?.nameWithOwner?.toLowerCase()!==repo.path.toLowerCase()||
@@ -54,12 +54,11 @@ async function merged(repo,number,login,signal){
 
 // 普通检出仅有一层历史。补取时只读原检出提交，不改变任务索引、浅克隆边界或后续提交流程。
 async function includesMerge(repo,merge,signal){
-  const env={...githubEnvironment(),GIT_TERMINAL_PROMPT:'0',GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',
-    GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_ALLOW_PROTOCOL:repo.method==='ssh'?'ssh':'https',
-    GIT_SSH_COMMAND:['ssh',...sshOptions].join(' ')};
-  const git=async(dir,...args)=>(await run('git',['-c','core.hooksPath=/dev/null','-c','credential.helper=',
-    '-c','credential.helper=!gh auth git-credential','-c','http.followRedirects=false',...args],
-    {env:{...env,GIT_DIR:dir},cwd:dir,signal,timeout:10000,maxBuffer:65536})).stdout.trim();
+  const git=async(dir,...args)=>{
+    const command=gitCommand(args,repo);
+    const env={...command.env,GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_DIR:dir};
+    return (await run(command.program,command.args,{env,cwd:dir,windowsHide:true,signal,timeout:10000,maxBuffer:65536})).stdout.trim();
+  };
   if(await git(repo.meta,'rev-parse','--verify','HEAD^{commit}')!==repo.before)throw Error();
   if(repo.before===merge)return true;
   const history=async dir=>(await git(dir,'rev-list','--first-parent','--max-count=128',repo.before)).split('\n');

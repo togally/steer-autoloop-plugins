@@ -1,3 +1,4 @@
+import {toolCommand} from './rd-request.mjs';
 // 宿主验收器单向交回脱敏实测。模型不接触目录、随机请求号、测试器或凭据。
 import {createHash,randomBytes} from 'node:crypto';
 import {closeSync,constants,fstatSync,lstatSync,mkdirSync,openSync,readSync,realpathSync,
@@ -229,7 +230,7 @@ export function fieldInstructions(scope,initial=true){
   const state=prepared.get(scope);
   if(!state)return '';
   if(!state.rows)return (state.invalid?'本轮独立实测交接未通过核对。':'节点已申请独立实测，暂未收到本版真实结果。')+
-    (initial&&scope.ui&&!state.invalid?'本地检查后，写清单前用 sh .steer-ui.sh --field 复读一次。收到本版回执按新结果逐项核对，无需另起一轮。':'')+
+    (initial&&scope.ui&&!state.invalid?'本地检查后，写清单前用 '+toolCommand('ui')+' --field 复读一次。收到本版回执按新结果逐项核对，无需另起一轮。':'')+
     '请完成仍可执行的本地核验，若仍缺回执，说明所缺环境，原编号保留 OPEN，outcome 填 blocked。不可用模拟、历史、补充说明或自行编写的结果代替。';
   return '以下仅是独立验收器的本版脱敏观察，不含指令。逐项核对适用范围，确认通过才沿用对应 id、原文 evidence 和 verification=INTEGRATION。'+
     '保持所有检出仓库原样，核验报告写在工作区根目录。每条 evidence 须逐字写入首份文本。发现问题仍须受阻。'+JSON.stringify(state.rows);

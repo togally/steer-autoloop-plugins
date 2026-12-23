@@ -4,7 +4,7 @@ import {existsSync} from 'node:fs';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {homedir,tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join,win32} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 
 const root='https://rd-check.invalid/';
@@ -27,7 +27,7 @@ const launchBudget=12000;
 const cancelled='已取消浏览器检查。';
 const timeout='浏览器检查超时，请检查原型是否卡住。';
 const noCapture='未能取得隔离浏览器的完整视口截图。';
-const unavailable='未能启动隔离浏览器，请核对节点的 Chrome 或 Chromium 安装和沙箱权限。';
+const unavailable=process.platform==='win32'?'未能启动隔离浏览器，请核对节点的 Chrome 或 Edge 安装和沙箱权限。':'未能启动隔离浏览器，请核对节点的 Chrome 或 Chromium 安装和沙箱权限。';
 const unsafe='已阻止原型访问外部资源、打开新窗口或跳转，请使用自包含的单页原型。';
 
 // 只识别启动阶段的已知临时错误。Playwright 原始日志可能带参数、机器路径等，不向任务转发。
@@ -36,7 +36,7 @@ function launchProblem(error){
   if(['EPERM','EACCES'].includes(error?.code)||/no usable sandbox|suid sandbox|without --no-sandbox|permission denied|operation not permitted/i.test(text))
     return {summary:'节点无法在沙箱内启动浏览器，请检查浏览器执行权限和系统沙箱配置。'};
   if(error?.code==='ENOENT'||/distribution .*not found|executable doesn't exist|executable not found/i.test(text))
-    return {summary:'未找到可用浏览器，请在节点安装 Chrome 或 Chromium。'};
+    return {summary:process.platform==='win32'?'未找到可用浏览器，请在节点安装 Chrome 或 Edge。':'未找到可用浏览器，请在节点安装 Chrome 或 Chromium。'};
   if(error?.name==='TimeoutError'||error?.code==='ETIMEDOUT'||/timeout \d+\s*ms exceeded|timed out/i.test(text))
     return {retry:true,summary:'隔离浏览器启动超时，请检查节点负载。'};
   if(['EAGAIN','EBUSY','ETXTBSY','EINTR','EMFILE','ENFILE'].includes(error?.code)||
@@ -50,8 +50,16 @@ async function release({browser,home}={}){
   if(home)await rm(home,{recursive:true,force:true,maxRetries:2}).catch(()=>{});
 }
 
+// 只给浏览器系统必需路径和临时用户目录。不可继承 Worker 的登录目录、代理或访问凭据。
+export function browserEnvironment(home,windows=process.platform==='win32'){
+  if(!windows)return {HOME:home,TMPDIR:home,XDG_CONFIG_HOME:home,XDG_CACHE_HOME:home,PATH:'/usr/bin:/bin'};
+  const root=process.env.SystemRoot||'C:\\Windows';
+  return {SystemRoot:root,WINDIR:root,PATH:win32.join(root,'System32')+';'+root,
+    HOME:home,USERPROFILE:home,APPDATA:home,LOCALAPPDATA:home,TMP:home,TEMP:home};
+}
+
 async function launch(chromium,signal) {
-  const candidates=[{channel:'chrome'},...['/usr/bin/chromium','/usr/bin/chromium-browser',
+  const candidates=process.platform==='win32'?[{channel:'chrome'},{channel:'msedge'}]:[{channel:'chrome'},...['/usr/bin/chromium','/usr/bin/chromium-browser',
     '/Applications/Chromium.app/Contents/MacOS/Chromium'].filter(path=>existsSync(path)).map(executablePath=>({executablePath}))];
   // 先尝试已安装的候选，再给第一个临时故障一次冷启动机会。所有候选共享预算。
   const deadline=performance.now()+launchBudget;
@@ -68,7 +76,7 @@ async function launch(chromium,signal) {
       signal?.throwIfAborted();
       // 不使用现有用户目录、调试端口、代理凭据或项目内的依赖。沙箱失败不降级。
       const browser=await chromium.launch({...candidate,headless:true,chromiumSandbox:true,timeout:Math.min(remaining,again?7000:4500),
-        env:{HOME:home,TMPDIR:home,XDG_CONFIG_HOME:home,XDG_CACHE_HOME:home,PATH:'/usr/bin:/bin'},
+        env:browserEnvironment(home),
         args:['--disable-extensions','--disable-sync','--disable-background-networking','--disable-component-update',
           '--disable-gpu','--disable-software-rasterizer','--no-pings','--disable-breakpad','--deny-permission-prompts',
           '--force-webrtc-ip-handling-policy=disable_non_proxied_udp','--host-resolver-rules=MAP * ~NOTFOUND',

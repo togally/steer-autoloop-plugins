@@ -1,14 +1,11 @@
 // 单独的提审处理器。与清理共用传输信封，绝不接收删除许可，也不改写原任务分支。
-import {execFile} from 'node:child_process';
-import {promisify} from 'node:util';
 import {join} from 'node:path';
 import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {setTimeout as delay} from 'node:timers/promises';
-import {githubAccount,githubEnvironment} from './github-account.mjs';
+import {githubAccount,gh} from './github-account.mjs';
 import {checkedPins,git,validate,validContinuations,DeliveryError} from './development-github.mjs';
 import {verifyMergedFollowup} from './merged-followup.mjs';
 
-const run=promisify(execFile);
 const valid=(v,r)=>typeof v==='string'&&r.test(v);
 const uuid=v=>valid(v,/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
 const sha=v=>valid(v,/^[a-f0-9]{40}$/);
@@ -65,7 +62,7 @@ async function api(repo,path,jq,fields=[],method='GET'){
   const args=['api','--hostname','github.com','repos/'+repo.path+'/pulls'+path,'-X',method,'--jq',jq];
   for(const v of fields)args.push('-f',v);
   if(method==='POST')args.push('-F','draft=false');
-  const {stdout}=await run('gh',args,{env:githubEnvironment(),cwd:process.env.HOME,timeout:30000,maxBuffer:131072});
+  const {stdout}=await gh(args,{timeout:30000,maxBuffer:131072});
   return JSON.parse(stdout);
 }
 const projection='{number,state,draft,merged_at,merge_commit_sha,source:.head.repo.full_name,target:.base.repo.full_name,'+

@@ -4,7 +4,8 @@ import {verifiedReconcile} from './rd-reconcile.mjs';
 import {createHash,randomBytes} from 'node:crypto';
 import {constants} from 'node:fs';
 import {lstat,open,realpath,unlink,writeFile} from 'node:fs/promises';
-import {join,relative} from 'node:path';
+import {join,relative,sep} from 'node:path';
+import {nodeRequest,toolText} from './rd-request.mjs';
 import {renumberGuide,renamedInputs,verifiedRenumber} from './rd-renumber.mjs';
 import {migrationGuide} from './rd-migrations.mjs';
 import {usage,routes} from './rd-interactions.mjs';
@@ -44,12 +45,14 @@ async function regular(path,limit){
   }finally{await fd.close();}
 }
 
-function requestTool(prefix,browser,replay,guide){
+function requestTool(prefix,browser,replay,guide,node){
+  const help=browser?usage+guide+(replay?'\n文件名 --replay 编号 复测原失败路径。仅在参数有误时用 --correct 编号修正，不能减少原操作和断言。':''):'请提供本轮代码仓库的相对路径。';
+  if(node)return nodeRequest({token:prefix,help,seconds:browser?510:javaQueueMs/1000+javaRoundSeconds});
   return `#!/bin/sh
 set -eu
 if [ "$#" = 1 ] && [ "$1" = --help ]; then
 cat <<'STEER_HELP'
-${browser?usage+guide+(replay?'\n文件名 --replay 编号 复测原失败路径。仅在参数有误时用 --correct 编号修正，不能减少原操作和断言。':''):'请提供本轮代码仓库的相对路径。'}
+${help}
 STEER_HELP
 exit 0
 fi
@@ -96,8 +99,8 @@ async function select(scope){
     const event=i.previous?.[0]?.event;
     const input=scope.readSet?.index.find(row=>!row.draft&&row.event===event);
     const file=input?.files.find(f=>/\.html$/i.test(f.name));
-    const copy=file&&scope.readSet.files.find(f=>f.sha256===file.sha256&&f.local.endsWith('/'+event+'/'+file.name));
-    const review=copy&&{name:relative(scope.cwd,copy.local),sha256:file.sha256};
+    const copy=file&&scope.readSet.files.find(f=>f.sha256===file.sha256&&f.local.split(sep).join('/').endsWith('/'+event+'/'+file.name));
+    const review=copy&&{name:relative(scope.cwd,copy.local).split(sep).join('/'),sha256:file.sha256};
     return {kind:'browser',staticView:true,review};
   }
   // 自测、用例设计、执行测试和联调回归可以复测检出的代码。文档验证即使带了代码仓也不启用。
@@ -171,7 +174,7 @@ async function preflight(browser,drivers,worker,request){
   return ready;
 }
 
-export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
+export async function prepareChecks(scope,job,{signal,drivers=tools,node=process.platform==='win32'}={}){
   const plan=await select(scope);
   if(!plan)return;
   const browser=plan.kind==='browser';
@@ -220,7 +223,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     '交付变更前每个改动的 Java 仓库都需通过，修改后请再测。'+
     (frontendRecheckAllowed(scope.input)?'原版复验时需在本轮逐仓执行以上所有 Java 核验，版本不变也须全部通过。':'');
   if(plan.deferred)job.rule.prompt+='\n隔离库占用不是测试失败。等待验收工具返回结果，不要重复派单或因排队交回。即使只提交评审报告，给出通过结论前也必须跑本轮原件。';
-  job.rule.prompt+='\n'+prompt+' 在本轮工作区根目录串行运行。验收器在沙箱外隔离执行，不能凭本地 which 结果判断缺少工具。'+
+  job.rule.prompt+='\n'+toolText(prompt,node)+' 在本轮工作区根目录串行运行，仓库相对路径使用 /。验收器在沙箱外隔离执行，以工具回执为准。'+
     '不访问系统浏览器、Docker、本机凭据或外部环境。'+
     (plan.codeReview?'审查涉及 Java 的改动时，复测本轮原件。环境就绪不代表实测通过。已发起实测就要核对结果，'+
       '失败时复现问题并通过 gate.blockers 退回责任岗位，或说明环境缺口。不得只交报告忽略失败。':
@@ -231,7 +234,7 @@ export async function prepareChecks(scope,job,{signal,drivers=tools}={}){
     '仅当节点已实测最终版本并返回失败时，才写“实测未通过”和具体错误。'+
     '这类实测结果由 Steer 按草稿处理，勿用原生“没跑成”或 later 另约重复执行。需要本人决定时仍用 needs_input。'+
     (browser?coverage:'仅可在原有范围内修正代码和用例，迁移编号冲突先查明基线，不得改写已有迁移或动真实数据库。');
-  await writeFile(join(scope.cwd,'.steer-verify.sh'),requestTool(token,browser,scope.repairAgent,guide),{flag:'wx',mode:0o400});
+  await writeFile(join(scope.cwd,node?'.steer-verify.mjs':'.steer-verify.sh'),requestTool(token,browser,scope.repairAgent,guide,node),{flag:'wx',mode:0o400});
   const evidence=new Map(),attempts=new Map(),failures=new Map();
   const originalOnly=plan.verify||plan.codeReview;
   let count=0,inFlight=false,last;

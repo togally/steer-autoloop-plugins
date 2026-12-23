@@ -43,6 +43,17 @@ export function preparationGate(home){
     return slot;
   }
   return {
+    // 整单没有旧协议的 entry.json，持有升级互斥标志直至所有岗位退出。
+    primary(){
+      if(closed)throw Error('节点正在停止');
+      const slot=register(Symbol());
+      if(existsSync(lock)){
+        slot.release();
+        throw Error('节点正在升级，请稍后继续');
+      }
+      slot.busy=true;
+      return slot.release;
+    },
     begin(packet){
       if(closed)throw Error('Worker 已停止领取');
       for(const slot of pending.values()){

@@ -2,6 +2,8 @@
 import {createHash} from 'node:crypto';
 import {lstat,readFile,realpath,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
+import {trustedPath} from './private-path.mjs';
+import {toolCommand} from './rd-request.mjs';
 import {captureStep} from './development-preflight.mjs';
 
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -9,7 +11,7 @@ export const maxBundle=60*1024*1024;
 async function regular(path,max,privateFile=false){
   const s=await lstat(path);
   if(!s.isFile()||s.nlink!==1||!s.size||s.size>max||await realpath(path)!==path||
-      privateFile&&(s.uid!==process.getuid()||(s.mode&0o077)))throw Error('依赖文件无效');
+      privateFile&&!trustedPath(path,s))throw Error('依赖文件无效');
   return readFile(path);
 }
 
@@ -28,6 +30,14 @@ export function verificationStep(i){
   const policy=i.branchPolicy?.skill;
   return [10,11].includes(c.key)&&policy==='@role/steer-branch-management'||
     [12,14,22,23].includes(c.key)&&policy==='@role/steer-branch-integration';
+}
+
+// 工具在任务沙箱内由执行者显式运行，节点不会执行检出项目的 npm 脚本。
+export function buildGuide(prefix,name,windows=process.platform==='win32'){
+  if(windows)return '在工作区根使用 Node 24 或更高版本。执行 node -e "require(\'node:fs\').cpSync(\''+prefix+'\',\'.steer-build/web\',{recursive:true})" ，'+
+    '再用 tar.exe -xzf '+name+' -C .steer-build/web 解开已核验的本机依赖包。';
+  return '若需核验网页代码，在工作区根用 mkdir -p .steer-build/web && cp -R '+prefix+'/. .steer-build/web/ && tar -xzf '+name+' -C .steer-build/web ，'+
+    '在工作区根用 gzip -dc .steer-node.gz >.steer-build/node && chmod 700 .steer-build/node ，仅在当前离线构建进程 export PATH="$PWD/.steer-build:$PATH" OPENSSL_CONF=/dev/null 。';
 }
 
 export async function supplyFrontend(scope,job){
@@ -57,18 +67,17 @@ export async function supplyFrontend(scope,job){
       const bytes=await regular(base+'.tgz',maxBundle,true);
       const runtime=await regular(base+'.node.gz',maxBundle,true);
       if(createHash('sha256').update(bytes).update(runtime).digest('hex')!==sha)continue;
-      await writeFile(join(scope.cwd,'.steer-node.gz'),runtime,{mode:0o400,flag:'wx'});
+      if(process.platform!=='win32')await writeFile(join(scope.cwd,'.steer-node.gz'),runtime,{mode:0o400,flag:'wx'});
       const name='.steer-web-'+key+'.tgz';
       await writeFile(join(scope.cwd,name),bytes,{mode:0o400,flag:'wx'});
       scope.frontendCache={key,sha,prefix:repo.prefix};
       job.rule.prompt+='\n本轮已提供与 '+repo.prefix+' 检出时两份 npm 清单完全匹配的离线依赖包 '+name+'。'+
-        '若需核验网页代码，在工作区根用 mkdir -p .steer-build/web && cp -R '+repo.prefix+'/. .steer-build/web/ && tar -xzf '+name+' -C .steer-build/web ，'+
-        '在工作区根用 gzip -dc .steer-node.gz >.steer-build/node && chmod 700 .steer-build/node ，仅在当前离线构建进程 export PATH="$PWD/.steer-build:$PATH" OPENSSL_CONF=/dev/null 。'+
+        buildGuide(repo.prefix,name)+
         '在副本内按项目执行测试和构建（Vite 项目可用 node --test tests/*.test.js 和 node node_modules/vite/bin/vite.js build）。'+
         '每次复验前同步最新文件，修改只交原仓源码。不得联网，不得把缓存、副本或产物放进仓库或交接。清单变更后不可沿用旧依赖。'+
         '记录运行结果。离线构建不能证明真实联调通过。';
       if(comparison)job.rule.prompt+='\n若旧原型不覆盖改前页面，在上述副本中直接导入未修改的检出组件，以离线样例数据、项目样式和构建工具打成自包含的 .steer-build/web/.steer-before.html。'+
-        '只在副本内准备入口、依赖与样例。工作区根目录用 sh .steer-verify.sh .steer-build/web/.steer-before.html --capture before，可按提示追加单路径。'+
+        '只在副本内准备入口、依赖与样例。工作区根目录用 '+toolCommand('verify')+' .steer-build/web/.steer-before.html --capture before，可按提示追加单路径。'+
         '不要交付打包页，不要改仓库里的应用代码。';
       return;
     }catch{ /* 未预置、摘要不符或只读时保留原有核验路径，不改变验收规则。 */ }

@@ -3,6 +3,7 @@ import {isUtf8} from 'node:buffer';
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {promisify} from 'node:util';
+import {gitCommand} from './github-account.mjs';
 
 const exec=promisify(execFile);
 const batchBytes=8*1024*1024;
@@ -21,10 +22,10 @@ async function filesAt(git,r,hash){
 // 只传 ls-tree 返回的普通文件对象号，不传文档中的 URL、路径或修订表达式。
 // 不使用通用 git() 的 UTF-8 解码及 trimEnd。二进制、末尾换行和空白必须原样参与摘要。
 async function readBatch(meta,selected,timeout){
-  const run=exec('git',['-c','core.hooksPath=/dev/null','cat-file','--batch'],{
-    cwd:meta,encoding:'buffer',timeout,maxBuffer:batchBytes+128*selected.length,
-    env:{PATH:process.env.PATH,LC_ALL:'C',GIT_DIR:meta,GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',
-      GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_ALLOW_PROTOCOL:'',GIT_TERMINAL_PROMPT:'0'}
+  const command=gitCommand(['cat-file','--batch'],{localSource:true});
+  const run=exec(command.program,command.args,{
+    cwd:meta,encoding:'buffer',timeout,windowsHide:true,maxBuffer:batchBytes+128*selected.length,
+    env:{...command.env,GIT_DIR:meta,GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_ALLOW_PROTOCOL:''}
   });
   // 子进程提早退出时仍检查退出码和返回的完整对象清单。
   run.child.stdin.on('error',()=>{}).end(selected.map(o=>o.oid+'\n').join(''));

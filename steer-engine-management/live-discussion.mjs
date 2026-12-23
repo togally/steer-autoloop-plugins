@@ -31,7 +31,9 @@ export function discussionHandler({home,signal,load=()=>import('./live-codex.mjs
     const deadline=AbortSignal.any([signal,AbortSignal.timeout(Math.min(64000,expiresAt-now))]);
     try {
       await frame('STREAMING');
+      deadline.throwIfAborted();
       adapter ??= await load();
+      deadline.throwIfAborted();
       let next=0, text='';
       const full=await adapter.streamLiveCodex({home,sessionId,prompt,signal:deadline,onDelta:async delta=>{
         deadline.throwIfAborted();
@@ -48,8 +50,11 @@ export function discussionHandler({home,signal,load=()=>import('./live-codex.mjs
       }
       await frame('DONE',full);
     } catch {
-      adapter?.closeLiveCodex({home,sessionId});
-      if (!signal.aborted) await frame('FAILED');
+      // Worker 停止时已整体清退。旧连接的迟到异常不得再关闭新连接的同编号会话。
+      if (!signal.aborted) {
+        adapter?.closeLiveCodex({home,sessionId});
+        await frame('FAILED');
+      }
     } finally {
       busy=false;
     }
