@@ -1,3 +1,4 @@
+import {privateDir} from '../steer-engine-management/lab/private-directory.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
@@ -62,7 +63,10 @@ test('Skill ZIP 仅取根目录或同名目录的纯文本，拒绝覆盖、过�
 });
 
 async function fixture(t){
-  const cacheDir=realpathSync.native(mkdtempSync(join(tmpdir(),'Steer 角色 ')));
+  const base=realpathSync.native(mkdtempSync(join(tmpdir(),'Steer 角色 ')));
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  const cacheDir=join(base,'private');
+  privateDir(cacheDir);
   const state={cacheDir,version:'1.0.0',calls:[],manifest:{
     roles:[{name:'经验优化专家',prompt:'learn',skills:[]},{name:'架构师',prompt:'arch',skills:['build','reviewer']}],
     skills:{reviewer:'复审',build:'构建','steer-review-dialog':'问答'},sources:{build:'manual-source'},analysis:'analysis'
@@ -111,7 +115,7 @@ async function fixture(t){
     res.writeHead(404);res.end();
   });
   server.listen(0,'127.0.0.1');await once(server,'listening');
-  t.after(()=>{server.close();server.closeAllConnections();rmSync(cacheDir,{recursive:true,force:true});});
+  t.after(()=>{server.close();server.closeAllConnections();});
   state.env={STEER_ROLE_NAMESPACE:'test',STEER_NACOS_SERVER_ADDR:'127.0.0.1:'+server.address().port,
     STEER_NACOS_USERNAME:'reader',STEER_NACOS_PASSWORD:'safe & secret'};
   state.file=join(cacheDir,'nacos-catalog.json');
@@ -196,8 +200,10 @@ test('首次失败没有猜测的角色，不外发明文和跨配置的凭据',
 });
 
 test('控制台隧道固定 online 版本并逐项复核，禁止草稿、混用版本和跨接口缓存',async t=>{
-  const cacheDir=realpathSync.native(mkdtempSync(join(tmpdir(),'Steer 控制台 ')));
-  t.after(()=>rmSync(cacheDir,{recursive:true,force:true}));
+  const base=realpathSync.native(mkdtempSync(join(tmpdir(),'Steer 控制台 ')));
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  const cacheDir=join(base,'private');
+  privateDir(cacheDir);
   const env={STEER_NACOS_API:'console',STEER_NACOS_SERVER_ADDR:'127.0.0.1:18848',STEER_ROLE_NAMESPACE:'rd-test',
     STEER_NACOS_USERNAME:'reader',STEER_NACOS_PASSWORD:'safe & secret'};
   const manifest={roles:[{name:'经验优化专家',prompt:'learn',skills:['example']}],

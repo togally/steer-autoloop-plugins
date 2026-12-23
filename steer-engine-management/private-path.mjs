@@ -24,7 +24,9 @@ if ($attr -band [IO.FileAttributes]::Directory) {
 } else {
   $acl = [IO.File]::GetAccessControl($p)
 }
-if ($acl.GetOwner($sid).Value -ne $user) { exit 2 }
+$owner = $acl.GetOwner($sid).Value
+# 提权的 CI 令牌默认可能以本机管理员组为所有者，只承认当前令牌本身的默认所有者。
+if ($owner -ne $user -and ($owner -ne 'S-1-5-32-544' -or $owner -ne [Security.Principal.WindowsIdentity]::GetCurrent().Owner.Value)) { exit 2 }
 # 空 DACL 与缺失 DACL 意义不同，缺失时拒绝。仅限可信账户写入、删除或修改权限。
 $desc = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0)
 if ($null -eq $desc.DiscretionaryAcl) { exit 3 }
@@ -54,5 +56,8 @@ export function trustedPath(path,stat,mask=0o077) {
     });
     const after=lstatSync(path);
     return !after.isSymbolicLink()&&after.dev===stat.dev&&after.ino===stat.ino&&after.nlink===stat.nlink;
-  } catch {return false;}
+  } catch (e) {
+    if(process.env.CI==='true')console.warn('Windows ACL check failed',e.status??e.code);
+    return false;
+  }
 }

@@ -1,3 +1,4 @@
+import {privateDir} from '../steer-engine-management/lab/private-directory.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
@@ -10,8 +11,10 @@ import {stageSkill} from '../steer-engine-management/lab/stage-skill.mjs';
 const sha=value=>createHash('sha256').update(value).digest('hex');
 
 test('离线演示必须显式固定文件摘要，只取研发任务实际收到的岗位及手册，保持独立只读',async t=>{
-  const cacheDir=realpathSync.native(mkdtempSync(join(tmpdir(),'Steer 冻结目录 ')));
-  t.after(()=>rmSync(cacheDir,{recursive:true,force:true}));
+  const base=realpathSync.native(mkdtempSync(join(tmpdir(),'Steer 冻结目录 ')));
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  const cacheDir=join(base,'private');
+  privateDir(cacheDir);
   const file=join(cacheDir,'rd-snapshot.json');
   const example={
     format:'steer-rd-frozen-v1',revision:'abc123def456',
