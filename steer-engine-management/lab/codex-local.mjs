@@ -93,14 +93,16 @@ export function probeWindowsReview(runtime,parent){
   try{
     const home=join(root,'home'),cwd=join(root,'work'),state=join(home,'state');
     mkdirSync(cwd);mkdirSync(state,{recursive:true});
-    const env=sandboxEnvironment(runtime,home,state,process.env);
+    const env=sandboxEnvironment({bin:runtime.codex},home,state,process.env);
     const file=join(cwd,'sample.txt');
     writeFileSync(file,'read-check',{flag:'wx'});
     const ps=join(env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
     const script=[
       "$ErrorActionPreference='Stop'",
-      "if(!$env:SYSTEMROOT -or (Get-Content -LiteralPath './sample.txt' -Raw) -ne 'read-check'){exit 2}",
-      "try {Set-Content -LiteralPath './sample.txt' -Value 'unexpected' -ErrorAction Stop; exit 3} catch {}",
+      // Windows MXC 可能把进程默认目录映射到其他盘，使用已核实的完整路径。
+      "$sample='"+file.replaceAll("'","''")+"'",
+      "if(!$env:SYSTEMROOT -or (Get-Content -LiteralPath $sample -Raw) -ne 'read-check'){exit 2}",
+      "try {Set-Content -LiteralPath $sample -Value 'unexpected' -ErrorAction Stop; exit 3} catch {}",
       "Write-Output 'REVIEW_OK'"
     ].join('\r\n');
     const args=[...windowsSandboxArgs(runtime),'sandbox','--include-managed-config',
