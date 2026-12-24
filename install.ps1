@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'Use Windows PowerShell on the target Windows PC.' }
-$revision = '59f2818c7b4aa9e2c686e7e656617a136b68ffbb'
+$revision = 'c21bc4d7b171fc0ed5f0617d790120814b560f51'
 $repository = 'https://github.com/togally/steer-autoloop-plugins.git'
 $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
