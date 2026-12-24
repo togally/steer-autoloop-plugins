@@ -1,6 +1,4 @@
-import {mkdtemp,rm} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join,win32} from 'node:path';
+import {launchBrowser,releaseBrowser} from './browser-launch.mjs';
 import {preview} from './files.mjs';
 import {previewPolicy} from './preview.mjs';
 import {operate,validateCases} from './scenarios.mjs';
@@ -10,28 +8,6 @@ const skip=summary=>({status:'skip',summary});
 const fix=summary=>({status:'fix',summary});
 const mime={html:'text/html',css:'text/css',js:'text/javascript',mjs:'text/javascript',json:'application/json'};
 const virtual=name=>root+name.split('/').map(encodeURIComponent).join('/');
-
-// 白名单构造子进程环境，不继承个人配置、代理、密钥或登录目录。
-function environment(home){
-  if(process.platform!=='win32')return {HOME:home,TMPDIR:home,XDG_CONFIG_HOME:home,XDG_CACHE_HOME:home,PATH:'/usr/bin:/bin'};
-  const system=process.env.SystemRoot||'C:\\Windows';
-  return {SystemRoot:system,WINDIR:system,PATH:win32.join(system,'System32')+';'+system,
-    HOME:home,USERPROFILE:home,APPDATA:home,LOCALAPPDATA:home,TMP:home,TEMP:home};
-}
-
-async function launch(home,signal){
-  const {chromium}=await import('playwright-core');
-  for(const channel of ['chrome','msedge',undefined]){
-    signal.throwIfAborted();
-    try{
-      return await chromium.launch({channel,chromiumSandbox:true,headless:true,timeout:4000,env:environment(home),
-        args:['--disable-extensions','--disable-sync','--disable-background-networking','--disable-component-update',
-          '--disable-gpu','--no-pings','--disable-breakpad','--deny-permission-prompts','--disable-quic',
-          '--force-webrtc-ip-handling-policy=disable_non_proxied_udp','--host-resolver-rules=MAP * ~NOTFOUND',
-          '--proxy-server=http://0.0.0.0:0','--proxy-bypass-list=<-loopback>','--js-flags=--max-old-space-size=96']});
-    }catch{ /* 只尝试下一种受沙箱保护的浏览器 */ }
-  }
-}
 
 // 在交付脚本之前关闭能绕开 HTTP 请求拦截的通道，只保留是否被阻止的标记。
 function isolate(){
@@ -127,6 +103,37 @@ async function inspect(browser,assets,url,width,height,scenario,index){
   }finally{await context.close().catch(()=>{});}
 }
 
+// 在与业务实测相同的离线上下文中，验证脚本、交互、存储和刷新。只使用内存中的固定样例。
+async function verifyBrowser(browser){
+  const body='<button id="save">保存</button><script>document.querySelector("#save").onclick=()=>localStorage.setItem("probe","ok")</script>';
+  const issue=await inspect(browser,new Map([[root,{body,type:'html'}]]),root,375,812,{steps:[
+    {op:'click',target:'#save'},{op:'reload'},{op:'saved',target:'probe',value:'ok'}
+  ]},0);
+  if(issue)throw Error('隔离页未通过');
+}
+
+// 启动超时或取消时，迟到的实例由 launchBrowser 关闭，不再执行项目脚本。
+export async function probeBrowser({signal}={}){
+  const deadline=AbortSignal.timeout(15000);
+  const stop=signal?AbortSignal.any([signal,deadline]):deadline;
+  const interrupted=()=>skip(signal?.aborted?'已取消浏览器检查。':'隔离浏览器自检超时，请检查节点负载后继续。');
+  if(stop.aborted)return interrupted();
+  let onStop;
+  const cancelled=new Promise(resolve=>{
+    onStop=()=>resolve(interrupted());
+    stop.addEventListener('abort',onStop,{once:true});
+  });
+  const test=async()=>{
+    const opened=await launchBrowser(stop,verifyBrowser);
+    if(!opened.browser)return opened;
+    await releaseBrowser(opened);
+    return {status:'pass',summary:opened.label+' 隔离页面、交互和刷新保存检查通过。'};
+  };
+  try{return await Promise.race([test(),cancelled]);}
+  catch{return stop.aborted?interrupted():skip('浏览器自检失败，请检查节点环境后继续。');}
+  finally{stop.removeEventListener('abort',onStop);}
+}
+
 export async function checkBrowser({cwd,files,signal,cases,entryName}){
   if(cases!==undefined){
     try{validateCases(cases);}catch{return fix('业务场景无效，未运行脚本。');}
@@ -144,7 +151,7 @@ export async function checkBrowser({cwd,files,signal,cases,entryName}){
     stop.addEventListener('abort',onStop,{once:true});
   });
   async function run(){
-    let home;
+    let opened;
     try{
       const assets=new Map();
       for(const f of files){
@@ -152,10 +159,10 @@ export async function checkBrowser({cwd,files,signal,cases,entryName}){
         if(f.preview&&Object.hasOwn(mime,type)&&(type!=='html'||f===entry))
           assets.set(virtual(f.name),{body:preview(cwd,files,f.name),type});
       }
-      home=await mkdtemp(join(tmpdir(),'steer-lab-browser-'));
-      browser=await launch(home,stop).catch(()=>null);
+      opened=await launchBrowser(stop,verifyBrowser);
+      browser=opened.browser;
       if(stop.aborted)return interrupted();
-      if(!browser)return skip('未找到可在系统沙箱内启动的 Chrome、Edge 或 Chromium，未执行浏览器检查。');
+      if(!browser)return opened;
       const runs=[],issues=[];
       for(const [w,h] of [[375,812],[1280,800]]){
         for(const [index,scenario] of (cases??[null]).entries()){
@@ -175,8 +182,7 @@ export async function checkBrowser({cwd,files,signal,cases,entryName}){
     }catch{
       return stop.aborted?interrupted():fix('交付文件校验或浏览器加载失败，请核对后重新实测。');
     }finally{
-      await browser?.close().catch(()=>{});
-      if(home)await rm(home,{recursive:true,force:true,maxRetries:2}).catch(()=>{});
+      await releaseBrowser(opened);
     }
   }
   try{return await Promise.race([run(),cancelled]);}

@@ -127,6 +127,16 @@ function discover(t,stage,failures){
 function openRepair(t){
   return t.repairs?.findLast(row=>row.input===t.inputSeq&&!['passed','failed','blocked','superseded'].includes(row.status));
 }
+// 工具缺失不等于业务不合格。只回传工具生成的短诊断，不回传日志、路径或用例输入。
+function unavailable(summary,role){
+  const lines=summary.split('\n');
+  const reason=lines.find(l=>l.includes(' · skip · '))?.split(' · skip · ').at(-1)??(lines.length===1?summary:'');
+  if(!/^[\p{L}\p{N} ，。·、_-]{1,140}$/u.test(reason)||!/[\u4e00-\u9fff]/u.test(reason)||
+     /(?:Bearer\s+|sk-|gh[pousr]_|[a-z0-9_-]{24})/i.test(reason))
+    return role+'工具未就绪，请检查节点环境后继续';
+  return reason;
+}
+
 export async function execute({task:t,home,cwd,invoke,save,stream,signal,control,browser=checkBrowser,verifyProject}){
   const check=()=>signal.throwIfAborted();
   const sync=()=>{check();t.files=manifest(cwd);save();};
@@ -397,7 +407,7 @@ export async function execute({task:t,home,cwd,invoke,save,stream,signal,control
     }
     sync();
   }
-  async function verify(key,tool,role,options={}){
+  async function verify(key,tool,role,options={},retry=false){
     const input=t.inputSeq,before=digest(t.files);
     t.phase=role+'中';save();
     let result;
@@ -414,6 +424,7 @@ export async function execute({task:t,home,cwd,invoke,save,stream,signal,control
     if(before!==digest(t.files))throw Error('检查期间交付文件已变化，须重新验证');
     const proof={status:result.status,summary:compact(result.summary),digest:before,input,at:time(),
       source:key,proof:t.proofs?.length??0};
+    if(proof.status==='skip'&&t.scope==='formal')proof.summary=unavailable(result.summary,role);
     if(result.runs)proof.runs=result.runs;
     if(key==='browser'&&t.project?.entry){
       proof.entry=options.entryName;
@@ -435,12 +446,28 @@ export async function execute({task:t,home,cwd,invoke,save,stream,signal,control
     t[key]=proof;
     (t.proofs??=[]).push({key,...proof});
     record(proof.summary,{role,pass:result.status==='pass'});
-    save();
     if(v2&&proof.status==='skip'){
+      // 保留失败回执和队列游标。中断后不能把未执行的基线场景当作已完成。
       if(key==='baseline')delete t.baseline;
       trace(t,openRepair(t),'interrupted',{proof:proof.proof});
+      if(t.scope==='formal'&&!retry&&!result.commits){
+        if(t.timing)t.timing.retries++;
+        t.phase=role+'暂不可用，正在自动复检';save();
+        await wait(500,undefined,{signal});
+        check();
+        if(input!==t.inputSeq)return;
+        if(before!==digest(manifest(cwd)))throw Error('自动复检前交付文件已变化，须重新验证');
+        // 独立复检一次，不重跑已完成的岗位，不占业务返工次数，不替代必需的实测。
+        return verify(key,tool,role,options,true);
+      }
+      save();
+      if(t.scope==='formal'){
+        const prefix=role+(retry?'自动复检后仍未完成。':'未完成。');
+        throw Error(prefix+proof.summary.slice(0,140-prefix.length));
+      }
       throw Error('关键场景未实测，请检查工具后在原任务继续');
     }
+    save();
     return proof;
   }
   function repair(failures,input){

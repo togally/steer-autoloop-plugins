@@ -96,6 +96,11 @@ async function prepare(stage,home,check) {
   runtime.appHome=join(home,'app');
   writeFileSync(file,JSON.stringify(runtime,null,2)+'\n');
   await load(dest,'worker-mqtt-bridge.mjs');
+  // 替换正在运行的节点之前，用候选包与当前 Windows 账号验证真实交互。
+  const {probeBrowser}=await load(dest,'lab/browser-check.mjs');
+  const ready=await probeBrowser();
+  if(ready.status!=='pass')throw Error(ready.summary);
+  console.log(ready.summary);
   const {codexCommand,windowsEnvironment}=await load(dest,'windows-worker.mjs');
   const {workerRoot,verifyIsolation}=await load(dest,'worker-runtime.mjs');
   if (!check) {
@@ -154,7 +159,7 @@ async function control(home,action,options) {
     stage=mkdtempSync(join(home,'.stage-'));
     const dest=await prepare(stage,home,action==='check');
     if(action==='check') {
-      console.log('已核对依赖、上游接线及插件加载。未登录、未接入、未启动服务或验证沙箱。');
+      console.log('已核对依赖、上游接线及插件加载。未登录、未接入、未启动服务或验证 Codex 沙箱。');
       return;
     }
     if(!settings) {

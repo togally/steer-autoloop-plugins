@@ -66,7 +66,7 @@ const summary=({id,title,status,version,phase,updatedAt,projectId,projectName,is
   ({id,title,status,version,phase,updatedAt,projectId,projectName,issueId});
 const length=o=>JSON.stringify(o).length;
 function details(t,offset){
-  const task={...summary(t),messages:[],files:[],error:t.error,summary:t.verification?.summary,visual:t.visual};
+  const task={...summary(t),messages:[],files:[],error:t.error,summary:t.verification?.summary,visual:t.visual,previewEntry:t.previewEntry};
   for(const {role,text,at} of t.messages.slice().reverse()){
     const line={role,text,at};
     if(length(line)>5600)line.text=text.slice(0,880)+'…';
@@ -111,7 +111,7 @@ async function command(state,body,id,expires,signal){
   }
   check(start||body.assignment===undefined);
   if(start)worker.catalog=catalog(body.catalog);
-  if(start||action==='resume'||action==='reject'||action==='message'&&existing.status==='waiting')await beforeRun();
+  if(start||action==='resume'||action==='reject'||action==='message'&&['waiting','failed'].includes(existing.status))await beforeRun();
   signal.throwIfAborted();
   await worker.handle({id,action:'task.'+action,taskId,version,text,expires,...(start?{scope:'formal',assignment:body.assignment}:{})});
   return details(worker.snapshot().tasks.find(t=>t.id===target),offset);
