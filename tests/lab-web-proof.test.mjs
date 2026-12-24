@@ -146,3 +146,22 @@ test('正式网页交付先实测节点，故障时不建仓，恢复后沿用�
   assert.equal(project.receipt.local,true);
   assert.equal(count,2);
 });
+
+test('关页重开与存储故障必须各有双宽度实测回执',()=>{
+  const suite=structuredClone(cases);
+  suite[0].steps[0]={op:'reopen'};
+  suite[1].storageFault='quota';
+  const browser={...proof([]),caseDigest:digest(suite),runs:structuredClone(runs)};
+  const task={inputSeq:2,project:{entry},files:[],suite:{input:2,cases:suite},browser};
+  assert.equal(webEvidence(task),false);
+  for(const run of browser.runs){
+    if(run.index===0)run.reopened=true;
+    else run.storageFault='quota';
+  }
+  assert.equal(webEvidence(task),true);
+  browser.runs[3].storageFault='read';
+  assert.equal(webEvidence(task),false);
+  browser.runs[3].storageFault='quota';
+  delete browser.runs[0].reopened;
+  assert.equal(webEvidence(task),false);
+});

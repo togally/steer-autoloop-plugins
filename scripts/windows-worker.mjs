@@ -111,6 +111,9 @@ async function prepare(stage,home,check) {
         timeout:15000,windowsHide:true});
     } catch {throw Error('未确认 Codex 登录。请在当前 Windows 账号下执行 codex login 后重试。');}
     verifyIsolation({...runtime,home},root);
+    const {probeWindowsReview}=await load(dest,'lab/codex-local.mjs');
+    probeWindowsReview(runtime,stage);
+    console.log('独立审查已验证文件可读且不可写');
   }
   return dest;
 }

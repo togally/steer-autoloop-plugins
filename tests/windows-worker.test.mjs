@@ -39,6 +39,7 @@ test('Windows 本地目录可包含中文和空格，拒绝盘符相对路径、
 test('Windows CLI 直接调用且不继承接入凭据，拒绝降低沙箱权限',()=>{
   const runtime={codex:'C:\\Tools\\codex.exe',codexHome:'C:\\Users\\a\\.codex'};
   const env=windowsEnvironment(runtime,{SystemRoot:'C:\\Windows',STEER_WORKER_CODE:'secret',GITHUB_TOKEN:'secret'});
+  assert.equal(windowsEnvironment(runtime,{SYSTEMROOT:'D:\\Win'}).SystemRoot,'D:\\Win');
   assert.ok(env.PATH.includes(';C:\\Tools;'));
   assert.ok(!JSON.stringify(env).includes('secret'));
   const args=['exec','a & b','-'];
