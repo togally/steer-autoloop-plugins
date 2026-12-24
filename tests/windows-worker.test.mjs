@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
+import {probeWindowsReview} from '../steer-engine-management/lab/codex-local.mjs';
 import {activate,idle} from '../scripts/windows-worker.mjs';
 import {codexCommand,windowsEnvironment,windowsPath,windowsSandboxArgs,portablePath} from '../steer-engine-management/windows-worker.mjs';
 import {workerRoot,ruleDirectory} from '../steer-engine-management/worker-runtime.mjs';
@@ -39,6 +40,7 @@ test('Windows 本地目录可包含中文和空格，拒绝盘符相对路径、
 test('Windows CLI 直接调用且不继承接入凭据，拒绝降低沙箱权限',()=>{
   const runtime={codex:'C:\\Tools\\codex.exe',codexHome:'C:\\Users\\a\\.codex'};
   const env=windowsEnvironment(runtime,{SystemRoot:'C:\\Windows',STEER_WORKER_CODE:'secret',GITHUB_TOKEN:'secret'});
+  assert.equal(windowsEnvironment(runtime,{SYSTEMROOT:'D:\\Win'}).SystemRoot,'D:\\Win');
   assert.ok(env.PATH.includes(';C:\\Tools;'));
   assert.ok(!JSON.stringify(env).includes('secret'));
   const args=['exec','a & b','-'];
@@ -147,4 +149,27 @@ test('Windows 隔离探针必须拒绝未限制的进程，失败后清理测试
   assert.deepEqual(readdirSync(root),[]);
   assert.deepEqual(readdirSync(join(home,'steer-node')),[]);
   assert.ok(!readdirSync(home).some(n=>n.startsWith('.steer-peer-')));
+});
+
+test('安装器仅提供 codex 字段时也按真实路径检查只读权限，宿主不支持 MXC 仍核对参数',native,t=>{
+  const home=temp(t);
+  const codexScript=file(home,'fixture.cjs',`
+    const args=process.argv.slice(2);
+    const assert=require('node:assert/strict');
+    const path=require('node:path');
+    const script=Buffer.from(args.at(-1),'base64').toString('utf16le');
+    const cwd=args[args.indexOf('-C')+1];
+    const settings=args.find(s=>s.startsWith('shell_environment_policy.set='));
+    assert.ok(settings.includes('SYSTEMROOT='+JSON.stringify(process.env.SystemRoot)));
+    assert.ok(args.includes('shell_environment_policy.inherit="none"'));
+    assert.ok(args.includes('steer-lab'));
+    assert.ok(script.includes(path.join(cwd,'sample.txt').replaceAll("'","''")));
+    assert.equal(require('node:fs').readFileSync(path.join(cwd,'sample.txt'),'utf8'),'read-check');
+    console.log('REVIEW_OK');
+  `);
+  const runtime={codex:process.execPath,codexScript};
+  probeWindowsReview(runtime,home);
+  writeFileSync(codexScript,'process.exit(3)');
+  assert.throws(()=>probeWindowsReview(runtime,home),/只读检查/);
+  assert.deepEqual(readdirSync(home),['fixture.cjs']);
 });

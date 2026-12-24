@@ -9,7 +9,8 @@ export function webEvidence(t,files=t.files){
     b.entry===t.project.entry&&t.suite?.input===t.inputSeq&&Array.isArray(cases)&&cases.length>0&&
     b.caseDigest===hash(JSON.stringify(cases))&&Array.isArray(b.runs)&&b.runs.length===cases.length*2&&
     cases.every((c,index)=>[375,1280].every(width=>b.runs.some(r=>r?.index===index&&r.width===width&&
-      r.status==='pass'&&r.steps===c.steps.length)));
+      r.status==='pass'&&r.steps===c.steps.length&&r.storageFault===c.storageFault&&
+      (c.steps.some(s=>s.op==='reopen')?r.reopened===true:r.reopened===undefined))));
 }
 // 仓库是 Git 的保存单位，目标是构建和核验单位。旧任务以仓根为工作目录。
 export function targetsFor(repositories=[]){

@@ -31,7 +31,7 @@ export function plainDirectory(dir) {
 }
 
 export function windowsEnvironment(runtime,env=process.env) {
-  const system=env.SystemRoot || 'C:\\Windows';
+  const system=env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows';
   const home=homedir();
   const entries=[path.dirname(process.execPath),path.dirname(runtime.codex),path.join(system,'System32'),
     system,path.join(system,'System32','WindowsPowerShell','v1.0')];

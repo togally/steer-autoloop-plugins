@@ -4,6 +4,7 @@ import {touchPlan} from './ios-touch.mjs';
 import {setTimeout as wait} from 'node:timers/promises';
 import {needsPair,pairContract,targetsFor} from './integration.mjs';
 import {casePrompt,reviseCases} from './scenarios.mjs';
+import {reviewPacket} from './review-packet.mjs';
 import {checkBrowser} from './browser-check.mjs';
 import {manifest,hash,time} from './files.mjs';
 
@@ -194,6 +195,7 @@ export async function execute({task:t,home,cwd,invoke,save,stream,signal,control
     if(!output.text?.trim()||!output.threadId||t.threads[key]&&t.threads[key]!==output.threadId)
       throw Error('本轮没有收到有效会话结果');
     t.threads[key]=output.threadId;
+    if(readOnly&&key.startsWith('check-')&&output.shellBlocked)return '审查环境无法启动只读命令\nLAB BLOCKED';
     return output.text.trim();
   }
   const v2=t.protocol===2;
@@ -218,15 +220,33 @@ export async function execute({task:t,home,cwd,invoke,save,stream,signal,control
       const key=kind==='visual'?'visual-'+(++t.checks):kind==='design'?'design-brief':qa?'check-'+(++t.checks):planning?'cases-'+r.name:'role-'+r.name+'-'+readOnly;
       const prompt=[materials(t,r),readOnly?'只读核对，不要写入。':'可在当前授权范围直接实现、修改和自测。保留其他人的改动，优先跑通关键流程。遵循测试岗给定的预期、控件标识和旧数据格式。',
         '只向主 Agent 汇报结果、证据、未解问题。不要创建无关文件。','任务 '+goal,'上下文 '+context(t),
-        kind==='visual'?designGoal:qa?'独立读取真实文件并对照最新意见，不能只相信汇报。对照原始承诺，把同一入口的正常、缺失、类型错误、重复和恢复路径一起检查。合并列出本轮所有可复现的阻塞问题和证据，非阻塞建议不退回。末行只能是 LAB PASS 或 LAB FIX。':
+        kind==='visual'?designGoal:qa?'独立读取真实文件并对照最新意见，不能只相信汇报。对照原始承诺，把同一入口的正常、缺失、类型错误、重复和恢复路径一起检查。合并列出本轮所有可复现的阻塞问题和证据，非阻塞建议不退回。末行只用 LAB PASS 表示独立核实通过，LAB FIX 表示已核实产品缺陷。若因环境无法读取成果，明确指出受阻环节并以 LAB BLOCKED 收尾，禁止当作业务缺陷或给出通过。':
           planning?'按任务给出的格式回复。':'简洁说明具体完成的工作。'].join('\n');
       const images=base&&(kind==='design'||kind==='visual'||planning||!readOnly&&['steer-client-role','steer-design-role','steer-web-role'].includes(r.promptKey))
         ?pairedImages(home,t,kind==='visual'?t.verification:undefined):undefined;
       let result=await call(key,prompt,readOnly,false,images);
-      if(qa&&input===t.inputSeq&&!/(?:^|\n)LAB (?:PASS|FIX)$/.test(result)){
-        result=await call(key,'上次未给出有效审查结论，请只补充核实过的依据和末行 LAB PASS 或 LAB FIX。',true);
-        if(input===t.inputSeq&&!/(?:^|\n)LAB (?:PASS|FIX)$/.test(result))
+      const valid=answer=>/(?:^|\n)LAB (?:PASS|FIX)$/.test(answer)||kind==='review'&&/(?:^|\n)LAB BLOCKED$/.test(answer);
+      if(qa&&input===t.inputSeq&&!valid(result)){
+        result=await call(key,'上次未给出有效审查结论，请只补充核实过的依据和末行 LAB PASS 或 LAB FIX。'+
+          (kind==='review'?'无法读取成果时以 LAB BLOCKED 收尾。':''),true);
+        if(input===t.inputSeq&&!valid(result))
           throw Error('审查岗未给出有效结论，已保留本轮检查结果');
+      }
+      if(kind==='review'&&input===t.inputSeq&&/(?:^|\n)LAB BLOCKED$/.test(result)){
+        // 只给同一审查岗提供一次全量同版文本。不能替代工具回执，不能把读取失败派给开发。
+        const packet=reviewPacket(cwd,t.files);
+        const retry=prompt+'\n只读命令受阻。直接审查下列原件，不必重复失败的命令。仍缺必要依据须报 LAB BLOCKED。\n'+packet;
+        if(packet&&Buffer.byteLength(retry)<=524288){
+          t.phase='正在用同版原件重新审查';
+          agent.recovery='manifest';
+          if(t.timing)t.timing.retries++;
+          save();
+          result=await call('snapshot-'+(++t.checks),retry,true);
+        }
+        if(input===t.inputSeq&&(!valid(result)||/(?:^|\n)LAB BLOCKED$/.test(result))){
+          agent.summary=agent.recovery?'同版原件复审仍受阻，已保留本轮成果及实测记录':'只读审查受阻，无法提供完整安全的同版原件，已保留成果和实测记录';
+          throw Error(agent.summary);
+        }
       }
       if(input!==t.inputSeq){
         if(row)trace(t,row,'superseded');

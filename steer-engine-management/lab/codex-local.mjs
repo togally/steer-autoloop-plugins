@@ -1,10 +1,10 @@
 // Lab 独占配置和会话存储。节点只提供本机 CLI 路径、沙箱选项与已登录身份，不连接 Steer。
 import {createHash} from 'node:crypto';
-import {existsSync,mkdirSync,readFileSync,realpathSync,statSync} from 'node:fs';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,statSync,writeFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {delimiter,dirname,isAbsolute,join,relative,resolve,sep,win32} from 'node:path';
 import {spawn,spawnSync} from 'node:child_process';
-import {windowsEnvironment,windowsSandboxArgs} from '../windows-worker.mjs';
+import {codexCommand,windowsEnvironment,windowsSandboxArgs} from '../windows-worker.mjs';
 
 const windows=process.platform==='win32';
 const digest=s=>createHash('sha256').update(s).digest('hex');
@@ -69,7 +69,7 @@ function sandboxEnvironment(runtime,home,codexHome,env){
     '/opt/homebrew/bin','/usr/bin','/bin','/usr/sbin','/sbin'].join(':')};
 }
 
-function command(cwd,readOnly,sandbox,skipSkills,childEnv){
+function shellPolicy(cwd,childEnv){
   // 只向工具提供受控的系统命令和 Node 路径，避免继承登录环境或引入任务目录。
   const bins=windows?[dirname(process.execPath),join(childEnv.SystemRoot,'System32'),
     childEnv.SystemRoot,join(childEnv.SystemRoot,'System32','WindowsPowerShell','v1.0')]:
@@ -77,14 +77,53 @@ function command(cwd,readOnly,sandbox,skipSkills,childEnv){
   const path=bins.filter(bin=>isAbsolute(bin)&&!bin.includes(delimiter)&&!below(cwd,bin)).join(delimiter);
   // macOS 最小只读沙箱无法读取 Node 默认配置。沿用前端离线自测设置，仅限断网工具子进程。
   const offline=process.platform==='darwin'?',OPENSSL_CONF="/dev/null"':'';
+  // App Server 的环境与其命令子进程是两层。MXC 在启动命令之前检查 SYSTEMROOT。
+  const required=windows?',SYSTEMROOT='+JSON.stringify(childEnv.SystemRoot):offline;
+  return ['shell_environment_policy.inherit="none"',`shell_environment_policy.set={PATH=${JSON.stringify(path)}${required}}`];
+}
+function permission(cwd,readOnly){
+  return 'permissions.steer-lab={filesystem={":minimal"="read",'+JSON.stringify(cwd)+
+    '="'+(readOnly?'read':'write')+'"},network={enabled=false}}';
+}
+
+// 安装前用正式会话相同的工具环境、目录权限和用户验证。完全离线，不加载身份，不碰已有任务。
+export function probeWindowsReview(runtime,parent){
+  if(!windows)throw Error('只读审查探针仅适用于 Windows');
+  const root=realpathSync.native(mkdtempSync(join(parent,'.review-check-')));
+  try{
+    const home=join(root,'home'),cwd=join(root,'work'),state=join(home,'state');
+    mkdirSync(cwd);mkdirSync(state,{recursive:true});
+    const env=sandboxEnvironment({bin:runtime.codex},home,state,process.env);
+    const file=join(cwd,'sample.txt');
+    writeFileSync(file,'read-check',{flag:'wx'});
+    const ps=join(env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+    const script=[
+      "$ErrorActionPreference='Stop'",
+      // Windows MXC 可能把进程默认目录映射到其他盘，使用已核实的完整路径。
+      "$sample='"+file.replaceAll("'","''")+"'",
+      "if(!$env:SYSTEMROOT -or (Get-Content -LiteralPath $sample -Raw) -ne 'read-check'){exit 2}",
+      "try {Set-Content -LiteralPath $sample -Value 'unexpected' -ErrorAction Stop; exit 3} catch {}",
+      "Write-Output 'REVIEW_OK'"
+    ].join('\r\n');
+    const args=[...windowsSandboxArgs(runtime),'sandbox','--include-managed-config',
+      ...[permission(cwd,true),...shellPolicy(cwd,env)].flatMap(c=>['-c',c]),
+      '-P','steer-lab','-C',cwd,'--',ps,'-NoProfile','-NonInteractive','-EncodedCommand',
+      Buffer.from(script,'utf16le').toString('base64')];
+    const [bin,argv]=codexCommand(runtime,args);
+    const result=spawnSync(bin,argv,{cwd:home,env,windowsHide:true,timeout:30000,encoding:'utf8'});
+    if(result.status!==0||!result.stdout?.includes('REVIEW_OK')||readFileSync(file,'utf8')!=='read-check')
+      throw Error('Windows 审查环境未通过只读检查，请核对系统目录与沙箱策略');
+  }finally{rmSync(root,{recursive:true,force:true,maxRetries:3});}
+}
+
+function command(cwd,readOnly,sandbox,skipSkills,childEnv){
   // 委派由 Worker 按角色和读写范围创建会话。内置派生会继承主线程的只读权限。
   const conf=['agents.max_depth=0','model_provider="steer-lab"',
     'model_providers.steer-lab={name="OpenAI",wire_api="responses",requires_openai_auth=true,supports_websockets=false}',
     'cli_auth_credentials_store="ephemeral"','history.persistence="none"','approval_policy="never"',
-    'default_permissions="steer-lab"','permissions.steer-lab={filesystem={":minimal"="read",'+JSON.stringify(cwd)+
-      '="'+(readOnly?'read':'write')+'"},network={enabled=false}}',
+    'default_permissions="steer-lab"',permission(cwd,readOnly),
     'project_doc_max_bytes=0','web_search="disabled"','mcp_servers={}','allow_login_shell=false',
-    'shell_environment_policy.inherit="none"',`shell_environment_policy.set={PATH=${JSON.stringify(path)}${offline}}`];
+    ...shellPolicy(cwd,childEnv)];
   const projects=[];
   for(let dir=cwd;;dir=dirname(dir)){
     projects.push(JSON.stringify(dir)+'={trust_level="untrusted"}');

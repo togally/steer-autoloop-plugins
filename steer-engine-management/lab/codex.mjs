@@ -103,7 +103,7 @@ function connection(child,signal){
 }
 
 async function receive(rpc,threadId,turnId,onDelta,ready,steered){
-  let text='',itemId,completed=false;
+  let text='',itemId,completed=false,missingSystem=false,commandSucceeded=false;
   async function append(part){
     if(typeof part!=='string'||text.length+part.length>1048576||completed) throw Error('Codex 回复分片无效');
     if(part){text+=part;await onDelta?.(part);}
@@ -119,12 +119,20 @@ async function receive(rpc,threadId,turnId,onDelta,ready,steered){
     if(method==='turn/completed' && p.turn?.id===turnId){
       if(p.turn.status!=='completed') throw failure('执行',p.turn.error);
       if(!completed || !text.trim()) throw Error('Codex 未返回完整答复');
-      return text;
+      return {text,...(missingSystem&&!commandSucceeded?{shellBlocked:true}:{})};
     }
     if(p.turnId!==turnId) continue;
     if(method==='error'&&!p.willRetry) throw failure('执行',p.error);
     if(method==='item/started'||method==='item/completed'){
       const item=p.item;
+      // 只保留系统启动错误的分类。未执行任何命令时，审查岗不能将其作为业务缺陷。
+      if(method==='item/completed'&&item?.type==='commandExecution'){
+        if(item.exitCode===0)commandSucceeded=true;
+        else if(/\bSYSTEMROOT\b/i.test(item.aggregatedOutput??'')&&
+          /\b(?:missing|required|inheritDefaultEnv|not set|not found)\b|缺少/i.test(item.aggregatedOutput??''))
+          missingSystem=true;
+        continue;
+      }
       if(item?.type!=='agentMessage'||(item.phase && item.phase!=='final_answer')) continue;
       // 同一轮中途补充后，服务可能先结束旧消息，再以新编号给出更新答案。
       // 仅接受已确认补充后的完整分界。旧答复不参与决策，不和新消息拼接。
@@ -184,9 +192,9 @@ export async function runTurn({cwd,threadId,prompt,readOnly=true,signal,onDelta,
       if(result.turnId!==turnId) throw Error('Codex 未确认本轮补充意见');
       steered.remaining++;
     }});
-    const text=await receive(rpc,threadId,turnId,onDelta,ready,steered);
+    const result=await receive(rpc,threadId,turnId,onDelta,ready,steered);
     active=false;
-    return {threadId,text};
+    return {threadId,...result};
   }
   try{
     return await Promise.race([execute(),rpc.failed]);

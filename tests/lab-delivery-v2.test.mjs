@@ -338,3 +338,41 @@ test('跨仓交接检查失败先在原岗位返工，未复验通过时不启�
   assert.equal(t1.verification.status,'pass');
   assert.equal(t1.handoff.status,'pass');
 });
+
+for(const mode of ['success','blocked','sensitive','changed']){
+  test('只读审查受阻，按清单恢复且不占业务返工次数 '+mode,async t=>{
+    let leads=0,writes=0;
+    const audits=[];
+    const app=await lab(t,({role,cwd,prompt,readOnly,id})=>{
+      if(role===lead)return ++leads===1?plan(dev):ready;
+      if(role===qa)return '分类、标签与刷新';
+      const file=join(cwd,parts[0],'catalog.md');
+      if(role===dev){
+        writes++;
+        writeFileSync(file,mode==='sensitive'?'apiKey=example':'完整原件内容');
+        return '已提交';
+      }
+      assert.equal(role,review);
+      assert.ok(readOnly);
+      audits.push(id);
+      if(audits.length===1){
+        assert.doesNotMatch(prompt,/完整原件内容/);
+        if(mode==='changed')writeFileSync(file,'候选已改变');
+        return '工具环境不可用\nLAB BLOCKED';
+      }
+      assert.equal(audits.length,2);
+      assert.notEqual(audits[0],id);
+      assert.match(prompt,/完整原件内容/);
+      assert.match(prompt,/已通过工具验证/);
+      return mode==='success'?'已核对正文\nLAB PASS':'仍缺证据\nLAB BLOCKED';
+    });
+    const task=await app.send(start());
+    assert.equal(task.status,mode==='success'?'review':'failed',task.error);
+    if(mode!=='success')assert.match(task.error,/审查受阻|复审仍受阻/);
+    assert.equal(audits.length,['success','blocked'].includes(mode)?2:1);
+    assert.equal(writes,1);
+    assert.equal(task.budget?.count??0,0);
+    assert.equal(task.version,mode==='success'?1:0);
+    assert.doesNotMatch(JSON.stringify(task),/完整原件内容|apiKey=example/);
+  });
+}

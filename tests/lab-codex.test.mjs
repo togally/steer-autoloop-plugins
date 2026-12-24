@@ -27,8 +27,9 @@ function fixture(t){
     "const tools=args.find(s=>s.startsWith('shell_environment_policy.set={PATH='));",
     "assert.ok(tools&&args.includes('shell_environment_policy.inherit='+JSON.stringify('none')));",
     "const offline=process.platform==='darwin'?',OPENSSL_CONF='+JSON.stringify('/dev/null'):'';",
-    "assert.ok(tools.endsWith(offline+'}'));",
-    "const bins=JSON.parse(tools.slice(tools.indexOf('PATH=')+5,-1-offline.length)).split(require('node:path').delimiter);",
+    "const required=process.platform==='win32'?',SYSTEMROOT='+JSON.stringify(process.env.SystemRoot):offline;",
+    "assert.ok(tools.endsWith(required+'}'));",
+    "const bins=JSON.parse(tools.slice(tools.indexOf('PATH=')+5,-1-required.length)).split(require('node:path').delimiter);",
     "assert.ok(bins.includes(require('node:path').dirname(process.execPath))&&!bins.includes(process.cwd())&&!bins.includes(''));",
     "if(process.platform!=='win32')assert.deepEqual(bins.slice(-2),['/usr/bin','/bin']);",
     "const send=m=>console.log(JSON.stringify(m));",
@@ -72,6 +73,10 @@ function fixture(t){
     "  if(prompt==='approval')return send({id:100,method:'item/commandExecution/requestApproval',params:{command:'secret'}});",
     "  if(prompt==='abort'||prompt==='steer'||prompt==='updated')return;",
     "  if(prompt==='error')return notify('turn/completed',{turn:{id:turnId,status:'failed',error:{message:'fake-secret'}}});",
+    "  if(prompt.startsWith('probe')){",
+    "    const command=exitCode=>notify('item/completed',{item:{type:'commandExecution',exitCode,aggregatedOutput:'SYSTEMROOT is missing: private'}});",
+    "    command(1);if(prompt==='probe-recovered')command(0);",
+    "  }",
     "  if(prompt==='unexpected')firstItem();",
     "  answer(prompt);return;",
     " }",
@@ -128,6 +133,14 @@ test('停止正在执行的任务时通知原 turn 中断，结束后禁用补�
   assert.ok(existsSync(join(base,'interrupted')));
   await assert.rejects(control.steer('再次运行'),/已结束/);
   await assert.rejects(run('already stopped',{signal:c.signal}),{name:'AbortError'});
+});
+
+test('只标记未恢复的系统启动失败，不返回命令及输出',async t=>{
+  const {run}=fixture(t);
+  const result=await run('probe');
+  assert.equal(result.shellBlocked,true);
+  assert.doesNotMatch(JSON.stringify(result),/private|SYSTEMROOT/);
+  assert.equal((await run('probe-recovered')).shellBlocked,undefined);
 });
 
 test('Windows 只启动 exe 或 npm 对应的 JS，不把 cmd 路径传给 shell',()=>{

@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {manifest} from '../steer-engine-management/lab/files.mjs';
 import {browserEnvironment,launchBrowser,releaseBrowser} from '../steer-engine-management/lab/browser-launch.mjs';
+import {reviseCases,validateCases} from '../steer-engine-management/lab/scenarios.mjs';
 import {checkBrowser,probeBrowser} from '../steer-engine-management/lab/browser-check.mjs';
 
 function sample(t,html){
@@ -86,4 +87,82 @@ test('启动后隔离页不工作时关闭浏览器，切换到能完成实测�
     assert.deepEqual(closed,['chrome']);
   }finally{await releaseBrowser(result);}
   assert.deepEqual(closed,['chrome','msedge']);
+});
+
+const click=target=>({op:'click',target});
+const shown=value=>({op:'text',target:'#message',value});
+const reopen={op:'reopen'};
+
+test('旧四例可增补六例，超限、错误类型、带地址的重开和无法读回的断言都拒绝',()=>{
+  const create=i=>({name:'场景'+i,steps:[click('#button'),shown('好')]});
+  const current=Array.from({length:4},(_,i)=>create(i));
+  const more=Array.from({length:6},(_,i)=>create(i+4));
+  const t={inputSeq:2,suite:{input:1,cases:current},messages:[{role:'user',text:'验证保留数据'}]};
+  const all=reviseCases(t,'LAB '+JSON.stringify({cases:more})).cases;
+  assert.deepEqual(all,[...current,...more]);
+  assert.throws(()=>validateCases([...all,create(10),create(11),create(12)]));
+  for(const bad of [{storageFault:'script'},{storageFault:{mode:'quota'}},
+    {steps:[{op:'reopen',url:'https://example.invalid'},shown('好')]},
+    {steps:[click('#button'),shown('好'),reopen]},
+    {storageFault:'read',steps:[click('#button'),{op:'saved',target:'record',value:'ok'}]},
+    {storageFault:'quota',steps:[click('#button'),{op:'saved',target:'record',value:'ok'}]}]){
+    assert.throws(()=>validateCases([{...create(1),...bad}]));
+  }
+});
+
+const storagePage=`<!doctype html><meta charset="utf-8">
+<button id="save">保存</button><button id="read">读回</button><div id="message"></div>
+<script>
+const statusBox=document.querySelector('#message');
+const run=fn=>{try{statusBox.textContent=fn()}catch(e){statusBox.textContent=e.name}};
+document.querySelector('#save').onclick=()=>run(()=>{
+  localStorage.setItem('record','fresh');
+  sessionStorage.tab='same';
+  return 'written';
+});
+document.querySelector('#read').onclick=()=>run(()=>{
+  const result=JSON.parse(localStorage.getItem('old')||'[]');
+  return result.length+' items';
+});
+run(()=>[localStorage.record||'empty',sessionStorage.tab||'new'].join('-'));
+</script>`;
+
+test('双宽度实测刷新、关闭重开、异常旧数据与存储读写故障，场景间无串用', {timeout:140000},async t=>{
+  const cases=[
+    {name:'新标签能读回持久数据且没有旧标签的会话状态',steps:[
+      click('#save'),shown('written'),{op:'reload'},shown('fresh-same'),reopen,shown('fresh-new')
+    ]},
+    {name:'坏数据',seed:{old:'{'},steps:[click('#read'),shown('SyntaxError')]},
+    {name:'读受阻',storageFault:'read',steps:[click('#read'),shown('SecurityError')]},
+    {name:'禁止访问',storageFault:'denied',steps:[reopen,shown('SecurityError')]},
+    ...['write','quota'].map(storageFault=>({name:storageFault,storageFault,seed:{record:'old'},steps:[
+      click('#save'),shown(storageFault==='quota'?'QuotaExceededError':'SecurityError'),
+      {op:'saved',target:'record',value:'old'},reopen,shown('old-new')
+    ]})),
+    {name:'独立空白场景',steps:[reopen,shown('empty-new')]}
+  ];
+  const report=await checkBrowser({...sample(t,storagePage),cases});
+  if(report.status==='skip'&&process.platform!=='win32')return t.skip(report.summary);
+  assert.equal(report.status,'pass',report.summary);
+  assert.match(report.summary,/同一浏览器会话中关页重开.*模拟的本地存储异常/);
+  for(const width of [375,1280]){
+    const runs=report.runs.filter(run=>run.width===width);
+    assert.equal(runs.length,cases.length);
+    assert.equal(runs[0].reopened,true);
+    assert.deepEqual(runs.flatMap(r=>r.storageFault?[r.storageFault]:[]),['read','denied','write','quota']);
+  }
+});
+
+test('不曾触发故障时拒绝通过，重开后仍封锁外跳', {timeout:95000},async t=>{
+  const html='<button id="go" onclick="window.open(\'https://blocked.invalid/UNTRUSTED\')">外跳</button><p id="message">ok</p>';
+  const cases=[
+    {name:'未实际写入',storageFault:'quota',steps:[reopen,shown('ok')]},
+    {name:'重开后仍隔离',steps:[reopen,click('#go'),shown('ok')]}
+  ];
+  const report=await checkBrowser({...sample(t,html),cases});
+  if(report.status==='skip'&&process.platform!=='win32')return t.skip(report.summary);
+  assert.equal(report.status,'fix',report.summary);
+  assert.match(report.summary,/未触发约定的存储异常/);
+  assert.match(report.summary,/未允许的资源、弹窗或跳转/);
+  assert.doesNotMatch(report.summary,/UNTRUSTED/);
 });

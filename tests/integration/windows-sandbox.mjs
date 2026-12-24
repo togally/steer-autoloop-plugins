@@ -4,6 +4,7 @@ import {mkdirSync,mkdtempSync,realpathSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {windowsEnvironment,windowsSandboxArgs,verifyWindowsIsolation} from '../../steer-engine-management/windows-worker.mjs';
+import {probeWindowsReview} from '../../steer-engine-management/lab/codex-local.mjs';
 import {permissionArg} from '../../steer-engine-management/worker-runtime.mjs';
 
 const base=realpathSync.native(mkdtempSync(join(tmpdir(),'steer-mxc-')));
@@ -21,6 +22,7 @@ try {
     console.log(result.stderr?.slice(0,600) || result.error?.code || result.status);
   } else {
     verifyWindowsIsolation(runtime,cwd,permissionArg(cwd),'steer-job');
+    probeWindowsReview(runtime,base);
     console.log('Windows MXC 实际验证通过，拒绝访问节点配置和向相邻目录写入。');
   }
 } finally {rmSync(base,{recursive:true,force:true});}
