@@ -11,7 +11,7 @@ import {PrimaryWorker} from '../steer-engine-management/lab/worker.mjs';
 const ownerKey='a'.repeat(64);
 const catalog={revision:'r1',roles:['lead','qa','review','writer'].map(name=>({
   name,promptKey:'steer-'+name+'-role',promptVersion:'v1',prompt:'岗位提示词',skills:[{name:'写作',version:'v2',body:'保留目录'}]}))};
-function fixture(t){
+function fixture(t,beforeRun=async()=>{}){
   const home=realpathSync.native(mkdtempSync(join(tmpdir(),'primary-')));
   const connection={workerKey:'sample',engineId:'911'};
   const signal=new AbortController(),prompts=[],spaces=[],preparations=preparationGate(home);
@@ -42,7 +42,7 @@ function fixture(t){
     });
     await worker.init();
     spaces.push(worker);
-    return {worker,async beforeRun(){}};
+    return {worker,beforeRun};
   }});
   t.after(async()=>{
     for(const w of spaces)await w.close();
@@ -137,4 +137,19 @@ test('升级后重放旧的研发消息不会创建岗位事件，普通插件�
   await deliver('DEVELOPMENT_EVENT',{pluginKey:ordinary});
   // 空目录没有授权文件，普通插件必须继续核验绑定。
   await assert.rejects(deliver('PLUGIN_EVENT',{pluginKey:ordinary}),{code:'ENOENT'});
+});
+
+test('中止后补充消息仍须经过节点运行检查，失败时保留现场',async t=>{
+  let checks=0;
+  const {send,spaces,finish}=fixture(t,async()=>{if(checks++)throw Error('节点尚未就绪');});
+  const taskId=randomUUID();
+  await send('start',{catalog,text:'整理读书笔记'},taskId);
+  await finish(taskId);
+  const task=spaces[0].tasks.get(taskId);
+  task.status='failed';
+  const original=structuredClone(task);
+  const reply=await send('message',{taskId,text:'保留原来的目录'});
+  assert.equal(reply.ok,false);
+  assert.equal(checks,2);
+  assert.deepEqual(task,original);
 });

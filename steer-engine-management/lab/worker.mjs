@@ -28,6 +28,11 @@ function taskState(t){
     if(proof&&proof.digest===digest(t.files)&&(proof.input===undefined||proof.input===t.inputSeq))
       state[key]={status:proof.status,summary:clean(proof.summary)};
   }
+  // 仅允许试用送审的同版网页。实测、入口、双宽度场景及文件清单任一失配都收起预览。
+  if(t.scope==='formal'&&['review','done'].includes(t.status)&&t.project?.delivery==='web'&&
+     t.verification?.status==='pass'&&t.verification.input===t.inputSeq&&t.verification.digest===t.reviewDigest&&
+     t.reviewDigest===digest(t.files)&&t.files.some(f=>f.preview&&f.name===t.project.entry)&&webEvidence(t))
+    state.previewEntry=t.browser.entry;
   if(t.suite&&t.suite.input===t.inputSeq)state.scenarios=t.suite.cases.map(c=>clean(c.name));
   if(t.nativeSuite?.input===t.inputSeq)state.scenarios=t.nativeSuite.cases.map(c=>clean(c.name));
   if(t.evidenceRevision)state.evidence={count:t.evidenceRevision,pending:t.evidenceRevision-(t.evidenceSeen||0)};
@@ -43,7 +48,7 @@ function view(t,partial){
     ...taskState(t),
     messages:t.messages.slice(-32).map(m=>({...m,text:clean(m.text)})),
     agents:t.agents.slice(-20).map(a=>({...a,summary:clean(a.summary)})),
-    files:t.files.map(({name,size,preview})=>({name,size,preview}))};
+    files:t.files.map(({name,size,preview,digest})=>({name,size,preview,...(t.scope==='formal'?{digest}:{})}))};
 }
 export class PrimaryWorker {
   tasks=new Map();
@@ -206,7 +211,13 @@ export class PrimaryWorker {
     let launch=false;
     switch(action){
       case 'task.start':case 'task.message':case 'task.reject':case 'task.resume':{
-        if(action==='task.message')allow('waiting','running');
+        if(action==='task.message'){
+          if(t.status==='failed'&&this.production&&!automated){
+            // “继续”重试原断点；主动发言是新的用户输入，交给主岗结合失败现场重评。
+            note(t,'system','上轮停止。'+reason({message:t.error})+'。保留已交付文件和用例，结合补充说明继续。');
+            if(t.timing)t.timing.resumes++;
+          }else allow('waiting','running');
+        }
         if(action==='task.reject'){
           allow('review');
           if(version!==t.version)throw Error('评审版本已过期');

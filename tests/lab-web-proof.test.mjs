@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {dir,manifest,store} from '../steer-engine-management/lab/files.mjs';
@@ -123,4 +123,26 @@ test('隔离浏览器实际选择嵌套入口，完整双宽度操作可交接',
   assert.equal(actual.status,'pass',actual.summary);
   assert.deepEqual(actual.runs,runs);
   assert.equal(webEvidence({inputSeq:2,project:{entry},files,suite:{input:2,cases},browser:{...proof(files),...actual}}),true);
+});
+
+test('正式网页交付先实测节点，故障时不建仓，恢复后沿用本单原计划',async t=>{
+  const home=temp(t);
+  const role={name:'负责人',prompt:'按要求交付',skills:[]};
+  const task={id:randomUUID(),scope:'formal',lead:role.name,catalog:{revision:'r1',roles:[role]},
+    inputSeq:1,messages:[{role:'user',text:'切换状态'}],threads:{}};
+  const root=dir(join(home,'tasks',task.id)),cwd=dir(join(root,'work'));
+  store(join(home,'project.json'),{version:1,instructions:'本机隔离'});
+  const plan={repositories:[repo],basis:{reason:'统一管理',skills:[]},checklist:['可切换并恢复']};
+  let count=0;
+  const {prepareProject}=projectHooks(home,{production:true,probe:async()=>count++?
+    {status:'pass',summary:'通过'}:{status:'skip',summary:'权限不足'}});
+  const options={task,cwd,signal:new AbortController().signal,save(){},invoke:async o=>o.independent?
+    {threadId:'audit',text:JSON.stringify({verdict:'pass',reason:'符合要求'})}:
+    {threadId:'lead',text:JSON.stringify(plan)}};
+  await assert.rejects(prepareProject(options),/权限不足/);
+  assert.equal(existsSync(join(root,'repositories')),false);
+  assert.equal(task.proposal.entry,entry);
+  const project=await prepareProject({...options,invoke:()=>assert.fail('重复立项')});
+  assert.equal(project.receipt.local,true);
+  assert.equal(count,2);
 });

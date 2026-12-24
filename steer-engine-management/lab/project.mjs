@@ -4,6 +4,7 @@ import {existsSync,lstatSync,readFileSync,realpathSync,writeFileSync} from 'node
 import {join,dirname,resolve} from 'node:path';
 import {trustedPath} from '../private-path.mjs';
 import {dir,hash,load,manifest,uuid} from './files.mjs';
+import {probeBrowser} from './browser-check.mjs';
 import {checkJava} from './check-java.mjs';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -170,7 +171,7 @@ function snapshot(cwd,root,items,prefix){
 async function checkPair(options){
   return (await import('./check-pair.mjs')).checkPair(options);
 }
-export function projectHooks(home,{ios=checkApplication,java=checkJava,pair=checkPair,distribution=false,production=false,environment}={}){
+export function projectHooks(home,{ios=checkApplication,java=checkJava,pair=checkPair,distribution=false,production=false,environment,probe=probeBrowser}={}){
   const begin=verificationCache(environment??(({groups,touch})=>nativeEnvironment({
     ios:groups.some(g=>g.row.tool==='ios')&&(ios===checkApplication||pair===checkPair&&groups.length>1),
     java:groups.some(g=>g.row.tool==='java')&&(java===checkJava||pair===checkPair&&groups.length>1),
@@ -198,6 +199,14 @@ export function projectHooks(home,{ios=checkApplication,java=checkJava,pair=chec
     validateBasis(task,selected);
     identify(task,cwd);
     reference(home,cwd,selected,false);
+    // 按项目实际需要在接单进程重测。失败时保留已保存的方案和已有成果，继续时先重测。
+    if(production&&selected.delivery==='web'){
+      task.phase='检查浏览器启动、操作和重载';
+      options.save?.();
+      const ready=await probe({signal});
+      signal.throwIfAborted();
+      requireThat(ready.status==='pass',ready.summary);
+    }
     const repositories=[];
     for(const row of selected.repositories){
       signal.throwIfAborted();
