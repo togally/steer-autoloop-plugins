@@ -48,7 +48,7 @@ jobs:
           $report = node --test --test-reporter=tap tests/lab-browser-check.test.mjs tests/lab-scenarios.test.mjs
           $status = $LASTEXITCODE
           $report | Write-Output
-          if ($status -ne 0 -or !($report -match '^# skipped 0$') -or ($report -match '# SKIP')) {
+          if ($status -ne 0 -or !($report -match '^# skipped 0$') -or ($report -match '# SKIP(?:\s|$)')) {
             throw 'Required Windows browser tests failed or skipped.'
           }
       - run: node --test tests/primary-worker.test.mjs tests/primary-recovery.test.mjs tests/windows-worker.test.mjs tests/worker-enroll.test.mjs tests/worker-reconnect.test.mjs tests/worker-preparation.test.mjs tests/worker-mqtt-loopback.test.mjs
