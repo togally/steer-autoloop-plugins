@@ -50,6 +50,21 @@ node.exe "$env:USERPROFILE\.steer-worker\manage.mjs" restart
 
 该入口供新项目开发和本机候选审核。文件预览为只读文本。审核通过仅结束本轮，不会自动创建外部仓库、推送 PR、签名或发布。依赖本机没有的实测工具时会保留原单并明确失败。独立验证页仍隔离运行，不能提交正式单。
 
+### 正式任务主 Agent 的本机权限
+
+新装默认关闭。首次安装时在安装命令后加 `-FormalLeadAccess On` 即可开启。已登记的节点等任务空闲后重新运行安装入口，省略这个参数会沿用原设置，传 `Off` 可以关闭。以下两行分别用于检查和实际启用。
+
+```powershell
+& "$src\install.ps1" -Check -FormalLeadAccess On
+& "$src\install.ps1" -FormalLeadAccess On
+```
+
+`-Check` 仅在临时目录预检，不读取原节点设置，也不改动运行中的节点。安装后可在本机 `%USERPROFILE%\.steer-worker\steer-node\worker-runtime.json` 查看 `formalLeadAccess`。本节点所有项目的新单和续办单都沿用这一设置。其他节点单独设置，任务消息和仓库内容不能打开开关。
+
+开启后，正式主岗可以联网、运行命令、使用 Git，并读写本单的 `work` 目录。独立立项复核、审查、测试、子岗、演练和普通任务的权限不变。请只在信任接单来源的节点上开启。主岗能将工作区数据发送到网络，操作系统账号权限不变。
+
+Windows MXC 在主岗会话期间给本单分配一个临时空闲盘符，结束后解除。Git for Windows 使用 `Program Files\Git\cmd`，在 PowerShell 中用 `Set-Location -LiteralPath $env:STEER_TASK_ROOT` 进入本单。源码参考副本放在 `work\.sources\<仓库短名>`，不进入交付清单。开关不注入个人 Git 登录凭据。私仓需要另行授权取源，交付候选仍由 Worker 管理。
+
 ## 网页交付中断后
 
 安装检查失败时保留原服务。正式网页任务在准备仓库前会再次用接单账号自检。浏览器启动异常会尝试其他已安装的浏览器和独立临时目录，执行中断时会保留本单文件并自动复检一次。仍然不可用时，请查看具体提示。修复环境后在原任务点「继续」可以复测原场景，发送补充意见会交由 Worker 重新评估。
