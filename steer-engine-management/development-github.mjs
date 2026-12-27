@@ -12,9 +12,10 @@ import {windowsPath} from './windows-worker.mjs';
 import {writeFileSync} from 'node:fs';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {existsSync, readFileSync, mkdirSync, mkdtempSync, realpathSync, lstatSync} from 'node:fs';
-import {join} from 'node:path';
-import {createHash} from 'node:crypto';
+import {existsSync, readFileSync, mkdirSync, mkdtempSync, realpathSync, lstatSync, unlinkSync} from 'node:fs';
+import {dirname,join} from 'node:path';
+import {createHash,randomUUID} from 'node:crypto';
+import {fileURLToPath} from 'node:url';
 
 const exec = promisify(execFile);
 const windows = process.platform==='win32';
@@ -352,6 +353,14 @@ export async function checkout(scope) {
     if(checkDocs)scope.documentProofs.push(await documentProof(r,tips.get(baseRef),pair));
     scope.repos.push(r);
   }
+  // 只在新检出尚未交给执行器时共享存储。旧工作区、远端和交付凭据均不改动。
+  if(process.platform==='darwin'&&scope.draftWorker&&policy?.cleanupVersion===1&&
+      !input.kickoff&&!input.deliveryOnly&&!input.migration&&scope.baseDir&&
+      dirname(root)===join(scope.baseDir,'.steer-tasks',scope.task)){
+    const eligible=scope.repos.filter(r=>!r.tree);
+    const changed=await shareCheckout(root,eligible.map(r=>r.prefix));
+    for(const r of eligible)if(changed.has(r.prefix))await git(r,'update-index','--refresh');
+  }
   // 先校验整组，再持久化基线。空租约确保并发创建不会覆盖现有分支。
   if(input.scopeReceiptEvent!==undefined&&scope.repos.some(r=>!r.remote))
     throw new DeliveryError('原任务分支已不存在，岗位复核不能重建分支');
@@ -375,6 +384,29 @@ export async function checkout(scope) {
       await verify(r);
     }
   }
+}
+
+export async function shareCheckout(root,prefixes,run=exec){
+  if(!prefixes.length)return new Set();
+  const script=fileURLToPath(new URL('./rd-share-checkout.py',import.meta.url));
+  const before=lstatSync(root,{bigint:true}),name='.steer-clone-'+randomUUID();
+  const args=['-I','-B',script,root,String(before.ino),name,...prefixes];
+  let output;
+  try{
+    output=await run('/usr/bin/python3',args,{timeout:15000,maxBuffer:16384});
+  }catch(error){
+    // 工具缺失时不刷新索引。中断时只处理已经输出过替换标记的仓库。
+    output=error;
+  }finally{
+    // 子进程被终止时可能没有机会清理。只检查本次生成的唯一临时文件名。
+    const spare=join(root,name);
+    if(existsSync(spare)){
+      const current=lstatSync(root,{bigint:true}),file=lstatSync(spare);
+      if(current.dev===before.dev&&current.ino===before.ino&&realpathSync(root)===root&&
+          file.isFile()&&file.nlink===1&&file.uid===process.getuid())unlinkSync(spare);
+    }
+  }
+  return new Set((output.stdout||'').split('\n').filter(line=>prefixes.includes(line)));
 }
 
 // 只向执行器交付已核实的提交号和汇总。历史正文、私有路径、URL 和 Git 元数据均留在沙箱外。
