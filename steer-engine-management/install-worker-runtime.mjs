@@ -130,6 +130,10 @@ if (settings.worker) {
     runtime.executionMode = mode;
     if (mode === 'minimax') runtime.minimaxOnly = true;
   } else {
+    const access = process.env.STEER_FORMAL_LEAD_ACCESS;
+    if (access !== undefined && !['0','1'].includes(access))
+      throw Error('STEER_FORMAL_LEAD_ACCESS 只能是 1 或 0');
+    runtime.formalLeadAccess = mode === 'codex' && (access === undefined ? previous.formalLeadAccess === true : access === '1');
     let windowsCli;
     if (process.platform==='win32') {
       windowsCli=await import(pathToFileURL(join(app,'host/command.ts')).href);

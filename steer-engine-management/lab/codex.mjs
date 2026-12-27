@@ -10,12 +10,12 @@ function input(text){
   return [{type:'text',text}];
 }
 
-function verifyThread(reply,cwd,readOnly,threadId,model){
+function verifyThread(reply,cwd,readOnly,threadId,model,leadAccess){
   const {thread,sandbox,activePermissionProfile:profile,runtimeWorkspaceRoots:roots}=reply;
   const local=list=>Array.isArray(list) && list.every(path=>path===cwd);
   if(!idOk(thread?.id) || thread.ephemeral!==false || (threadId && thread.id!==threadId) ||
       reply.cwd!==cwd || thread.cwd!==cwd || (model && reply.model!==model) ||
-      profile?.id!=='steer-lab' || reply.approvalPolicy!=='never' || sandbox?.networkAccess!==false ||
+      profile?.id!=='steer-lab' || reply.approvalPolicy!=='never' || sandbox?.networkAccess!==leadAccess ||
       sandbox.type!==(readOnly?'readOnly':'workspaceWrite') ||
       (!readOnly && (!local(sandbox.writableRoots) || !sandbox.excludeSlashTmp || !sandbox.excludeTmpdirEnvVar)) ||
       !local(roots) || reply.instructionSources?.length!==0 ||
@@ -154,7 +154,7 @@ async function receive(rpc,threadId,turnId,onDelta,ready,steered){
   }
 }
 
-export async function runTurn({cwd,threadId,prompt,readOnly=true,signal,onDelta,onThread,onControl,outputSchema,images=[],env=process.env}){
+export async function runTurn({cwd,threadId,prompt,readOnly=true,leadAccess=false,signal,onDelta,onThread,onControl,outputSchema,images=[],env=process.env}){
   const message=input(prompt);
   // 只接受 Worker 读回并核对过的本地 PNG 字节，模型不能指定 URL 或主机路径。
   if(!Array.isArray(images)||images.length>16)throw Error('画面对照数量异常');
@@ -167,7 +167,7 @@ export async function runTurn({cwd,threadId,prompt,readOnly=true,signal,onDelta,
   if(threadId!=null && !idOk(threadId)) throw Error('Codex 会话编号无效');
   if(typeof readOnly!=='boolean') throw Error('必须明确本轮读写范围');
   if(signal?.aborted) throw cancelled();
-  const server=localServer(cwd,env,readOnly);
+  const server=localServer(cwd,env,readOnly,leadAccess);
   const rpc=connection(server.child,signal);
   let turnId,active=false;
   const steered={remaining:0};
@@ -180,7 +180,7 @@ export async function runTurn({cwd,threadId,prompt,readOnly=true,signal,onDelta,
     const reply=threadId
       ?await rpc.call('thread/resume',{...options,threadId,excludeTurns:true})
       :await rpc.call('thread/start',{...options,ephemeral:false,dynamicTools:[],selectedCapabilityRoots:[]});
-    threadId=verifyThread(reply,server.cwd,readOnly,threadId,server.model);
+    threadId=verifyThread(reply,server.cwd,readOnly,threadId,server.model,leadAccess);
     await onThread?.(threadId);
     const {turn}=await rpc.call('turn/start',{threadId,input:message,...(outputSchema?{outputSchema}:{})});
     if(!idOk(turn?.id)) throw Error('Codex 没有返回本轮编号');

@@ -4,11 +4,12 @@ param(
     [switch]$Check,
     [string]$Engine,
     [string]$Name,
-    [ValidateSet('mxc','elevated')][string]$Sandbox
+    [ValidateSet('mxc','elevated')][string]$Sandbox,
+    [ValidateSet('On','Off')][string]$FormalLeadAccess
 )
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'Use Windows PowerShell on the target Windows PC.' }
-$revision = '55a69bdb5345a6f2bd797aca7adefab395e00a01'
+$revision = '86c309c8ec3d551d642080d8cd8015888e11a6b4'
 $repository = 'https://github.com/togally/steer-autoloop-plugins.git'
 $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
@@ -33,6 +34,7 @@ try {
     $parameters = @((Join-Path $target 'scripts\windows-worker.mjs'), $verb)
     if ($Engine) { $parameters += "--engine=$Engine" }
     if ($Name) { $parameters += "--name=$Name" }
+    if ($FormalLeadAccess) { $parameters += "--formal-lead-access=$($FormalLeadAccess.ToLowerInvariant())" }
     & $node @parameters
     if ($LASTEXITCODE -ne 0) { throw 'Steer Windows Worker did not complete. Check the diagnostics above.' }
 } finally {
