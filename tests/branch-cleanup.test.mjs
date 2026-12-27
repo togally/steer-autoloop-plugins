@@ -2,14 +2,17 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
-import {mkdtempSync,mkdirSync,realpathSync,existsSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,realpathSync,existsSync,readFileSync,writeFileSync,rmSync,
+  statSync,lstatSync,symlinkSync,linkSync,chmodSync,readdirSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {confirmed} from '../steer-engine-management/branch-rounds.mjs';
+import {shareCheckout} from '../steer-engine-management/development-github.mjs';
 import {cleanupHandler} from '../steer-engine-management/branch-cleanup.mjs';
 import {isolate,prepareGithub,deliver} from '../steer-engine-management/development-work.mjs';
 
-async function fixture(t,readOnly=false){
+async function fixture(t,readOnly=false,asset){
   const root=realpathSync(mkdtempSync(join(tmpdir(),'cleanup-')));
   const path=process.env.PATH, real=execFileSync('which',['git'],{encoding:'utf8'}).trim();
   t.after(()=>{process.env.PATH=path;rmSync(root,{recursive:true,force:true});});
@@ -20,6 +23,7 @@ async function fixture(t,readOnly=false){
   const seed=mkdtempSync(join(root,'seed-'));
   git(seed,'init','-b','develop');
   writeFileSync(join(seed,'file.txt'),'base');
+  if(asset)writeFileSync(join(seed,'asset.png'),asset);
   git(seed,'add','.');git(seed,'commit','-m','base');
   const before=git(seed,'rev-parse','HEAD');
   mkdirSync(dirname(remote));
@@ -57,7 +61,13 @@ else process.exit(3);
   const job={rule:{},context:{events:[{id:'steer-121'}]},development:{task,step:0,attempt:1,
     config:{type:'rd.develop'},githubDelivery:true,repositories,
     branchPolicy:{skill:'@role/steer-branch-management',version:'1.0.0',cleanupVersion:1}}};
-  const scope=await prepareGithub({...isolate(base,job),home:root,draftWorker:readOnly},job);
+  const isolated=isolate(base,job);
+  const previous=join(isolated.cwd,'round-old123','workspace','code',repo,'asset.png');
+  if(asset){
+    mkdirSync(dirname(previous),{recursive:true,mode:0o700});
+    writeFileSync(previous,asset);
+  }
+  const scope=await prepareGithub({...isolated,home:root,draftWorker:readOnly},job);
   const file=readOnly?'review.txt':'code/'+repo+'/file.txt';
   writeFileSync(join(scope.cwd,file),'ready');
   const files=[{name:file,sha256:createHash('sha256').update('ready').digest('hex')}];
@@ -76,7 +86,7 @@ else process.exit(3);
   };
   const handler=cleanupHandler(root,{engineId:'1',workerKey:'worker'},()=>false);
   const tip=()=>git(remote,'for-each-ref','--format=%(objectname)','refs/heads/'+name);
-  return {root,name,repo,command,handler,status,scope,tip,git,remote,sha,before,proof};
+  return {root,name,repo,command,handler,status,scope,tip,git,remote,sha,before,proof,previous};
 }
 
 test('只读核对、授权删除、回执重放不能删除重建的分支，保留归档',async t=>{
@@ -143,4 +153,85 @@ test('无修改的真实检出经远程回读和 Worker 回执后释放 Git 副�
   assert.equal(readFileSync(join(repo.dir,'file.txt'),'utf8'),'base');
   assert.equal(readFileSync(join(scope.doc,scope.event,'review.txt'),'utf8'),'ready');
   assert.equal(git(remote,'rev-parse','develop'),sha);
+});
+
+test('Mac 新检出共享相同数据块，独立写入且不妨碍回执后回收 Git 副本',{skip:process.platform!=='darwin'},async t=>{
+  const asset=Buffer.alloc(128*1024,42);
+  const {scope,proof,previous,sha,tip}=await fixture(t,true,asset);
+  const repo=scope.repos[0],current=join(repo.dir,'asset.png');
+  assert.notEqual(statSync(current).ino,statSync(previous).ino);
+  assert.equal(statSync(current).nlink,1);
+  // 读取 APFS 的独占字节数与克隆标识，避免把两份内容相同的全量副本误当作共享。
+  const stats=JSON.parse(execFileSync('/usr/bin/python3',['-I','-B','-c',`
+import ctypes, json, os, struct, sys
+def info(path):
+    buf = ctypes.create_string_buffer(64)
+    fields = struct.pack('=HHIIIII', 5, 0, 0x80000000, 0, 0, 0, 0x1108)
+    assert ctypes.CDLL(None).getattrlist(os.fsencode(path), fields, buf, 64, 0x21) == 0
+    size, *flags, private, clone, refs = struct.unpack('=6IQQI', buf.raw[:44])
+    assert size == 44 and flags[-1] == 0x1108
+    return [private, str(clone), refs]
+print(json.dumps([info(p) for p in sys.argv[1:]]))
+`,previous,current]));
+  assert.equal(stats[1][0],0);
+  assert.equal(stats[0][1],stats[1][1]);
+  assert.ok(stats[1][2]>=2);
+  await confirmed(scope,{payload:{outcome:'done'},proof},{status:200,storedProof:proof.hash});
+  assert.equal(existsSync(repo.meta),false);
+  assert.equal(tip(),sha);
+  assert.deepEqual(readFileSync(current),asset);
+  writeFileSync(current,'independent edit');
+  assert.deepEqual(readFileSync(previous),asset);
+});
+
+test('检出共享跳过不同内容、权限、软硬链接及身份不匹配的目录',{skip:process.platform!=='darwin'},t=>{
+  const base=realpathSync(mkdtempSync(join(tmpdir(),'share-')));
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  const task=join(base,'.steer-tasks',randomUUID()),prefix='docs/org/app';
+  const round=join(task,'round-new123'),current=join(round,'workspace',prefix);
+  const old=join(task,'round-old123','workspace',prefix);
+  const script=fileURLToPath(new URL('../steer-engine-management/rd-share-checkout.py',import.meta.url));
+  const run=ino=>execFileSync('/usr/bin/python3',['-I','-B',script,round,String(ino),'.steer-clone-'+randomUUID(),prefix],{encoding:'utf8'});
+  const bytes=Buffer.alloc(70000,12);
+  for(const dir of [current,old]){
+    mkdirSync(dir,{recursive:true,mode:0o700});
+    for(const name of ['a','b','c','d','e','f','.env','valid'])writeFileSync(join(dir,name),bytes);
+  }
+  const valid=join(current,'valid'),before=lstatSync(valid,{bigint:true});
+  assert.equal(run('0'),'');
+  assert.equal(lstatSync(valid,{bigint:true}).ino,before.ino);
+  writeFileSync(join(old,'a'),Buffer.alloc(bytes.length,13));
+  chmodSync(join(old,'b'),0o755);
+  linkSync(join(current,'c'),join(base,'mine'));
+  linkSync(join(old,'d'),join(base,'theirs'));
+  for(const [dir,name] of [[current,'e'],[old,'f']]){
+    rmSync(join(dir,name));
+    symlinkSync(valid,join(dir,name));
+  }
+  mkdirSync(join(current,'nested'));
+  symlinkSync(current,join(old,'nested'));
+  writeFileSync(join(current,'nested','valid'),bytes);
+  const untouched=['a','b','c','d','e','f','.env','nested/valid'];
+  const ids=()=>untouched.map(name=>lstatSync(join(current,name)).ino);
+  const expected=ids();
+  assert.equal(run(statSync(round).ino).trim(),prefix);
+  assert.deepEqual(ids(),expected);
+  assert.equal(lstatSync(valid,{bigint:true}).mtimeNs,before.mtimeNs);
+  assert.deepEqual(readFileSync(join(current,'a')),bytes);
+  assert.deepEqual(readdirSync(round),['workspace']);
+});
+
+test('共享工具缺失不刷新索引，中途退出仅清理自己的临时文件并刷新已处理的仓库',{skip:process.platform!=='darwin'},async t=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'share-exit-')));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const prefixes=['code/org/app','docs/org/docs'];
+  const keep='.steer-clone-'+randomUUID();
+  writeFileSync(join(root,keep),'unrelated');
+  assert.equal((await shareCheckout(root,prefixes,async()=>{throw Error('ENOENT');})).size,0);
+  const changed=await shareCheckout(root,prefixes,async(_,args)=>{
+    writeFileSync(join(root,args[5]),'temporary');
+    throw Object.assign(Error('timeout'),{stdout:prefixes[0]+'\nunknown\n'});
+  });
+  assert.deepEqual([...changed],[prefixes[0]]);
+  assert.deepEqual(readdirSync(root),[keep]);
 });

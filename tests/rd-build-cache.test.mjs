@@ -5,7 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {gzipSync} from 'node:zlib';
 import {tmpdir} from 'node:os';
 import {join,dirname} from 'node:path';
-import {existsSync,mkdirSync,mkdtempSync,realpathSync,rmSync,readFileSync,writeFileSync,symlinkSync,renameSync} from 'node:fs';
+import {chmodSync,existsSync,linkSync,mkdirSync,mkdtempSync,realpathSync,rmSync,readFileSync,writeFileSync,symlinkSync,renameSync} from 'node:fs';
 import {frontendKey,supplyFrontend} from '../steer-engine-management/rd-frontend.mjs';
 import {captureInputs,sealRound,confirmed,reclaimRounds} from '../steer-engine-management/branch-rounds.mjs';
 
@@ -14,7 +14,7 @@ const write=(path,value)=>{
   writeFileSync(path,value,{mode:0o600});
 };
 const hash=data=>createHash('sha256').update(data).digest('hex');
-async function setup(t,{swift=false,managed=true}={}){
+async function setup(t,{swift=false,managed=true,files={},existing=false}={}){
   const home=mkdtempSync(join(realpathSync(tmpdir()),'round-cache-'));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
   const task=randomUUID(),baseDir=join(home,'rd'),round=join(baseDir,'.steer-tasks',task,'round-cache1');
@@ -22,6 +22,7 @@ async function setup(t,{swift=false,managed=true}={}){
   const prefix='code/test/app',dir=join(cwd,prefix),cache=join(home,'steer-node','frontend');
   write(join(dir,'package.json'),'{}');
   write(join(dir,'package-lock.json'),'{}');
+  for(const [name,data] of Object.entries(files))write(join(dir,name),data);
   write(join(meta,'objects','original'),'snapshot');
   const repo={prefix,dir,meta,kind:'code',before:'a'.repeat(40)};
   const scope={home,task,cwd,baseDir,event:'123',draftWorker:managed,repos:[repo],name:'steer-result-1-1.json',
@@ -38,10 +39,12 @@ async function setup(t,{swift=false,managed=true}={}){
   write(base+'.tgz',tgz);
   write(base+'.sha256',hash(Buffer.concat([tgz,gz])));
   await supplyFrontend(scope,{rule:{prompt:''}});
+  if(existing)write(join(web,'package.json'),'{}');
   await captureInputs(scope);
   if(!swift&&managed){
     write(join(build,'node'),node);
     write(join(web,'package.json'),'{}');
+    for(const [name,data] of Object.entries(files))write(join(web,name),data);
     execFileSync('tar',['-xzf',base+'.tgz'],{cwd:web});
   }
   repo.after=repo.before;
@@ -58,18 +61,81 @@ test('回执确认后回收相同副本并重新封存，重放不碰后续文�
   await confirmed(scope,{payload:{outcome:'done'},proof},{status:200,storedProof:hash('other')});
   await confirmed(scope,{payload:{outcome:'failed'},proof},{status:200,storedProof:proof.hash});
   await confirmed(scope,{payload:{outcome:'done'},proof:{hash:hash('other')}});
-  assert.ok(existsSync(meta)&&existsSync(join(build,'node')));
+  assert.ok(existsSync(meta)&&existsSync(join(build,'node'))&&existsSync(join(web,'package.json')));
   await accept();
-  for(const path of [meta,join(build,'node'),join(web,'node_modules/a/a.js'),join(cwd,'.steer-node.gz'),
+  for(const path of [meta,join(build,'node'),join(web,'package.json'),join(web,'node_modules/a/a.js'),join(cwd,'.steer-node.gz'),
     join(cwd,'.steer-web-'+key+'.tgz')])assert.equal(existsSync(path),false,path);
   assert.ok(existsSync(base+'.tgz')&&existsSync(base+'.node.gz')&&existsSync(join(dir,'package.json')));
   const other=await setup(t);
   await other.seal();
   await other.accept();
   write(join(other.build,'node'),'runtime');
+  write(join(other.web,'package.json'),'{}');
   await other.accept();
-  assert.ok(existsSync(join(other.build,'node')));
+  assert.ok(existsSync(join(other.build,'node'))&&existsSync(join(other.web,'package.json')));
   assert.equal(await reclaimRounds(home,{task:scope.task,rounds:[[scope.event,proof.hash]]},()=>true),'CLEANED');
+});
+
+test('落盘确认只回收本项目检出时登记、现有原件与副本均未变化的前端文件',async t=>{
+  const keep={'src/changed.vue':'old','src/missing.ts':'old','src/edit.js':'old','src/both.css':'old',
+    'src/secrets.js':'value','src/client.ts':'const password = "example"','src/raw.js':'bad\0data','src/mode.js':'same',
+    'src/evidence.js':'proof','src/page.test.ts':'test','dist/index.js':'compiled','.steer-before.html':'capture'};
+  const ok={'src/pages/main.vue':'<template/>','src/app.ts':'export {}','src/style.css':'body{}','package-lock.json':'{}'};
+  const {cwd,web,dir,seal,accept}=await setup(t,{files:{...keep,...ok}});
+  write(join(dir,'src/changed.vue'),'edited');
+  rmSync(join(dir,'src/missing.ts'));
+  write(join(web,'src/edit.js'),'edited');
+  chmodSync(join(web,'src/mode.js'),0o700);
+  for(const root of [web,dir]){
+    write(join(root,'src/both.css'),'both changed');
+    write(join(root,'src/new.ts'),'created in round');
+  }
+  write(join(cwd,'code/test/other/src/app.ts'),'export {}');
+  await seal();
+  await accept();
+  for(const [name,data] of Object.entries(ok)){
+    assert.equal(existsSync(join(web,name)),false,name);
+    assert.equal(readFileSync(join(dir,name),'utf8'),data,name);
+  }
+  for(const name of [...Object.keys(keep),'src/new.ts'])assert.ok(existsSync(join(web,name)),name);
+  assert.equal(readFileSync(join(cwd,'code/test/other/src/app.ts'),'utf8'),'export {}');
+});
+
+test('已有目录不登记，预置依赖对应的代码库发生变化时停止回收',async t=>{
+  const existing=await setup(t,{existing:true});
+  assert.equal(existing.scope.cleanTemporary,undefined);
+  assert.ok(existsSync(join(existing.web,'package.json')));
+  const {scope,cwd,web,seal,accept}=await setup(t);
+  write(join(cwd,'code/test/other/package.json'),'{}');
+  scope.frontendCache.prefix='code/test/other';
+  await seal();
+  await accept();
+  assert.ok(existsSync(join(web,'package.json')));
+});
+
+test('副本和原件路径都不能穿过链接，换掉整个目录后也不清理',async t=>{
+  const files={'src/js/a.js':'a','src/view/b.js':'b','src/c.js':'c','src/d.ts':'d'};
+  const {home,web,dir,seal,accept}=await setup(t,{files});
+  for(const [root,folder] of [[web,'js'],[dir,'view']]){
+    const path=join(root,'src',folder),external=join(home,folder);
+    renameSync(path,external);
+    symlinkSync(external,path);
+  }
+  linkSync(join(web,'src/c.js'),join(home,'hardlink'));
+  rmSync(join(web,'src/d.ts'));
+  symlinkSync(join(dir,'src/d.ts'),join(web,'src/d.ts'));
+  await seal();
+  await assert.rejects(accept); // 封存拒绝带链接的轮次。
+  for(const root of [web,dir])for(const name of Object.keys(files))
+    assert.equal(readFileSync(join(root,name),'utf8'),files[name],name);
+  for(const key of ['dir','web']){
+    const other=await setup(t);
+    renameSync(other[key],join(other.home,'old'));
+    write(join(other[key],'package.json'),'{}');
+    await other.seal();
+    await other.accept();
+    for(const root of [other.dir,other.web])assert.equal(readFileSync(join(root,'package.json'),'utf8'),'{}');
+  }
 });
 
 test('只回收相同副本，保留新 Git 对象、依赖变更、代码、证据与目录链接',async t=>{
@@ -158,10 +224,11 @@ test('引擎仅在落盘和回读一致时确认，原生 200 与不一致的重
 });
 
 test('旧引擎只核对已存在的重复依赖并照常封存，保留 Git 副本',async t=>{
-  const {scope,meta,build,home,seal,proof}=await setup(t);
+  const {scope,meta,build,web,home,seal,proof}=await setup(t,{files:{'src/app.js':'x'}});
   await seal();
   await confirmed(scope,{payload:{outcome:'done'},proof},{status:200});
   assert.ok(existsSync(meta));
   assert.equal(existsSync(join(build,'node')),false);
+  assert.ok(existsSync(join(web,'package.json'))&&existsSync(join(web,'src/app.js')));
   assert.equal(await reclaimRounds(home,{task:scope.task,rounds:[[scope.event,proof.hash]]},()=>true),'CLEANED');
 });
