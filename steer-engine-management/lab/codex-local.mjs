@@ -69,21 +69,60 @@ function sandboxEnvironment(runtime,home,codexHome,env){
     '/opt/homebrew/bin','/usr/bin','/bin','/usr/sbin','/sbin'].join(':')};
 }
 
-function shellPolicy(cwd,childEnv){
-  // 只向工具提供受控的系统命令和 Node 路径，避免继承登录环境或引入任务目录。
+// Git for Windows 在 MXC 下解析深层工作目录时需要遍历父目录。盘符只指向本单工作区。
+function taskDrive(cwd,env){
+  const subst=join(env.SystemRoot,'System32','subst.exe');
+  const run=(...args)=>spawnSync(subst,args,{cwd:env.SystemRoot,windowsHide:true,stdio:'ignore',timeout:5000}).status===0;
+  const target=statSync(cwd,{bigint:true});
+  for(const letter of 'ZYXWVUTSRQPONMLKJIHG'){
+    const drive=letter+':';
+    if(existsSync(drive+'\\')||!run(drive,cwd))continue;
+    function release(){
+      process.off('exit',release);
+      try{
+        const current=statSync(drive+'\\',{bigint:true,throwIfNoEntry:false});
+        if(current?.ino!==target.ino||current.dev!==target.dev||run(drive,'/D'))return;
+      }catch{}
+      console.warn('未能解除本轮任务盘符 '+drive);
+    }
+    process.once('exit',release);
+    return {root:drive+'\\',release};
+  }
+  throw Error('无法为主岗分配独立工作盘符，请核对空闲盘符');
+}
+
+function shellPolicy(cwd,childEnv,leadAccess=false,drive){
+  // 工具只使用受控程序目录，不继承登录环境或搜索任务目录。
   const bins=windows?[dirname(process.execPath),join(childEnv.SystemRoot,'System32'),
     childEnv.SystemRoot,join(childEnv.SystemRoot,'System32','WindowsPowerShell','v1.0')]:
     [dirname(process.execPath),'/usr/bin','/bin'];
+  if(windows&&leadAccess)bins.push(join(process.env.ProgramFiles||'C:\\Program Files','Git','cmd'));
   const path=bins.filter(bin=>isAbsolute(bin)&&!bin.includes(delimiter)&&!below(cwd,bin)).join(delimiter);
   // macOS 最小只读沙箱无法读取 Node 默认配置。沿用前端离线自测设置，仅限断网工具子进程。
   const offline=process.platform==='darwin'?',OPENSSL_CONF="/dev/null"':'';
   // App Server 的环境与其命令子进程是两层。MXC 在启动命令之前检查 SYSTEMROOT。
-  const required=windows?',SYSTEMROOT='+JSON.stringify(childEnv.SystemRoot):offline;
-  return ['shell_environment_policy.inherit="none"',`shell_environment_policy.set={PATH=${JSON.stringify(path)}${required}}`];
+  const policy={PATH:path};
+  if(leadAccess){
+    policy.GIT_TERMINAL_PROMPT='0';
+    policy.GIT_CONFIG_NOSYSTEM='1';
+    if(windows){
+      const work=drive?.root||cwd;
+      Object.assign(policy,{
+        GCM_INTERACTIVE:'never',GIT_CONFIG_GLOBAL:'NUL',GIT_CONFIG_COUNT:'2',
+        GIT_CONFIG_KEY_0:'http.sslBackend',GIT_CONFIG_VALUE_0:'schannel',
+        GIT_CONFIG_KEY_1:'core.longpaths',GIT_CONFIG_VALUE_1:'true',
+        PATHEXT:'.COM;.EXE;.BAT;.CMD',COMSPEC:childEnv.ComSpec,WINDIR:childEnv.SystemRoot,
+        STEER_TASK_ROOT:work,HOME:work,TEMP:work,TMP:work
+      });
+    }
+  }
+  if(windows)policy.SYSTEMROOT=childEnv.SystemRoot;
+  const values=Object.entries(policy).map(([key,value])=>key+'='+JSON.stringify(value)).join(',');
+  return ['shell_environment_policy.inherit="none"',`shell_environment_policy.set={${values}${offline}}`];
 }
-function permission(cwd,readOnly){
+function permission(cwd,readOnly,leadAccess=false){
   return 'permissions.steer-lab={filesystem={":minimal"="read",'+JSON.stringify(cwd)+
-    '="'+(readOnly?'read':'write')+'"},network={enabled=false}}';
+    '="'+(readOnly?'read':'write')+'"},network={enabled='+leadAccess+'}}';
 }
 
 // 安装前用正式会话相同的工具环境、目录权限和用户验证。完全离线，不加载身份，不碰已有任务。
@@ -116,14 +155,14 @@ export function probeWindowsReview(runtime,parent){
   }finally{rmSync(root,{recursive:true,force:true,maxRetries:3});}
 }
 
-function command(cwd,readOnly,sandbox,skipSkills,childEnv){
-  // 委派由 Worker 按角色和读写范围创建会话。内置派生会继承主线程的只读权限。
+function command(cwd,readOnly,sandbox,skipSkills,childEnv,leadAccess,drive){
+  // 委派由 Worker 独立创建会话，子岗不能继承主岗的权限。
   const conf=['agents.max_depth=0','model_provider="steer-lab"',
     'model_providers.steer-lab={name="OpenAI",wire_api="responses",requires_openai_auth=true,supports_websockets=false}',
     'cli_auth_credentials_store="ephemeral"','history.persistence="none"','approval_policy="never"',
-    'default_permissions="steer-lab"',permission(cwd,readOnly),
+    'default_permissions="steer-lab"',permission(cwd,readOnly,leadAccess),
     'project_doc_max_bytes=0','web_search="disabled"','mcp_servers={}','allow_login_shell=false',
-    ...shellPolicy(cwd,childEnv)];
+    ...shellPolicy(cwd,childEnv,leadAccess,drive)];
   const projects=[];
   for(let dir=cwd;;dir=dirname(dir)){
     projects.push(JSON.stringify(dir)+'={trust_level="untrusted"}');
@@ -134,7 +173,8 @@ function command(cwd,readOnly,sandbox,skipSkills,childEnv){
     ...(skipSkills?['--enable','skip_host_skill_discovery']:[]),...disabled.flatMap(d=>['--disable',d])];
 }
 
-export function localServer(cwd,env,readOnly){
+export function localServer(cwd,env,readOnly,leadAccess=false){
+  if(typeof leadAccess!=='boolean'||leadAccess&&readOnly!==false)throw Error('主岗权限配置无效');
   if(!cwd || !isAbsolute(cwd) || !statSync(cwd,{throwIfNoEntry:false})?.isDirectory()) throw Error('任务目录不存在或不是绝对路径');
   cwd=realpathSync.native(cwd);
   const runtime=localRuntime(env),authFile=join(runtime.loginHome,'auth.json');
@@ -153,10 +193,15 @@ export function localServer(cwd,env,readOnly){
   const sandbox=windows?windowsSandboxArgs(runtime):[];
   const flags=spawnSync(bin,[...prefix,'features','list'],{...options,stdio:['ignore','pipe','ignore'],encoding:'utf8',timeout:2500});
   const skipSkills=flags.status===0 && /^skip_host_skill_discovery\s/m.test(flags.stdout);
-  const args=command(cwd,readOnly,sandbox,skipSkills,childEnv);
   const model=env.STEER_LAB_MODEL||undefined;
   if(model && !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,159}$/.test(model)) throw Error('模型名称无效');
-  const child=spawn(bin,[...prefix,...args],{...options,detached:!windows,stdio:['pipe','pipe','ignore']});
+  const drive=windows&&leadAccess&&runtime.windowsSandbox!=='elevated'?taskDrive(cwd,childEnv):null;
+  let child;
+  try{
+    const args=command(cwd,readOnly,sandbox,skipSkills,childEnv,leadAccess,drive);
+    child=spawn(bin,[...prefix,...args],{...options,detached:!windows,stdio:['pipe','pipe','ignore']});
+    if(drive)child.once('close',drive.release);
+  }catch(e){drive?.release();throw e;}
   function kill(){
     if(!child.pid || child.exitCode!==null || child.signalCode!==null) return;
     if(windows){

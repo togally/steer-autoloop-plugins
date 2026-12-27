@@ -28,8 +28,9 @@ function fixture(t){
     "assert.ok(tools&&args.includes('shell_environment_policy.inherit='+JSON.stringify('none')));",
     "const offline=process.platform==='darwin'?',OPENSSL_CONF='+JSON.stringify('/dev/null'):'';",
     "const required=process.platform==='win32'?',SYSTEMROOT='+JSON.stringify(process.env.SystemRoot):offline;",
-    "assert.ok(tools.endsWith(required+'}'));",
-    "const bins=JSON.parse(tools.slice(tools.indexOf('PATH=')+5,-1-required.length)).split(require('node:path').delimiter);",
+    "const onlineTools=tools.includes('GIT_TERMINAL_PROMPT=');",
+    "if(!onlineTools)assert.ok(tools.endsWith(required+'}'));",
+    "const bins=JSON.parse(tools.slice(tools.indexOf('PATH=')+5,onlineTools?tools.indexOf(',GIT_TERMINAL_PROMPT='):-1-required.length)).split(require('node:path').delimiter);",
     "assert.ok(bins.includes(require('node:path').dirname(process.execPath))&&!bins.includes(process.cwd())&&!bins.includes(''));",
     "if(process.platform!=='win32')assert.deepEqual(bins.slice(-2),['/usr/bin','/bin']);",
     "const send=m=>console.log(JSON.stringify(m));",
@@ -54,13 +55,15 @@ function fixture(t){
     "  assert.equal(p.permissions,'steer-lab');assert.equal(p.approvalPolicy,'never');assert.equal(p.model,'test');",
     "  assert.ok(uid);assert.deepEqual(p.runtimeWorkspaceRoots,[p.cwd]);",
     "  const profile=args.find(arg=>arg.startsWith('permissions.steer-lab='));",
-    "  assert.ok(profile.includes(JSON.stringify(p.cwd))&&profile.includes('network={enabled=false}'));",
+    "  const online=profile.includes('network={enabled=true}');",
+    "  assert.ok(profile.includes(JSON.stringify(p.cwd))&&(online||profile.includes('network={enabled=false}')));",
+    "  if(online)assert.ok(profile.includes('\\\"write\\\"')&&tools.includes('GIT_TERMINAL_PROMPT='));",
     "  if(method==='thread/resume'){",
     "   if(!fs.existsSync(path))return send({id,error:{message:'fake-secret'}});",
     "   task=JSON.parse(fs.readFileSync(path));assert.equal(task.id,p.threadId);threadId=task.id;",
     "  }else{assert.equal(p.ephemeral,false);task={id:threadId};}",
     "  const sandbox={type:profile.includes('\"write\"')?'workspaceWrite':'readOnly',writableRoots:[],",
-    "   networkAccess:uid==='unsafe',excludeSlashTmp:true,excludeTmpdirEnvVar:true};",
+    "   networkAccess:uid==='unsafe'?!online:online,excludeSlashTmp:true,excludeTmpdirEnvVar:true};",
     "  if(uid==='extra')sandbox.writableRoots=['/outside'];",
     "  if(uid==='wrong')threadId='wrong';",
     "  done({thread:{id:threadId,cwd:p.cwd,ephemeral:false},cwd:p.cwd,approvalPolicy:'never',model:p.model,",
@@ -123,6 +126,19 @@ test('不同目录或账号不能恢复别人的线程，参数、授权与服�
   await assert.rejects(run('test'),/隔离/);
   login('extra');
   await assert.rejects(run('test',{readOnly:false}),/隔离/);
+});
+
+test('主岗在原只读会话续办时获得本单写入和网络，缺权或超范围的回执均拒绝',async t=>{
+  const {run,login}=fixture(t);
+  const {threadId}=await run('立项');
+  const lead={readOnly:false,leadAccess:true};
+  const result=await run('执行',{threadId,...lead});
+  assert.equal(result.text,'立项/执行');
+  await assert.rejects(run('只读',{leadAccess:true}),/权限/);
+  login('unsafe');
+  await assert.rejects(run('断网',lead),/隔离/);
+  login('extra');
+  await assert.rejects(run('越界',lead),/隔离/);
 });
 
 test('停止正在执行的任务时通知原 turn 中断，结束后禁用补充意见',async t=>{

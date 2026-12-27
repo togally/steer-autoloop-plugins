@@ -194,7 +194,9 @@ if [[ "$role" != engine ]]; then
   if [[ -f "$previous_runtime" ]] && node -e '
     const runtime=require(process.argv[1]);
     const installed=runtime.executionMode ?? (runtime.minimaxOnly === true ? "minimax" : "codex");
-    process.exit(installed === process.argv[2] ? 0 : 1)' "$previous_runtime" "${STEER_WORKER_RUNTIME:-codex}"; then
+    const access=process.env.STEER_FORMAL_LEAD_ACCESS;
+    const sameAccess=installed !== "codex" || access === undefined || access === (runtime.formalLeadAccess === true ? "1" : "0");
+    process.exit(installed === process.argv[2] && sameAccess ? 0 : 1)' "$previous_runtime" "${STEER_WORKER_RUNTIME:-codex}"; then
     runtime_matches=true
   fi
 fi

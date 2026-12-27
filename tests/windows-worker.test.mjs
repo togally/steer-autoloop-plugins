@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 import {probeWindowsReview} from '../steer-engine-management/lab/codex-local.mjs';
-import {activate,idle} from '../scripts/windows-worker.mjs';
+import {activate,idle,leadAccessSetting} from '../scripts/windows-worker.mjs';
 import {codexCommand,windowsEnvironment,windowsPath,windowsSandboxArgs,portablePath} from '../steer-engine-management/windows-worker.mjs';
 import {workerRoot,ruleDirectory} from '../steer-engine-management/worker-runtime.mjs';
 import {workerDirectoryExecutor} from '../steer-engine-management/directory-operations.mjs';
@@ -64,6 +64,23 @@ test('有未完成任务时禁止升级或停止，在线确认必须来自本�
   assert.equal(await waitForWorker(home,mqtt,0,now+1),false);
   assert.equal(await waitForWorker(home,{...mqtt,engineId:'engine-b'},0,now),false);
   assert.equal(await waitForWorker(home,mqtt,0,now),true);
+});
+
+test('Windows 正式主岗按节点授权。新装默认关闭，升级沿用，明确选择可以开启和撤销',()=>{
+  assert.equal(leadAccessSetting({},undefined),'0');
+  assert.equal(leadAccessSetting({formalLeadAccess:'true'},undefined),'0');
+  assert.equal(leadAccessSetting({formalLeadAccess:true},undefined),'1');
+  assert.equal(leadAccessSetting({},'on'),'1');
+  assert.equal(leadAccessSetting({formalLeadAccess:true},'off'),'0');
+  assert.throws(()=>leadAccessSetting({},'maybe'),/主岗/);
+});
+
+test('正式安装包缺失原有的项目绑定能力时，停止切换并保留运行中的节点',async t=>{
+  const home=temp(t),stage=join(home,'stage');
+  const original=file(home,'plugins/steer-engine-management/lab/existing.mjs','original');
+  file(stage,'plugins/steer-engine-management/lab/lead.mjs','candidate');
+  await assert.rejects(activate(home,stage,{running:true,stop:()=>assert.fail(),start:()=>assert.fail()}),/已有仓库/);
+  assert.equal(readFileSync(original,'utf8'),'original');
 });
 
 for(const fail of ['启动','文件不全',null]) test('升级保留身份和任务数据，'+(fail?fail+'失败时还原':'成功后使用新版本'),async t=>{

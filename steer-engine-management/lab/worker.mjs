@@ -53,9 +53,9 @@ function view(t,partial){
 export class PrimaryWorker {
   tasks=new Map();
   active=new Map();
-  constructor({home,invoke,readCatalog,notify,production=false,mode='codex',prepareProject,verifyProject}){
+  constructor({home,invoke,readCatalog,notify,production=false,leadAccess=false,mode='codex',prepareProject,verifyProject}){
     this.home=home;this.root=dir(join(home,'tasks'));
-    Object.assign(this,{invoke,readCatalog,notify,production,mode,prepareProject,verifyProject});
+    Object.assign(this,{invoke,readCatalog,notify,production,leadAccess,mode,prepareProject,verifyProject});
   }
   async init(){
     this.catalog=await this.readCatalog();
@@ -118,7 +118,9 @@ export class PrimaryWorker {
         t.phase='核对项目配置与本机能力';this.save(t);
         if(!this.prepareProject||!this.verifyProject)throw Error('待接入演练，缺少项目准备或验收工具');
         const planning=async options=>{
-          if(!options.readOnly)throw Error('立项只允许只读规划');
+          const allowed=this.production&&this.leadAccess===true&&!options.independent;
+          if(options.leadAccess===true?(!allowed||options.readOnly):!options.readOnly)
+            throw Error('立项权限与本机配置不符');
           const input=t.inputSeq;
           try{return await invoke(options);}
           catch(e){
@@ -129,7 +131,7 @@ export class PrimaryWorker {
             return invoke(options.independent?options:{...options,threadId:t.threads.lead});
           }
         };
-        const project=await this.prepareProject({task:t,cwd,signal,invoke:planning,
+        const project=await this.prepareProject({task:t,cwd,signal,invoke:planning,leadAccess:this.leadAccess,
           save:()=>this.save(t),stream:v=>{run.partial=v;this.notify();}});
         signal.throwIfAborted();
         if(!project?.revision||!project?.mode||!Array.isArray(project.repositories)||!project.repositories.length)
@@ -137,7 +139,7 @@ export class PrimaryWorker {
         t.project=project;
         this.save(t);
       }
-      await execute({task:t,home:this.home,cwd,invoke,verifyProject:this.verifyProject,save:()=>this.save(t),
+      await execute({task:t,home:this.home,cwd,invoke,leadAccess:this.leadAccess,verifyProject:this.verifyProject,save:()=>this.save(t),
         stream:v=>{run.partial=v;this.notify();},signal,control:c=>{run.control=c;}});
     })
       .catch(e=>{

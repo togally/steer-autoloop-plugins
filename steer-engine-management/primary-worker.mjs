@@ -50,7 +50,7 @@ async function openWorker({home,connection,partition}){
     '按本单目标和适用手册规划可独立运行和核验的项目，遵守用户指定的技术约束。仅交付本机仓库候选，禁止外发。不具备的能力明确说明，不能声称已经提交远程或上线。'});
   const env={...process.env,STEER_LAB_HOME:path,STEER_CODEX_BIN:runtime.codex,STEER_CODEX_SCRIPT:runtime.codexScript,
     STEER_CODEX_HOME:runtime.codexHome,STEER_WINDOWS_SANDBOX:runtime.windowsSandbox};
-  const worker=new PrimaryWorker({home:path,production:true,notify(){},
+  const worker=new PrimaryWorker({home:path,production:true,leadAccess:runtime.formalLeadAccess===true,notify(){},
     readCatalog:async()=>({source:'steer',revision:'',roles:[]}),
     ...projectHooks(path,{production:true}),invoke:options=>runTurn({...options,env})});
   await worker.init();

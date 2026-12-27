@@ -35,6 +35,9 @@ export async function idle(home) {
 
 // 所有 rename 在同一卷内进行。恢复失败时保留上个版本，不清理备份。
 export async function activate(home,stage,{stop,start,running}) {
+  const binding=join('plugins',plugin,'lab','existing.mjs');
+  if(existsSync(join(home,binding))&&!existsSync(join(stage,binding)))
+    throw Error('当前节点支持已有仓库绑定，待装版本缺少该能力。已保留原节点，请使用兼容版本。');
   const backup=mkdtempSync(join(home,'.backup-'));
   const prior=[],installed=[];
   let starting=false;
@@ -63,7 +66,14 @@ export async function activate(home,stage,{stop,start,running}) {
   rmSync(backup,{recursive:true,force:true});
 }
 
-async function prepare(stage,home,check) {
+// Windows 在全新暂存目录生成 runtime，旧设置只从原节点读取。
+export function leadAccessSetting(prior,choice){
+  if(choice===undefined)return prior.formalLeadAccess===true?'1':'0';
+  if(choice==='on'||choice==='off')return choice==='on'?'1':'0';
+  throw Error('正式主岗权限请选择 on 或 off');
+}
+
+async function prepare(stage,home,check,choice) {
   const app=join(stage,'app'), dest=join(stage,'plugins',plugin);
   const git=(...args)=>run('git.exe',['-c','core.autocrlf=false','-c','core.longpaths=true','-c','advice.detachedHead=false',...args]);
   git('init','--quiet',app);
@@ -85,6 +95,7 @@ async function prepare(stage,home,check) {
   if(!cli) throw Error('找不到 Codex CLI，请安装 @openai/codex 并执行 codex login');
   const env={...process.env,AGENT_AUTOLOOP_HOME:stage,STEER_AUTOLOOP_APP_HOME:app,
     STEER_WORKER_RUNTIME:'codex',STEER_CODEX_BIN:cli,
+    STEER_FORMAL_LEAD_ACCESS:leadAccessSetting(prior,choice),
     STEER_CODEX_HOME:process.env.STEER_CODEX_HOME || prior.codexHome || process.env.CODEX_HOME || join(homedir(),'.codex'),
     STEER_WINDOWS_SANDBOX:process.env.STEER_WINDOWS_SANDBOX || prior.windowsSandbox || 'mxc'};
   mkdirSync(join(stage,'steer-node'));
@@ -94,6 +105,8 @@ async function prepare(stage,home,check) {
   const file=join(stage,'steer-node','worker-runtime.json');
   const runtime=read(file);
   runtime.appHome=join(home,'app');
+  if(runtime.formalLeadAccess!==(env.STEER_FORMAL_LEAD_ACCESS==='1'))throw Error('正式主岗权限未按选择写入');
+  console.log(runtime.formalLeadAccess?'正式主岗可联网、使用 Git 并读写本单工作区':'正式主岗使用默认只读离线配置');
   writeFileSync(file,JSON.stringify(runtime,null,2)+'\n');
   await load(dest,'worker-mqtt-bridge.mjs');
   // 替换正在运行的节点之前，用候选包与当前 Windows 账号验证真实交互。
@@ -160,7 +173,7 @@ async function control(home,action,options) {
       return await (action==='stop'?stop():start());
     }
     stage=mkdtempSync(join(home,'.stage-'));
-    const dest=await prepare(stage,home,action==='check');
+    const dest=await prepare(stage,home,action==='check',options['formal-lead-access']);
     if(action==='check') {
       console.log('已核对依赖、上游接线及插件加载。未登录、未接入、未启动服务或验证 Codex 沙箱。');
       return;
@@ -182,13 +195,14 @@ async function control(home,action,options) {
 }
 
 async function main() {
-  const {positionals,values}=parseArgs({allowPositionals:true,options:{engine:{type:'string'},name:{type:'string'}}});
+  const {positionals,values}=parseArgs({allowPositionals:true,options:{engine:{type:'string'},name:{type:'string'},'formal-lead-access':{type:'string'}}});
   const action=positionals[0] || 'status';
   if (process.platform!=='win32' || Number(process.versions.node.split('.')[0])<24)
     throw Error('需要原生 Windows 和 Node.js 24 或更高版本');
   if (positionals.length>1 || !['setup','check','status','stop','start','restart'].includes(action))
     throw Error('请选择 setup、check、status、start、stop 或 restart');
   const check=action==='check';
+  if(values['formal-lead-access']!==undefined&&!check&&action!=='setup')throw Error('请通过安装入口调整正式主岗权限');
   if ((check || action==='setup') && import.meta.filename.endsWith('manage.mjs')) throw Error('请使用 install.ps1 重新安装或检查');
   const home=check?mkdtempSync(join(realpathSync.native(tmpdir()),'Steer 检查 ')):join(homedir(),'.steer-worker');
   try {
