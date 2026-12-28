@@ -9,7 +9,6 @@ import test from 'node:test';
 
 const cli=join(import.meta.dirname,'..','scripts','verify-existing.mjs');
 const options={skip:process.platform==='win32'&&'Mac 端命令'};
-const node=(name,code,...args)=>({name,program:process.execPath,args:['-e',code,...args]});
 const git=(cwd,...args)=>execFileSync('/usr/bin/git',['-c','user.name=Test','-c','user.email=local@test.invalid',
   '-c','core.hooksPath=/dev/null',...args],{cwd,encoding:'utf8',stdio:'pipe',
   env:{PATH:'/usr/bin:/bin',GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_ALLOW_PROTOCOL:''}}).trim();
@@ -20,6 +19,10 @@ function fixture(t){
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const local=join(root,'local'),file=join(local,'RUN.json'),proof=join(local,'proof.json');
   mkdirSync(local,{mode:0o700});
+  // CI 的共享 Node 安装可能允许组写入。只信任测试目录内独立的 0700 检查入口。
+  const program=join(local,'run-check');
+  writeFileSync(program,'#!/bin/sh\nexec node "$@"\n',{mode:0o700});
+  const node=(name,code,...args)=>({name,program,args:['-e',code,...args]});
   function repo(name){
     const directory=join(root,name),repository='test/'+name;
     mkdirSync(directory);
@@ -49,7 +52,7 @@ function fixture(t){
     assert.equal(existsSync(proof),false);
     return result;
   }
-  return {cfg,file,proof,local,save,run,reject,app:cfg.repositories[0],web:cfg.repositories[1]};
+  return {cfg,file,proof,local,save,run,reject,node,app:cfg.repositories[0],web:cfg.repositories[1]};
 }
 
 test('按两仓精确版本运行独立程序，环境最小化，日志与摘要一一对应',options,t=>{
@@ -57,7 +60,7 @@ test('按两仓精确版本运行独立程序，环境最小化，日志与摘�
   const script=join(f.local,'本机验证');
   writeFileSync(script,'#!/usr/bin/env node\nconsole.log("local-script")\n',{mode:0o700});
   f.app.checks.push({name:'本机检查',program:script,args:[]});
-  f.web.checks=[{...node('check web',`
+  f.web.checks=[{...f.node('check web',`
     const fs=require("node:fs");
     if(process.env.GH_TOKEN||process.env.SSH_AUTH_SOCK||process.env.AWS_SECRET_ACCESS_KEY)process.exit(2);
     if(process.env.AXIS_FRONT!==process.cwd()||process.argv[1]!=="$(echo test)")process.exit(3);
@@ -115,18 +118,18 @@ test('准备时整组拒绝错误来源、父提交、HEAD 和不干净目录，
 test('拒绝前一个程序对其他仓的修改，即使文件被标为 assume-unchanged',options,t=>{
   const f=fixture(t);
   git(f.web.directory,'update-index','--assume-unchanged','源码.txt');
-  f.app.checks=[node('交叉变更','require("node:fs").writeFileSync(process.argv[1],"modified!")',join(f.web.directory,'源码.txt'))];
+  f.app.checks=[f.node('交叉变更','require("node:fs").writeFileSync(process.argv[1],"modified!")',join(f.web.directory,'源码.txt'))];
   f.reject(/test\/front 跟踪文件内容已变化/);
   assert.equal(readdirSync(f.local).filter(x=>x.endsWith('.log')).length,1);
 });
 
 test('在检查期间切换 HEAD、命令失败或写入伪造回执均不得通过，日志原文不外传',options,t=>{
   const f=fixture(t);
-  f.app.checks=[node('失败','require("node:fs").writeFileSync(process.argv[1],"pass");console.log("raw-output");process.exit(12)',f.proof)];
+  f.app.checks=[f.node('失败','require("node:fs").writeFileSync(process.argv[1],"pass");console.log("raw-output");process.exit(12)',f.proof)];
   const result=f.reject(/执行失败 12/);
   assert.doesNotMatch(result.stdout+result.stderr,/raw-output/);
   f.web.checks=[{name:'切换版本',program:'/usr/bin/git',args:['checkout','--detach',f.web.base]}];
-  f.app.checks=[node('首项','')];
+  f.app.checks=[f.node('首项','')];
   f.reject(/HEAD/);
 });
 
@@ -139,6 +142,9 @@ test('拒绝来自仓库、链接、宽松权限或隐含命令的清单，验�
     f.reject(/程序|参数|环境/);
   }
   f.app.checks=[check];
+  chmodSync(check.program,0o720);
+  f.reject(/检查程序必须由本人或系统维护/);
+  chmodSync(check.program,0o700);
   f.save();
   const injected=join(f.app.directory,'RUN.json');
   chmodSync(f.app.directory,0o700);
@@ -154,9 +160,9 @@ test('拒绝来自仓库、链接、宽松权限或隐含命令的清单，验�
 
 test('复核配置和汇总日志，检查程序不得替换前一项日志或修改任务绑定',options,t=>{
   const f=fixture(t);
-  f.web.checks=[node('修改配置','require("node:fs").appendFileSync(process.argv[1]," ")',f.file)];
+  f.web.checks=[f.node('修改配置','require("node:fs").appendFileSync(process.argv[1]," ")',f.file)];
   f.reject(/配置在执行期间发生变化/);
-  f.web.checks=[node('修改记录',`
+  f.web.checks=[f.node('修改记录',`
     const fs=require("node:fs"),p=require("node:path"),root=process.argv[1];
     for(const log of fs.readdirSync(root).filter(x=>x.startsWith("check-1-")))fs.appendFileSync(p.join(root,log),"!");
   `,f.local)];
