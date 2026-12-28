@@ -15,7 +15,7 @@ export function store(path,obj){
   writeFileSync(tmp,JSON.stringify(obj),{flag:'wx',mode:0o600,flush:true});
   renameSync(tmp,path);
 }
-function bytes(path,maximum){
+export function bytes(path,maximum){
   const before=lstatSync(path);
   if(!before.isFile()||before.size>maximum||before.nlink!==1||realpathSync.native(path)!==path)
     throw Error('文件超过大小限制或不是独立的本地普通文件');
@@ -28,22 +28,31 @@ function bytes(path,maximum){
 }
 export const load=path=>JSON.parse(bytes(path,16*1024*1024).toString());
 const ignore=new Set(['node_modules','target','dist','build','coverage','__pycache__']);
-const allowed=name=>!name.startsWith('.')&&!ignore.has(name)&&!/[\\:\x00-\x1f]/.test(name)&&
+export const allowed=name=>!name.startsWith('.')&&!ignore.has(name)&&!/[\\:\x00-\x1f]/.test(name)&&
   !/(?:^|[._-])(?:secret|passwd|password|token|credential|private|id_rsa|id_ed25519|auth|env)(?:$|[._-])/i.test(name);
 const visible=/\.(?:txt|md|csv|json|html|css|js|ts|jsx|tsx|mjs|cjs|vue|java|sql|xml|swift|kt|py|go|rs|sh|ps1|yaml|yml|toml|properties)$/i;
 // 交付清单按当前工作区生成，浏览器只能在清单中按精确名称取回文本副本。
 export function manifest(root){
+  return inspect(root,1000,32*1024*1024,8*1024*1024,12);
+}
+
+// 大型参考工程不进入交付。单独限制读取资源，交付清单仍使用原有上限。
+export const sourceLimits=Object.freeze({files:12000,budget:128*1024*1024,file:16*1024*1024,depth:24});
+export function sourceManifest(root){
+  return inspect(root,sourceLimits.files,sourceLimits.budget,sourceLimits.file,sourceLimits.depth);
+}
+function inspect(root,countLimit,total,fileLimit,depthLimit){
   const result=[];
-  let budget=32*1024*1024,count=0;
+  let budget=total,count=0;
   function walk(path,prefix,depth){
-    if(depth>12||realpathSync.native(path)!==path)throw Error('工作区目录层级或引用不合法');
+    if(depth>depthLimit||realpathSync.native(path)!==path)throw Error('工作区目录层级或引用不合法');
     for(const item of readdirSync(path,{withFileTypes:true})){
       if(!allowed(item.name))continue;
-      if(++count>1000)throw Error('验证项目文件太多，请精简样例');
+      if(++count>countLimit)throw Error('验证项目文件太多，请精简样例');
       const local=join(path,item.name),name=prefix+item.name;
       if(item.isDirectory())walk(local,name+'/',depth+1);
       else if(item.isFile()){
-        const data=bytes(local,Math.min(budget,8*1024*1024));
+        const data=bytes(local,Math.min(budget,fileLimit));
         budget-=data.length;
         result.push({name,size:data.length,digest:hash(data),preview:visible.test(name)&&data.length<=128*1024});
       }else throw Error('工作区不得包含链接或特殊文件');

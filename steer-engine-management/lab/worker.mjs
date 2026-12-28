@@ -3,6 +3,7 @@ import {join} from 'node:path';
 import {readdirSync} from 'node:fs';
 import {dir,hash,load,manifest,preview,store,time,uuid} from './files.mjs';
 import {digest,execute,note,roleView,transient} from './lead.mjs';
+import {validateRepositories} from './existing-remote.mjs';
 import {validateBasis} from './planning.mjs';
 import {assertVisualApproval} from './visual.mjs';
 import {needsPair,webEvidence} from './integration.mjs';
@@ -187,6 +188,10 @@ export class PrimaryWorker {
           (!uuid(assignment.projectId)||typeof assignment.projectName!=='string'||!assignment.projectName.trim()||
            assignment.projectName.length>256||(assignment.issueId!==undefined&&!uuid(assignment.issueId)))))
         throw Error('项目资料无效，请重新选择');
+      if(assignment.repositories!==undefined){
+        if(!assignment.projectId)throw Error('请先选择所属项目');
+        validateRepositories(assignment.repositories);
+      }
     }
     const key=hash(JSON.stringify([action,target,text,version,automated,...(scope==='trial'?[]:[scope]),
       ...(assignment?.projectId?[assignment.projectId,assignment.issueId]:[])]));

@@ -25,7 +25,7 @@ function sources(target){
   const seen=new Set();
   function include(name){
     if(seen.has(name))return;
-    assert(/^(?:[a-z0-9-]+\.mjs|\.\.\/(?:private-path|windows-worker)\.mjs)$/.test(name),'存在非 Lab 模块引用');
+    assert(/^(?:[a-z0-9-]+\.mjs|\.\.\/(?:private-path|windows-worker|github-account)\.mjs)$/.test(name),'存在非 Lab 模块引用');
     const bytes=read(join(lab,name));
     write(join(target,name),bytes);
     seen.add(name);

@@ -62,16 +62,31 @@ export function validateBasis(task,plan){
     '立项依据或验证目标已改变，请按原单核对');
 }
 
+// 同一份上限用于首次规划、字段补正和本地验收。旧会话可能仍按旧格式返回空数组。
+export const maxPlanTargets=32;
+const targetRules='每仓提供 1 至 '+maxPlanTargets+' 个验证目标，全部仓库合计最多 '+maxPlanTargets+' 个。targets 中每项都要填写 tool 和 dir。保留所有交付端，不能用空数组或 docs 替代代码验证。';
+
+// 仅回传短仓名或序号。目录、原始 JSON 和疑似凭据都不能进入回执或补正提示。
+export function checkTargetCount({path,targets},index){
+  const named=typeof path==='string'&&/^[a-z0-9][a-z0-9_-]{0,79}$/i.test(path)&&
+    !/(?:token|secret|password|passwd|credential|gh[pousr]_|github_pat_|sk-|glpat-|xox[baprs]-|AKIA|[a-z0-9]{30})/i.test(path);
+  const label=named?'仓库 '+path+' ':'第 '+(index+1)+' 个仓库';
+  requireThat(Array.isArray(targets),label+'需要提供验证目标数组');
+  requireThat(targets.length>0&&targets.length<=maxPlanTargets,
+    label+'有 '+targets.length+' 个验证目标，每仓应有 1 至 '+maxPlanTargets+' 个');
+}
+
 // 约束传输格式与真实编号，方案、解释与采用哪些条款仍由主岗决定。
 function outputFor(stage,draft,source){
   const obj=properties=>({type:'object',properties,required:Object.keys(properties),additionalProperties:false});
   const str={type:'string'},choice=values=>({...str,enum:values}),list=items=>({type:'array',items});
+  const requiredList=items=>({...list(items),minItems:1,maxItems:maxPlanTargets});
   if(stage==='review')return obj({verdict:choice(['pass','revise']),reason:str});
   const requested=key=>stage!=='patch'||draft.issues.some(x=>x.name===key);
   const ids=source.skills.flatMap(s=>s.clauses.map(c=>c.id));
   const basis={},fields={};
-  if(requested('repositories'))fields.repositories=list(obj({path:str,branch:str,purpose:str,
-    targets:list(obj({tool:choice(['ios','java','web','docs']),dir:str}))}));
+  if(requested('repositories'))fields.repositories=requiredList(obj({path:str,branch:str,purpose:str,
+    targets:requiredList(obj({tool:choice(['ios','java','web','docs']),dir:str}))}));
   if(requested('basis.reason'))basis.reason=str;
   if(requested('basis.skills'))basis.skills=list(obj({clauseId:ids.length&&ids.length<=500?choice(ids):str,action:str}));
   if(Object.keys(basis).length)fields.basis=obj(basis);
@@ -83,7 +98,7 @@ function outputFor(stage,draft,source){
 
 // 已签发的立项内容保持原样，只调整本轮主岗看到的执行说明。
 export const leadRules=rules=>rules?.map(rule=>rule.replace('Worker 自行管理本地 Git，不在模型中执行 Git。','Worker 管理交付候选的 Git 仓库。'));
-export const sourceGuide='请先检查 .sources/ 下已有的任务源码。仅按授权将需要的参考仓库从 assignment.repositories 给出的分支拉取到 .sources/<仓库短名>，不要覆盖已有修改。这里的文件不进入交付清单。'+
+export const sourceGuide='按 sourceSnapshots 的目录和版本查看 .sources/。私有仓库缺少本机授权时，请说明需在 Worker 详情查看授权步骤。Worker 按本机只读授权预取源码，保留原件，不重复拉取或交付参考目录。仅在另获授权时按 assignment.repositories 的 cloneUrl 和分支读取公开参考仓，缺省地址才按 GitHub 简写使用 HTTPS。禁止向模型提供凭据或自行切换协议。'+
   (process.platform==='win32'?'Windows 命令请先执行 Set-Location -LiteralPath $env:STEER_TASK_ROOT，在此路径下用相对路径执行 Git。':'');
 
 function instructions(source,rules,access){
@@ -94,7 +109,9 @@ function instructions(source,rules,access){
     '用户明确要求优先，再按已有项目约定和适用手册确定方案。有覆盖规则时说明原因，并在指定范围内保留其余适用的交付及验证目标。选择有理由即可，不要把自主判断说成手册要求。排期、工作包、交接和实测留给后续。区分本机实测条件和实际产品设计。',
     '本单资料 '+JSON.stringify({...source,tools:access?leadRules(rules):rules}),
     '输出 {"repositories":[{"path":"仓名","branch":"建议基准分支","purpose":"职责","targets":[{"tool":"检查器名","dir":"相对目录"}]}],"basis":{"reason":"组织与验证理由","skills":[{"clauseId":"适用条款的编号","action":"落实方式或明确覆盖的原因"}]},"checklist":["操作及预期"],"context":"产品取舍"}。',
+    source.existing?'按本机绑定的已有仓库逐个规划，path 必须是短仓名，branch 和 targets 与绑定值完全相同。各仓单独构建，可跨仓组合 web 与 ios，无须新增入口。只为清单里的仓库逐一写明职责。':
     '仓库和验证目标分开决定，每仓只列一次。检查器可选 ios、java、web、docs，不决定项目结构。web 仅支持一个目标，须用 index.html 入口且不能混用原生目标。仓根用 .，目录用斜线分隔，代码目标不可重叠。名称与目录段只用英文字母、数字、短横线、下划线，首位字母或数字。',
+    targetRules,
     '回答精简，只选直接影响项目组织和验证目标的关键条款，通常一至四条，排期与实施细节留在后续，每条只填一次编号和简短落实方式，不抄原文。无适用条款给空数组。不要把不支持的工程当作说明文件。',
     source.references.length?'按准确路径查阅 .reference 原始材料。另给 baseline 数组，逐项列 {"source":"实际参考文件名","keep":"应保留的行为","verify":"验证方法"}。不照抄个人数据。':access?'没有历史原型。':'没有历史材料。本轮不调用工具。'
   ].join('\n');
@@ -135,9 +152,12 @@ function accept(draft,answer,lead,env){
     return list;
   });
   field('repositories',()=>{
-    const rows=answer.repositories.map(({path,branch,purpose,targets})=>{
-      requireThat(text(purpose,300)&&Array.isArray(targets),'每个仓库要提供职责和验证目标');
-      return {path,branch,purpose,targets:targets.map(({tool,dir})=>({tool,dir}))};
+    requireThat(Array.isArray(answer.repositories)&&answer.repositories.length>0&&answer.repositories.length<=maxPlanTargets,
+      '请提供有效仓库清单');
+    const rows=answer.repositories.map(({path,branch,purpose,targets},index)=>{
+      requireThat(text(purpose,300),'第 '+(index+1)+' 个仓库缺少有效职责');
+      checkTargetCount({path,targets},index);
+      return {path,branch,purpose,targets:targets.map(t=>({tool:t?.tool,dir:t?.dir}))};
     });
     if(f.checklist)validatePlan({repositories:rows,delivery:deliveryFor(rows),checklist:f.checklist,instructions:cfg.instructions});
     return rows;
@@ -165,6 +185,8 @@ function patchPrompt(draft,access){
   return [
     '继续原立项会话。'+(access?'沿用主岗任务目录权限。':'只读，禁止写入或执行操作。')+'仅返回以下字段的 JSON 补丁，保持原嵌套层次。其余字段已保留，不要重写。',
     JSON.stringify(draft.issues),
+    draft.issues.some(i=>i.name==='repositories')?
+      '按原计划返回完整 repositories 数组，保留未出错的仓库。'+targetRules+'仓根用 . 表示。新建项目的 web 不能与 ios 或 java 同验。':'',
     draft.issues.some(i=>i.name==='basis.skills')?'按 {"basis":{"skills":[{"clauseId":"编号","action":"落实方式"}]}} 补正引用，切勿抄写原文。':''
   ].join('\n');
 }
@@ -185,11 +207,11 @@ function resumeDraft(task,revision,stats){
 }
 
 export async function planProject({task,cwd,signal,invoke,save,stream,leadAccess},env){
-  const access=env.production===true&&task.scope==='formal'&&leadAccess===true;
+  const access=env.production===true&&task.scope==='formal'&&leadAccess===true&&!env.cfg.existing;
   const {cfg,revision}=env;
   const lead=leadOf(task);
   requireThat(lead&&Array.isArray(lead.skills),'未找到本单主岗与手册绑定');
-  const source={role:lead.name,prompt:lead.prompt,skills:manual(lead).skills,
+  const source={...(cfg.existing?{existing:cfg.existing}:{}),role:lead.name,prompt:lead.prompt,skills:manual(lead).skills,
     instructions:cfg.instructions,references:cfg.references?.map(x=>x.name)??[]};
   const stats=task.planningStats??={turns:[],resumes:0,invalidations:0};
   let draft=resumeDraft(task,revision,stats),repairs=0,conflicts=0,badReviews=0;
@@ -199,7 +221,7 @@ export async function planProject({task,cwd,signal,invoke,save,stream,leadAccess
     const plan=draft.complete?assemble(draft,env,draft.sourceDigest,user.length):null;
     const stage=plan?'review':draft.issues.length?'patch':'plan';
     const threadId=task.threads.lead;
-    const metadata={...source,inputs:user,assignment:task.assignment};
+    const metadata={...source,inputs:user,assignment:task.assignment,sourceSnapshots:task.sourceSnapshots};
     let prompt;
     if(plan){
       task.phase='核对立项方案与手册';

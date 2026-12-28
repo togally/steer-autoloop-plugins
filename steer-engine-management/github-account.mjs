@@ -2,7 +2,7 @@
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {join,win32} from 'node:path';
-import {lstatSync,readFileSync,realpathSync,writeFileSync,renameSync} from 'node:fs';
+import {accessSync,constants,lstatSync,readFileSync,realpathSync,writeFileSync,renameSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {trustedPath} from './private-path.mjs';
@@ -49,11 +49,44 @@ export function gh(args,options={}){
   return run(program('gh',env),args,{...options,env,cwd:env.HOME,windowsHide:true});
 }
 
-// 凭据助手只用于固定的 GitHub HTTPS 访问。项目文件不提供程序、助手、环境或配置参数。
-export function gitCommand(args,{method='gh',localSource=false}={}){
+// 只有已核对地址的整单仓库可在 Windows 使用 OpenSSH。保留原有 GitHub 身份绑定的限制。
+// SSH 程序和参数均来自本机。项目不能提供命令、私钥位置、凭据助手或主机校验选项。
+function registeredSsh(env){
+  let ssh='ssh';
+  if(windows){
+    const path=program('ssh',env);
+    if(!windowsPath(path)||!/^[a-z]:/i.test(path))throw Error('请安装本机 OpenSSH 客户端');
+    // Git for Windows 使用 sh 解析 GIT_SSH_COMMAND。
+    ssh="'"+path.replaceAll('\\','/').replaceAll("'","'\\''")+"'";
+  }
+  return [ssh,...sshOptions,'-o','PreferredAuthentications=publickey','-o','ForwardAgent=no',
+    '-o','ClearAllForwardings=yes','-o','PermitLocalCommand=no','-o','UpdateHostKeys=no'].join(' ');
+}
+
+// Mac 和 Linux 旧版 Git Credential Manager 的程序名带 -core。只选择本机已有的一种，
+// 不串联多个助手，避免把同一个密码转给其他程序。
+function managerName(env){
+  if(windows)return 'manager';
+  const dirs=(env.PATH||'').split(':').filter(dir=>dir.startsWith('/'));
+  const installed=name=>dirs.some(dir=>{
+    try{accessSync(join(dir,'git-credential-'+name),constants.X_OK);return true;}
+    catch{return false;}
+  });
+  return !installed('manager')&&installed('manager-core')?'manager-core':'manager';
+}
+
+export function gitCommand(args,{method='gh',localSource=false,registered=false}={}){
   const env={...githubEnvironment(),GIT_TERMINAL_PROMPT:'0',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',
     GIT_ALLOW_PROTOCOL:localSource?'file':method==='ssh'?'ssh':'https',LC_ALL:'C'};
-  if(!windows)env.GIT_SSH_COMMAND=['ssh',...sshOptions].join(' ');
+  if(registered){
+    if(!windows)env.PATH=(env.PATH||'').split(':').filter(dir=>dir.startsWith('/')).join(':');
+    if(method!=='gh')delete env.GH_CONFIG_DIR;
+    if(method!=='ssh')delete env.SSH_AUTH_SOCK;
+  }
+  if(registered&&method==='ssh'){
+    env.GIT_SSH_COMMAND=registeredSsh(env);
+    env.GIT_SSH_VARIANT='ssh';
+  }else if(!windows)env.GIT_SSH_COMMAND=['ssh',...sshOptions].join(' ');
   else if(method==='ssh')throw Error('Windows 交付需要已绑定的 GitHub CLI');
   const flags=['-c','core.hooksPath=/dev/null','-c','credential.helper=','-c','http.followRedirects=false'];
   if(windows){
@@ -61,6 +94,11 @@ export function gitCommand(args,{method='gh',localSource=false}={}){
       '-c','core.longpaths=true','-c','core.symlinks=false','-c','http.sslBackend=schannel');
   }
   if(!localSource&&method==='gh')flags.push('-c','credential.helper=!gh auth git-credential');
+  // 已有仓任务可显式选用系统的 Git Credential Manager，只接受已登录的非交互会话。
+  if(!localSource&&method==='manager'){
+    env.GCM_INTERACTIVE='never';
+    flags.push('-c','credential.interactive=false','-c','credential.helper='+(registered?managerName(env):'manager'));
+  }
   return {program:program('git',env),args:[...flags,...args],env};
 }
 
