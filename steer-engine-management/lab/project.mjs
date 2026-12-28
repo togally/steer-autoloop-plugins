@@ -4,6 +4,8 @@ import {existsSync,lstatSync,readFileSync,realpathSync,writeFileSync} from 'node
 import {join,dirname,resolve} from 'node:path';
 import {trustedPath} from '../private-path.mjs';
 import {dir,hash,load,manifest,uuid} from './files.mjs';
+import {validDevelopmentBranch} from './existing-remote.mjs';
+import {prepareSources} from './project-source.mjs';
 import {probeBrowser} from './browser-check.mjs';
 import {checkJava} from './check-java.mjs';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -11,7 +13,7 @@ import {tmpdir} from 'node:os';
 import {buildIOS} from './ios-build.mjs';
 import {checkIOS} from './check-ios.mjs';
 import {touchPlan,replayTouch,validScreens} from './ios-touch.mjs';
-import {planProject,validateBasis} from './planning.mjs';
+import {checkTargetCount,maxPlanTargets,planProject,validateBasis} from './planning.mjs';
 import {needsPair,pairContract,targetsFor,webEvidence} from './integration.mjs';
 import {checkRegression} from './regression.mjs';
 import {nativeEnvironment,verificationCache} from './incremental.mjs';
@@ -20,17 +22,17 @@ const plain=x=>typeof x==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(x);
 const line=(x,max=4000)=>typeof x==='string'&&x.trim().length>0&&x.length<=max&&!x.includes('\0');
 const requireThat=(yes,why)=>{if(!yes)throw Error(why);};
 const segment=x=>plain(x)&&!/^((con|aux|prn|nul|lpt\d|com\d)|target|dist|build|node_modules|coverage)$/i.test(x);
-export function validatePlan(plan){
-  requireThat(Array.isArray(plan?.repositories)&&plan.repositories.length>0&&plan.repositories.length<=32,
+export function validatePlan(plan,{existing=false}={}){
+  requireThat(Array.isArray(plan?.repositories)&&plan.repositories.length>0&&plan.repositories.length<=maxPlanTargets,
     '请提供有效仓库清单');
   const seen=new Set();
-  for(const repo of plan.repositories){
+  for(const [index,repo] of plan.repositories.entries()){
     requireThat(segment(repo?.path),'仓库路径无效');
     requireThat(!seen.has(repo.path.toLowerCase()),'仓库名称重复');
     seen.add(repo.path.toLowerCase());
     if(repo.targets!==undefined){
-      requireThat(Array.isArray(repo.targets)&&repo.targets.length>0&&repo.targets.length<=32&&
-        repo.tool===undefined&&repo.kind===undefined,'仓库验证目标无效');
+      checkTargetCount(repo,index);
+      requireThat(repo.tool===undefined&&repo.kind===undefined,'仓库的 targets 不能与旧版 tool 或 kind 混用');
       const paths=[];
       for(const target of repo.targets){
         requireThat(['java','ios','docs','web'].includes(target?.tool),'当前节点不支持该验证工具');
@@ -43,13 +45,13 @@ export function validatePlan(plan){
       }
     }else requireThat(repo.kind==='code'?['java','ios'].includes(repo.tool):repo.kind==='docs'&&repo.tool==='docs',
       '仓库验证器无效');
-    requireThat(plain(repo.branch),'请明确仓库基准分支');
+    requireThat(existing?validDevelopmentBranch(repo.branch):plain(repo.branch),'请明确仓库基准分支');
   }
   const targets=targetsFor(plan.repositories),web=targets.filter(row=>row.tool==='web');
-  requireThat(targets.length<=32,'验证目标过多');
+  requireThat(targets.length<=maxPlanTargets,'各仓合计 '+targets.length+' 个验证目标，最多 '+maxPlanTargets+' 个');
   if(web.length||plan.delivery==='web'){
     requireThat(web.length===1&&plan.delivery==='web'&&targets.every(t=>['web','docs'].includes(t.tool)),
-      '浏览器检查需要唯一网页入口，不能跳过其他工程的构建');
+      '新建项目的浏览器检查需要唯一网页入口，不能与 iOS 或 Java 混合验证');
     const entry=web[0].path+'/index.html';
     if(plan.entry!==undefined||plan.planDigest)requireThat(plan.entry===entry,'网页交付入口与计划不符');
     plan.entry=entry;
@@ -194,6 +196,7 @@ export function projectHooks(home,{ios=checkApplication,java=checkJava,pair=chec
       delete task.proposal;
     const {cfg,plan,revision}=identify(task,cwd);
     validateReferences(cfg);
+    if(production)await prepareSources(home,options);
     reference(home,cwd,cfg,!plan);
     const selected=validatePlan(plan??await planProject(options,{cfg,revision,rules,inheritBaseline,validatePlan,production}));
     validateBasis(task,selected);

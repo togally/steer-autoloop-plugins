@@ -5,6 +5,7 @@ import {getSnapshot,launchSettings,verifyIsolation,workerRoot} from './worker-ru
 import {PrimaryWorker,reason} from './lab/worker.mjs';
 import {hash,preview,store,uuid} from './lab/files.mjs';
 import {privateDir} from './lab/private-directory.mjs';
+import {existingHooks} from './lab/existing.mjs';
 import {projectHooks} from './lab/project.mjs';
 import {runTurn} from './lab/codex.mjs';
 
@@ -52,7 +53,7 @@ async function openWorker({home,connection,partition}){
     STEER_CODEX_HOME:runtime.codexHome,STEER_WINDOWS_SANDBOX:runtime.windowsSandbox};
   const worker=new PrimaryWorker({home:path,production:true,leadAccess:runtime.formalLeadAccess===true,notify(){},
     readCatalog:async()=>({source:'steer',revision:'',roles:[]}),
-    ...projectHooks(path,{production:true}),invoke:options=>runTurn({...options,env})});
+    ...existingHooks(path,projectHooks(path,{production:true})),invoke:options=>runTurn({...options,env})});
   await worker.init();
   return {worker,async beforeRun(){
     const current=await getSnapshot(home);

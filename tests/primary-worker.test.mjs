@@ -153,3 +153,24 @@ test('中止后补充消息仍须经过节点运行检查，失败时保留现�
   assert.equal(checks,2);
   assert.deepEqual(task,original);
 });
+
+test('正式首单仅接收无凭据的 GitHub 或 Codeup 仓库，混合地址按初始快照冻结',async t=>{
+  const {send,spaces,finish,prompts}=fixture(t),id=randomUUID();
+  const row={kind:'code',path:'codeup.aliyun.com/team/apps/demo',branch:'develop',
+    cloneUrl:'git@codeup.aliyun.com:team/apps/demo.git'};
+  const assignment={projectId:randomUUID(),projectName:'示例',repositories:[row,
+    {kind:'docs',path:'org/.github',branch:'main'}]};
+  const request={catalog,text:'整理文档',assignment};
+  for(const patch of [{cloneUrl:'https://fixture-unsafe@codeup.aliyun.com/team/apps/demo.git'},
+    {path:'team/demo'},{privateKey:'fixture-unsafe'},{cloneUrl:'git@other:team/apps/demo.git'}]){
+    const result=await send('start',{...request,assignment:{...assignment,repositories:[{...row,...patch}]}},id);
+    assert.equal(result.ok,false);
+    assert.doesNotMatch(result.error,/fixture-unsafe/);
+    assert.equal(spaces[0].tasks.size,0);
+    assert.equal(prompts.length,0);
+  }
+  assert.ok((await send('start',request,id)).ok);
+  await finish(id);
+  assert.ok((await send('start',{...request,assignment:{...assignment,repositories:[]}},id)).ok);
+  assert.deepEqual(spaces[0].tasks.get(id).assignment,assignment);
+});
