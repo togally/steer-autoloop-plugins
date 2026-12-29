@@ -8,6 +8,7 @@ import {reviewPacket} from './review-packet.mjs';
 import {checkBrowser} from './browser-check.mjs';
 import {manifest,hash,time} from './files.mjs';
 import {leadRules,sourceGuide} from './planning.mjs';
+import {ToolUnavailable,missingSimulator} from './limitations.mjs';
 
 export const roleView=({name,promptVersion,skills})=>({name,promptVersion,skills:skills.map(({name,version})=>({name,version}))});
 export const digest=files=>hash(JSON.stringify(files));
@@ -155,11 +156,11 @@ export async function execute({task:t,home,cwd,invoke,save,stream,signal,control
   const useIOS=home&&['formal','rehearsal'].includes(t.scope)&&t.delivery==='native'&&
     targetsFor(t.project?.repositories).some(r=>r.tool==='ios');
   if(base){
-    if(!useIOS)throw Error('此项目尚无对应的界面实测工具');
+    if(!useIOS)throw new ToolUnavailable('界面实测','此项目尚无对应的界面实测工具');
     t.visualBase=base.token;t.visualPages=base.pages.map(p=>p.name);
   }
   const native=useIOS&&touchPlan(home,t.id,t.project.repositories);
-  if(useIOS&&t.scope==='formal'&&!native)throw Error('原生交付需要已配置的模拟器和实测方案');
+  if(useIOS&&t.scope==='formal'&&!native)throw new ToolUnavailable('原生实测',missingSimulator);
   if(base&&!native)throw Error('画面复核缺少受信模拟器');
   async function call(key,prompt,readOnly,lead=false,images){
     const input=t.inputSeq;
@@ -494,7 +495,11 @@ export async function execute({task:t,home,cwd,invoke,save,stream,signal,control
       save();
       if(t.scope==='formal'){
         const prefix=role+(retry?'自动复检后仍未完成。':'未完成。');
-        throw Error(prefix+proof.summary.slice(0,140-prefix.length));
+        const why=prefix+proof.summary.slice(0,140-prefix.length);
+        // 已推送候选必须沿用原轮次导入回执。证据失配也不能当作普通工具缺失。
+        if(!result.commits&&result.integrityFailure!==true&&t.project?.delivery!=='existing')
+          throw new ToolUnavailable(role,why);
+        throw Error(why);
       }
       throw Error('关键场景未实测，请检查工具后在原任务继续');
     }

@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {existsSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {configureSource,prepareSources} from '../steer-engine-management/lab/project-source.mjs';
+import {configureSource,prepareSources,verifySources} from '../steer-engine-management/lab/project-source.mjs';
 import {dir,manifest,store} from '../steer-engine-management/lab/files.mjs';
 
 function example(t){
@@ -34,8 +34,23 @@ function example(t){
     }
   };
   const run=()=>prepareSources(home,options,tools);
-  return {file,options,row,run,calls,tools};
+  return {home,file,options,row,run,calls,tools};
 }
+
+test('受限回合只核对本单副本，撤销授权或源码被改后禁止继续',async t=>{
+  const {home,file,options:{task,cwd},run,calls}=example(t);
+  configureSource('allow',file,'1');
+  await run();
+  const verify=()=>verifySources(home,task,cwd,true);
+  verify();
+  assert.throws(()=>verifySources(home,task,cwd,false),/授权/);
+  configureSource('revoke',file,'1');
+  assert.throws(verify,/授权/);
+  configureSource('allow',file,'1');
+  writeFileSync(join(cwd,task.sourceSnapshots[0].folder,'README.md'),'changed');
+  assert.throws(verify,/参考源码/);
+  assert.equal(calls.length,1);
+});
 
 test('本机读取授权只匹配本项目、协议和分支，副本不进入交付，重复执行不重新拉取',async t=>{
   const {run,file,options,row,calls}=example(t);

@@ -6,6 +6,7 @@ import {trustedPath} from '../private-path.mjs';
 import {dir,hash,load,manifest,uuid} from './files.mjs';
 import {validDevelopmentBranch} from './existing-remote.mjs';
 import {prepareSources} from './project-source.mjs';
+import {ToolUnavailable} from './limitations.mjs';
 import {probeBrowser} from './browser-check.mjs';
 import {checkJava} from './check-java.mjs';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -208,6 +209,7 @@ export function projectHooks(home,{ios=checkApplication,java=checkJava,pair=chec
       options.save?.();
       const ready=await probe({signal});
       signal.throwIfAborted();
+      if(ready.status==='skip')throw new ToolUnavailable('浏览器自检',ready.summary);
       requireThat(ready.status==='pass',ready.summary);
     }
     const repositories=[];
@@ -280,6 +282,7 @@ export function projectHooks(home,{ios=checkApplication,java=checkJava,pair=chec
     const summary=outcomes.map((r,i)=>groups[i].row.path+' · '+groups[i].row.tool+' · '+r.status+' · '+r.summary.slice(0,1300)).join('\n');
     const failed=outcomes.map((r,i)=>r.status==='pass'?-1:i).filter(i=>i>=0);
     if(failed.length)return {status:outcomes.some(r=>r.status==='skip')?'skip':'fix',summary,
+      ...(outcomes.some(r=>r.integrityFailure||r.touch?.integrityFailure)?{integrityFailure:true}:{}),
       ...(touch?{touch:{status:'unverified',planDigest:hash(JSON.stringify(touch))}}:{}),
       targets:failed.map(i=>groups[i].row.path)};
     requireThat(JSON.stringify(manifest(cwd))===JSON.stringify(files),'验证期间源码发生变化，请重新验证');
@@ -309,6 +312,7 @@ export function projectHooks(home,{ios=checkApplication,java=checkJava,pair=chec
       });
       signal.throwIfAborted();
       if(result?.status!=='pass')return {status:result?.status==='fix'?'fix':'skip',
+        ...(!['fix','skip'].includes(result?.status)||result.integrityFailure?{integrityFailure:true}:{}),
         summary:'多端联调未通过。'+String(result?.summary??'缺少回执').slice(0,450)+'\n'+pairContract};
       integration={status:'pass',summary:result.summary.slice(0,450)};
       requireThat(JSON.stringify(manifest(cwd))===JSON.stringify(files),'联调期间源码有变化');
@@ -317,10 +321,10 @@ export function projectHooks(home,{ios=checkApplication,java=checkJava,pair=chec
       return fix('检查期间收到新意见或用例已变化，按最新要求复验');
     if(handoff)return {status:'pass',summary:'交接联调通过 · '+integration.summary+'\n'+summary,integration};
     if(JSON.stringify(touch)!==JSON.stringify(touchPlan(home,task.id,plan.repositories,task.nativeSuite)))
-      return {status:'skip',summary:'检查期间模拟器验证计划已变化，尚未提交。'};
+      return {status:'skip',integrityFailure:true,summary:'检查期间模拟器验证计划已变化，尚未提交。'};
     const observed=touch&&outcomes[groups.findIndex(g=>g.row.repo===touch.repo&&g.row.tool==='ios')]?.touch;
     if(touch&&(observed?.status!=='pass'||observed.digest!==hash(JSON.stringify(touch.steps))||!screensOK(observed)))
-      return {status:'skip',summary:'缺少当前模拟器交互回执，尚未提交。'};
+      return {status:'skip',integrityFailure:true,summary:'缺少当前模拟器交互回执，尚未提交。'};
     validateBasis(task,plan);
     const commits=plan.repositories.map(row=>({path:row.path,
       sha:checkpoint(cwd,row,files.filter(f=>f.name.startsWith(row.path+'/')))}));

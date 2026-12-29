@@ -1,5 +1,5 @@
 // 凭据只在 Worker 受信进程使用。按本机账号分区、项目、类别、地址和分支分别授权读取。
-import {existsSync,lstatSync,realpathSync,renameSync,mkdtempSync,rmSync} from 'node:fs';
+import {existsSync,lstatSync,realpathSync,renameSync,mkdtempSync,rmSync,readdirSync} from 'node:fs';
 import {basename,dirname,join,resolve} from 'node:path';
 import {trustedPath} from '../private-path.mjs';
 import {dir,hash,load,sourceManifest,store,uuid} from './files.mjs';
@@ -40,6 +40,27 @@ export function configureSource(action,file,number,login='gh'){
   const {method}=remoteFor(row.repository,row.cloneUrl,login);
   store(row.file,{key:row.key,method,enabled:action==='allow'});
   return (action==='allow'?'已允许本机读取 ':'已撤销后续读取 ')+row.remote+' '+row.branch;
+}
+
+// 受限对话只复核已有副本，不借用户回复再次联网或预取未授权仓库。
+export function verifySources(home,task,cwd,leadAccess){
+  const folder=join(cwd,'.sources'),snapshots=task.sourceSnapshots??[];
+  if(!existsSync(folder)&&!snapshots.length)return;
+  const why='本机项目读取授权或参考源码已变化，请核对后继续';
+  check(leadAccess===true&&realpathSync.native(folder)===folder,why);
+  const names=readdirSync(folder);
+  check(names.length===snapshots.length,why);
+  const rows=sources(home,task);
+  for(const name of names){
+    const row=rows.find(r=>name==='repo-'+r.key.slice(0,16));
+    check(row&&existsSync(row.file),why);
+    trusted(row.file);
+    const grant=load(row.file);
+    check(grant.enabled===true&&grant.key===row.key,why);
+    const receipt=load(join(dirname(cwd),name+'.json'));
+    check(receipt.key===row.key&&snapshots.some(s=>s.folder==='.sources/'+name&&s.base===receipt.base)&&
+      receipt.digest===hash(JSON.stringify(sourceManifest(join(folder,name)))),why);
+  }
 }
 
 // 正式主岗只拿到工作副本。先在任务私有目录完整检出，再整体移入工作区，不在模型目录执行 Git。

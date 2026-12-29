@@ -3,6 +3,7 @@ import {join} from 'node:path';
 import {readdirSync} from 'node:fs';
 import {dir,hash,load,manifest,preview,store,time,uuid} from './files.mjs';
 import {digest,execute,note,roleView,transient} from './lead.mjs';
+import {checkWorkspace,discussLimit,missingSimulator,resumeCommand,ToolUnavailable} from './limitations.mjs';
 import {validateRepositories} from './existing-remote.mjs';
 import {validateBasis} from './planning.mjs';
 import {assertVisualApproval} from './visual.mjs';
@@ -80,6 +81,11 @@ export class PrimaryWorker {
         .map(t=>view(t,this.active.get(t.id)?.partial))};
   }
   cwd(t){return dir(join(this.root,t.id,'work'));}
+  resumeOriginal(t){
+    checkWorkspace({task:t,home:this.home,cwd:this.cwd(t),leadAccess:this.leadAccess});
+    delete t.limitation;
+    note(t,'system','本人请求恢复原任务，重新核对执行条件。');
+  }
   save(t){
     const now=time();
     const timer=t.timing??={runningMs:0,waitingMs:0,retries:0,resumes:0};
@@ -111,10 +117,13 @@ export class PrimaryWorker {
         throw error;
       }
     };
+    const discuss=()=>discussLimit({task:t,home:this.home,cwd:this.cwd(t),leadAccess:this.leadAccess,
+      signal,invoke,save:()=>this.save(t)});
     run.done=Promise.resolve().then(async()=>{
       const cwd=this.cwd(t);
       t.scope??='trial';
       if((t.scope==='formal')!==this.production||!scopes.includes(t.scope))throw Error('待正式接入，独立验证页不接正式任务');
+      if(this.production&&t.limitation)return discuss();
       if(t.scope!=='trial'){
         t.phase='核对项目配置与本机能力';this.save(t);
         if(!this.prepareProject||!this.verifyProject)throw Error('待接入演练，缺少项目准备或验收工具');
@@ -142,11 +151,21 @@ export class PrimaryWorker {
       }
       await execute({task:t,home:this.home,cwd,invoke,leadAccess:this.leadAccess,verifyProject:this.verifyProject,save:()=>this.save(t),
         stream:v=>{run.partial=v;this.notify();},signal,control:c=>{run.control=c;}});
+    }).catch(async e=>{
+      if(!this.production||!(e instanceof ToolUnavailable)||t.limitation||signal.aborted)throw e;
+      run.partial='';
+      run.control=null;
+      t.limitation={stage:e.stage,reason:reason(e)};
+      await discuss();
     })
       .catch(e=>{
         if(run.abort.signal.aborted)return;
         t.status='failed';t.phase=t.scope!=='trial'&&!t.project?'待接入':'可在原任务继续';
         t.error=timeout.aborted?'本轮已超时':reason(e);
+        if(t.limitation){
+          t.phase='主 Agent 未完成评估';
+          t.error=t.limitation.reason+'。'+t.error;
+        }
         for(const a of t.agents)if(a.status==='running')a.status='failed';
       }).finally(()=>{this.active.delete(t.id);this.save(t);});
     run.done.catch(()=>{this.storageError=true;this.notify();});
@@ -219,11 +238,25 @@ export class PrimaryWorker {
     switch(action){
       case 'task.start':case 'task.message':case 'task.reject':case 'task.resume':{
         if(action==='task.message'){
-          if(t.status==='failed'&&this.production&&!automated){
-            // “继续”重试原断点；主动发言是新的用户输入，交给主岗结合失败现场重评。
-            note(t,'system','上轮停止。'+reason({message:t.error})+'。保留已交付文件和用例，结合补充说明继续。');
-            if(t.timing)t.timing.resumes++;
+          const retry=t.status==='failed'&&this.production&&!automated;
+          if(retry){
+            // 兼容升级前因模拟器检查停下的原单，不修改该单的角色快照或立项依据。
+            if(!t.limitation&&t.project?.delivery==='native'&&t.error===missingSimulator)
+              t.limitation={stage:'原生实测',reason:missingSimulator};
           }else allow('waiting','running');
+          if(t.limitation){
+            if(automated)throw Error('受限任务须由本人回复');
+            if(text.trim()===resumeCommand){
+              allow('waiting','failed');
+              // 控制指令不增加业务轮次或作废当前用例。
+              this.resumeOriginal(t);
+              text=undefined;
+            }
+          }
+          if(retry){
+            if(text)note(t,'system','上轮停止。'+reason({message:t.error})+'。保留已交付文件和用例，结合补充说明继续。');
+            if(t.timing)t.timing.resumes++;
+          }
         }
         if(action==='task.reject'){
           allow('review');
@@ -231,6 +264,7 @@ export class PrimaryWorker {
         }
         if(action==='task.resume'){
           allow('paused','failed');
+          if(t.limitation?.result==='blocked'&&!automated)this.resumeOriginal(t);
           if(automated){
             if(t.scope!=='rehearsal'||t.status!=='failed'||!t.budget?.blocked||t.budget.input!==t.inputSeq||
                 t.messages.some(m=>m.role==='user'&&!m.automated)||!t.messages[0]?.automated||t.proxyResumeInput===t.inputSeq)
