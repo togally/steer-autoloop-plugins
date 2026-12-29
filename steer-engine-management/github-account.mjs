@@ -20,7 +20,8 @@ export function windowsGithubEnvironment(env){
     .filter(dir=>/^[a-z]:[\\/]/i.test(dir)&&windowsPath(dir));
   const result={PATH:dirs.join(';'),SystemRoot:system,WINDIR:system,HOME:env.USERPROFILE,USERPROFILE:env.USERPROFILE,
     NoDefaultCurrentDirectoryInExePath:'1',ComSpec:win32.join(system,'System32','cmd.exe')};
-  for(const key of ['APPDATA','LOCALAPPDATA','TEMP','TMP','GH_CONFIG_DIR']){
+  // Windows OpenSSH 需要 ProgramData 定位系统配置。缺少该变量时 ssh -G 也会退出 255。
+  for(const key of ['ProgramData','APPDATA','LOCALAPPDATA','TEMP','TMP','GH_CONFIG_DIR']){
     if(env[key]&&/^[a-z]:[\\/]/i.test(env[key])&&windowsPath(env[key]))result[key]=env[key];
   }
   return result;
