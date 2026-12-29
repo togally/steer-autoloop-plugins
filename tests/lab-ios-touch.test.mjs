@@ -37,10 +37,14 @@ test('模拟器回执只接受本轮有序执行全部步骤，异常不能变�
     return {code:0,log:[1,2,mode==='ok'?3:1].map(i=>mark+'STEP_'+i).join(' ')+mark+'DONE'};
   }
   const replay=(bundleId=plan.bundle)=>replayTouch({plan,app:'album.app',bundleId,run});
-  assert.equal((await replay('another.app')).status,'skip');
-  mode='offline';assert.equal((await replay()).status,'skip');assert.equal(attempts,0);
-  mode='incomplete';assert.equal((await replay()).status,'skip');
-  mode='order';assert.equal((await replay()).status,'skip');
+  const mismatch=await replay('another.app');
+  assert.equal(mismatch.status,'skip');assert.equal(mismatch.integrityFailure,true);
+  mode='offline';const absent=await replay();
+  assert.equal(absent.status,'skip');assert.equal(absent.integrityFailure,undefined);assert.equal(attempts,0);
+  for(mode of ['incomplete','order']){
+    const invalid=await replay();
+    assert.equal(invalid.status,'skip');assert.equal(invalid.integrityFailure,true);
+  }
   mode='fail';const failed=await replay();assert.equal(failed.status,'fix');
   assert.match(failed.summary,/第 2 步/);assert.doesNotMatch(failed.summary,/secret_log/);
   mode='ok';assert.equal((await replay()).status,'pass');

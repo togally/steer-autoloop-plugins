@@ -149,7 +149,8 @@ export async function readySimulator(plan,signal,run=tool){
 }
 export async function replayTouch({plan,app,bundleId,signal,run=tool}){
   const skip=summary=>({status:'skip',summary});
-  if(!app||plan.bundle!==bundleId)return skip('应用标识与专用模拟器授权不符，未安装。');
+  const invalid=summary=>({...skip(summary),integrityFailure:true});
+  if(!app||plan.bundle!==bundleId)return invalid('应用标识与专用模拟器授权不符，未安装。');
   const root=realpathSync.native(mkdtempSync(join(tmpdir(),'steer-touch-')));
   const stop=AbortSignal.any([AbortSignal.timeout(240000),...(signal?[signal]:[])]);
   const sim=plan.simulator;
@@ -177,7 +178,7 @@ export async function replayTouch({plan,app,bundleId,signal,run=tool}){
         try{
           pass.screens=await collectScreens(plan,root,result,receipt,run,stop);
           pass.summary+='已实拍 '+pass.screens.length+' 个场景，画面仍需独立比对。';
-        }catch{return skip('未取得本轮全部关键页面实拍，无法确认视觉效果。');}
+        }catch{return invalid('未取得本轮全部关键页面实拍，无法确认视觉效果。');}
       }
       return pass;
     }
@@ -189,7 +190,7 @@ export async function replayTouch({plan,app,bundleId,signal,run=tool}){
         const details=scene?'场景「'+scene.name+'」第 '+(n-scene.start)+' 步。':'';
         return {status:'fix',summary:details+describeTouch(plan.steps,n)};
       }
-    return skip('没有取得完整的交互回执，请检查模拟器及测试环境。');
+    return invalid('没有取得完整的交互回执，请检查模拟器及测试环境。');
   }catch{return skip('模拟器交互验证未完成，请检查本机工具。');}
   finally{rmSync(root,{recursive:true,force:true,maxRetries:2});}
 }
