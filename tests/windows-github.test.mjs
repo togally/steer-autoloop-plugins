@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -28,6 +29,21 @@ test('Windows GitHub 使用登录用户的配置，排除相对命令目录、�
   assert.equal(env.GH_CONFIG_DIR,undefined);
   assert.equal(env.NoDefaultCurrentDirectoryInExePath,'1');
   assert.doesNotMatch(JSON.stringify(env),/secret|credential\.helper/);
+});
+
+test('Windows OpenSSH 保留本机 ProgramData，拒绝相对路径和共享路径',()=>{
+  const ProgramData='C:\\ProgramData';
+  assert.equal(windowsGithubEnvironment({ProgramData}).ProgramData,ProgramData);
+  for(const path of ['..\\data','C:\\..\\data','\\\\remote\\share'])
+    assert.equal(windowsGithubEnvironment({ProgramData:path}).ProgramData,undefined);
+});
+
+test('Windows 在受限 Git 环境中可以解析 OpenSSH 配置，无需联网',{skip:process.platform!=='win32'},()=>{
+  const {env}=gitCommand(['ls-remote'],{registered:true,method:'ssh'});
+  const ssh=join(env.SystemRoot,'System32','OpenSSH','ssh.exe');
+  const result=spawnSync(ssh,['-G','-T','git@codeup.aliyun.com'],{env,encoding:'utf8',timeout:10000});
+  assert.equal(result.status,0);
+  assert.match(result.stdout,/^hostname codeup\.aliyun\.com\r?$/m);
 });
 
 test('受管仓库逐条检查 Windows 路径、NTFS 大小写冲突和文件类型',()=>{
